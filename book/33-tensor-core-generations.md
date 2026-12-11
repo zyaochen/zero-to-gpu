@@ -411,4 +411,4 @@ SM 数：V100 80[[2]](https://images.nvidia.com/content/volta-architecture/pdf/v
 
 ---
 
-上一章：[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md) · [目录](./README.md)
+上一章：[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md) · [目录](./README.md) · 下一章：[GPU-34｜LLM｜功耗墙、AFD 与 SSD 直连 KV：MiniMax-M4 时代的硬件协同账本](./34-power-wall-ssd-kv.md)

@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 449" width="1200" height="449">
+<rect x="0" y="0" width="1200" height="449" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="27" fill="#1F2329" font-weight="bold" data-role="title">撞上 TDP 功耗墙后，人为限频倒退 60–150%，减片外访存反降 6% 延迟</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">持续预填充阶段三种应对思路的端到端表现；关键在消除跨算子降频尾巴</text>
+<rect x="40" y="128" width="357.3" height="257" rx="12" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<circle cx="71" cy="157" r="11" fill="#FFFFFF" stroke="#BBBFC4" stroke-width="2" data-role="card-id"/>
+<text x="71" y="162" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">①</text>
+<text x="90" y="168.5" font-size="20" fill="#646A73" font-weight="bold" data-role="card-title">× 只追单算子峰值</text>
+<rect x="90" y="181" width="146.1" height="24" rx="12" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1" data-role="pill"/>
+<text x="163" y="197.2" font-size="12" fill="#646A73" text-anchor="middle" data-role="pill">拖慢下游 MSA2/MoE</text>
+<text x="90" y="223.6" font-size="13" fill="#646A73">高功耗 GEMM 顶穿 TDP</text>
+<line x1="60" y1="245" x2="377.3" y2="245" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="279" font-size="14" fill="#646A73">上游 GEMM 频率</text>
+<text x="377.3" y="279" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">触发 DVFS 降频</text>
+<line x1="60" y1="293" x2="377.3" y2="293" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="317" font-size="14" fill="#646A73">下游算子影响</text>
+<rect x="195.5" y="302" width="181.9" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="369.3" y="317" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">共享频态损失约 10%</text>
+<line x1="60" y1="331" x2="377.3" y2="331" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="355" font-size="14" fill="#646A73">基准风险</text>
+<text x="377.3" y="355" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">热漂移污染顺序微基准</text>
+<rect x="421.3" y="128" width="357.3" height="257" rx="12" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<circle cx="452.3" cy="157" r="11" fill="#FFFFFF" stroke="#BBBFC4" stroke-width="2" data-role="card-id"/>
+<text x="452.3" y="162" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">②</text>
+<text x="471.3" y="168.5" font-size="20" fill="#646A73" font-weight="bold" data-role="card-title">× 人为限频或串行</text>
+<rect x="471.3" y="181" width="111" height="24" rx="12" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1" data-role="pill"/>
+<text x="526.9" y="197.2" font-size="12" fill="#646A73" text-anchor="middle" data-role="pill">端到端大幅倒退</text>
+<text x="471.3" y="223.6" font-size="13" fill="#646A73">强制降频保功率裕度</text>
+<line x1="441.3" y1="245" x2="758.7" y2="245" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="279" font-size="14" fill="#646A73">上游 GEMM 耗时</text>
+<rect x="671.5" y="264" width="87.2" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="750.7" y="279" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">直接拉长</text>
+<line x1="441.3" y1="293" x2="758.7" y2="293" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="317" font-size="14" fill="#646A73">端到端实测</text>
+<rect x="600.2" y="302" width="158.5" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="750.7" y="317" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">退化 60%–150%</text>
+<line x1="441.3" y1="331" x2="758.7" y2="331" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="355" font-size="14" fill="#646A73">结论</text>
+<text x="758.7" y="355" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">不可用于生产预填充</text>
+<rect x="802.7" y="128" width="357.3" height="257" rx="12" fill="#F0FBEF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="814.7" y="127" width="333.3" height="3" rx="1.5" fill="#34C724" data-role="colorline"/>
+<circle cx="833.7" cy="157" r="11" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="card-id"/>
+<text x="833.7" y="162" font-size="13" fill="#2EA121" font-weight="bold" text-anchor="middle">③</text>
+<text x="852.7" y="168.5" font-size="20" fill="#2EA121" font-weight="bold" data-role="card-title">✓ 能耗导向 + ABBA</text>
+<rect x="852.7" y="181" width="72.9" height="24" rx="12" fill="#E4FAE1" stroke="#8EE085" stroke-width="1" data-role="pill"/>
+<text x="889.1" y="197.2" font-size="12" fill="#2EA121" text-anchor="middle" data-role="pill">推荐做法</text>
+<text x="852.7" y="223.6" font-size="13" fill="#646A73">压低片外 HBM 流量降 E_op</text>
+<line x1="822.7" y1="245" x2="1140" y2="245" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="279" font-size="14" fill="#646A73">端到端预填充</text>
+<rect x="1002.4" y="264" width="137.6" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="279" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">延迟降低约 6%</text>
+<line x1="822.7" y1="293" x2="1140" y2="293" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="317" font-size="14" fill="#646A73">收益来源</text>
+<text x="1140" y="317" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">超一半来自下游频率恢复</text>
+<line x1="822.7" y1="331" x2="1140" y2="331" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="355" font-size="14" fill="#646A73">评测纪律</text>
+<text x="1140" y="355" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">ABBA 交替抵消热漂移</text>
+<text x="40" y="425" font-size="12" fill="#646A73" data-role="source">来源：MiniMax-M4 技术报告 §3.3.4 与 sim_power_wall.py</text>
+</svg>

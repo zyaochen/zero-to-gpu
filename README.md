@@ -2,7 +2,7 @@
 
 “从 0 开始 GPU 优化”飞书系列的配套代码。每章一个目录，目录名和文档章节号一一对应，索引页是 GPU-00。
 
-系列文档的 Markdown 版放在 [`book/`](book/README.md)，共 34 篇（索引 GPU-00 加 GPU-01 到 GPU-33），从索引页读起；各章末尾有上一章、下一章的链接。配套代码只覆盖 GPU-01 到 GPU-24，GPU-25 到 GPU-33 没有代码目录。
+系列文档的 Markdown 版放在 [`book/`](book/README.md)，共 35 篇（索引 GPU-00 加 GPU-01 到 GPU-34），从索引页读起；各章末尾有上一章、下一章的链接。配套代码覆盖 GPU-01 到 GPU-24 与 GPU-34（共 25 个代码目录），GPU-25 到 GPU-33 没有代码目录。
 
 在线阅读：<https://zyaochen.github.io/zero-to-gpu/>，带侧边目录和全文搜索。它由 `mkdocs.yml` 从 `book/` 生成，推送到 main 后自动发布；本地预览：`pip install -r docs-site/requirements.txt && mkdocs serve`。
 
@@ -58,8 +58,9 @@
 | `22-moe-ep/` | GPU-22 MoE 与专家并行 | all-to-all 通信量与负载不均模拟 |
 | `23-inference/` | GPU-23 推理系统 | KV cache 账本、PD 配比计算器 |
 | `24-capstone/` | GPU-24 综合：从选卡到上线 | 选卡、并行、吞吐与成本的综合计算器 |
+| `34-power-wall-ssd-kv/` | GPU-34 功耗墙、AFD 与 SSD 直连 KV | MSA2 4 KiB 块对齐与前瞻、AFD EP8/16/32 拐点、TDP 功耗频率溢出与 ABBA 模拟器（CPU） |
 
-24 个目录都已填满：每个目录都有 `sim_*.py` 模拟器和 `test_*.py` 单元测试，在只有 CPU 的机器上就能跑完；需要真卡的脚本以 `gpu_` 开头或是 `.cu`、`.sh` 文件，文件头写明依赖版本。每个目录的 README 给出运行命令和期望输出。
+25 个目录都已填满：每个目录都有 `sim_*.py` 模拟器和 `test_*.py` 单元测试，在只有 CPU 的机器上就能跑完；需要真卡的脚本以 `gpu_` 开头或是 `.cu`、`.sh` 文件，文件头写明依赖版本。每个目录的 README 给出运行命令和期望输出。
 
 **已知问题**：03 到 24 的模拟器、测试和 README 里有一批输出与公开资料不符，代码保持原样，可以当作找错练习；问题汇总见 [KNOWN_ISSUES.md](KNOWN_ISSUES.md)，每篇文档的核对清单一章逐条写了正确的数字。测试通过只说明代码和它自己的假设一致。
 
@@ -80,7 +81,7 @@ pip install -r requirements-gpu.txt          # 有 GPU 的机器
 
 ```bash
 cd zero-to-gpu
-for d in [0-2][0-9]-*; do (cd $d && for t in test_*.py; do python3 $t > /dev/null && echo "ok   $d/$t" || echo "FAIL $d/$t"; done); done
+for d in [0-3][0-9]-*; do (cd $d && for t in test_*.py; do python3 $t > /dev/null && echo "ok   $d/$t" || echo "FAIL $d/$t"; done); done
 ```
 
 
