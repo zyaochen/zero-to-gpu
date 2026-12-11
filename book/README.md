@@ -1,12 +1,12 @@
 # GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习
 
-> 本目录是「从 0 开始 GPU 优化」系列的 Markdown 版，共 34 篇（本篇索引加 GPU-01 到 GPU-33），由飞书原文转换，正文与飞书当前版本一致；画板导出为图片放在 `assets/`。GPU-01 到 GPU-24 的配套代码在仓库根目录，每章一个目录；GPU-25 到 GPU-33 没有配套代码。已知与正文不一致的代码见 [KNOWN_ISSUES.md](../KNOWN_ISSUES.md)。
+> 本目录是「从 0 开始 GPU 优化」系列的 Markdown 版，共 35 篇（本篇索引加 GPU-01 到 GPU-34）；画板导出为图片放在 `assets/`。GPU-01 到 GPU-24 与 GPU-34 的配套代码在仓库根目录，每章一个目录；GPU-25 到 GPU-33 没有配套代码。已知与正文不一致的代码见 [KNOWN_ISSUES.md](../KNOWN_ISSUES.md)。
 
-> 🎯 **这篇文档解决什么问题**：全系列只讲一件事，让昂贵的计算单元少等、多干活。GPU-01 到 GPU-33 共三十三篇，按等待发生的位置从芯片内一直排到集群，再推到新硬件和新负载。本页给出贯穿全系列的时间账和五步闭环、六级路线、三十三篇清单、五条读法，以及起步准备、学习节奏和验收题。读完本页，你应该能说出自己手上的问题落在时间账的哪一项，以及先读哪一篇。
+> 🎯 **这篇文档解决什么问题**：全系列只讲一件事，让昂贵的计算单元少等、多干活。GPU-01 到 GPU-34 共三十四篇，按等待发生的位置从芯片内一直排到集群，再推到新硬件和新负载。本页给出贯穿全系列的时间账和五步闭环、六级路线、三十四篇清单、五条读法，以及起步准备、学习节奏和验收题。读完本页，你应该能说出自己手上的问题落在时间账的哪一项，以及先读哪一篇。
 
 **使用方式**：先读第 1 章的时间账和五步闭环，再看第 2 章的六级路线；第 3 章的六张表当目录查；第 4 章按手上的问题选一条读法；第 5 章讲为什么硬件每代都要重算；第 6、7 章是起步准备、学习节奏和验收。
 
-**代码**：配套仓库 zero-to-gpu，目录名 NN-xxx 对应 GPU-NN。sim_ 开头的脚本是 CPU 上可跑的模拟器或计算器，gpu_ 开头和 .cu 文件需要真实 GPU，test_ 开头是单元测试。L6 的九篇（GPU-25 到 GPU-33）没有配套代码，正文的算例由主编按公开数据核算并给出计算过程。
+**代码**：配套仓库 zero-to-gpu，目录名 NN-xxx 对应 GPU-NN。sim_ 开头的脚本是 CPU 上可跑的模拟器或计算器，gpu_ 开头和 .cu 文件需要真实 GPU，test_ 开头是单元测试。L6 中 GPU-25 到 GPU-33 没有配套代码，GPU-34 配套 `34-power-wall-ssd-kv/` CPU 模拟器与单元测试。
 
 <b>🧭 主线位置</b>：本页是系列入口。主线是一本时间账 T = T_compute + W_mem + W_host + W_comm + W_idle 和一套五步闭环（定天花板、测实际、定位等待、消除或隐藏、复测）。从 GPU-01（[GPU-01｜硬件｜GPU 架构：SM、存储层级与延迟隐藏](./01-arch.md)）开始下潜到单个 SM，由 GPU-24（[GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md)）把整张账算到上线，L6 再把同一本账推到 2026 年的硬件和推理系统，最后回到本页第 7 章做验收。
 
@@ -98,7 +98,7 @@ GPU 很贵，贵的部分是计算单元。它闲着的每一段时间，都是�
 | L3 单机 | GPU-13 到 GPU-16 | 卡等卡、GPU 等 CPU 发射 | 能验收一台 8 卡机并给出单机等待基线 |
 | L4 集群 | GPU-17 到 GPU-20 | 卡等网络、计算等通信、任务等调度、作业等故障恢复 | 能定位千卡作业的通信变慢、挂死和有效训练时间损失 |
 | L5 LLM infra | GPU-21 到 GPU-24 | 并行的通信与气泡、等最慢的专家、decode 等权重与 KV | 能写出带时间账的训推方案，并用实测校准 |
-| L6 进阶专题 | GPU-25 到 GPU-33 | 投机解码、CXL、NVL72、成本、推理引擎、线性注意力、Agent serving、Rubin 与 Dynamo、Tensor Core 代际 | 能判断一项新硬件或新系统消掉了时间账的哪一项、代价是什么 |
+| L6 进阶专题 | GPU-25 到 GPU-34 | 投机解码、CXL、NVL72、成本、推理引擎、线性注意力、Agent serving、Rubin 与 Dynamo、Tensor Core 代际、功耗墙与 SSD 直连 KV | 能判断一项新硬件或新系统消掉了时间账的哪一项、代价是什么 |
 
 ![六级路线：L1 到 L5 由内向外，L6 把同一本账推到新硬件](assets/00-index/fig-04.svg)
 
@@ -194,10 +194,11 @@ L6 每篇都延伸前面某一篇，读之前先读它延伸的那篇：GPU-25�
 | GPU-31（[GPU-31｜LLM｜Agent Workload Serving：会话原语与约束解码](./31-agent-serving.md)） | Agent 多轮请求互等与前缀重算 | 会话粘性、KV TTL 与抢占、外置 KV 池、约束解码开销、turn 级度量；不重讲引擎内部，见 GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)） |
 | GPU-32（[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)） | 下一代硬件与分布式推理框架下的时间账 | Vera Rubin 平台规格、NVFP4、Rubin CPX、FlashMLA/DeepGEMM/DeepEP、NVIDIA Dynamo 分离式推理；等待名目从硬件轴移到调度轴；不重讲 NVL72，见 GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)） |
 | GPU-33（[GPU-33｜LLM｜Tensor Core 三代跃迁：Volta→Turing→Ampere→Hopper，为什么每代都要重写 kernel](./33-tensor-core-generations.md)） | 矩阵单元换代后旧 kernel 等搬运 | Volta→Turing→Ampere→Hopper 的 Tensor Core 指令（wmma、mma.sync、cp.async、wgmma/TMA）与数据通路变化，kernel 为何每代重写；Blackwell 细节交给 GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)） |
+| GPU-34（[GPU-34｜LLM｜功耗墙、AFD 与 SSD 直连 KV：MiniMax-M4 时代的硬件协同账本](./34-power-wall-ssd-kv.md)） | TDP 功耗降频、1M KV 顶穿 HBM 与 AFD 通信拐点 | 基于 MiniMax-M4（arXiv:2612.11484）与 MSA2/MFlashKV：4 KiB NVMe 页对齐与双层前瞻、AFD FP4 SwiGLU 屋顶线与 EP16 拐点、TDP 跨算子频率溢出与 ABBA 纪律、Fast MegaEngine 136 常驻核；配套 `34-power-wall-ssd-kv/` CPU 模拟器 |
 
 放进时间账：L1 主要消 W_mem 并把 T_compute 推近峰值，L2 消 W_host 和一部分 W_idle，L3 消机内的 W_comm 和发射造成的空隙，L4 消跨机的 W_comm 和停机造成的 W_idle，L5 把这些合到模型级的方案里，L6 判断新硬件和新系统改变了哪一项。
 
-> 🔑 **本章要点**：三十三篇按等待从内到外排成六级：L1 八篇、L2 四篇、L3 四篇、L4 四篇、L5 四篇、L6 九篇。每篇只深挖自己负责的那一项，别的等待一句话指向负责的篇。这一章是五步闭环的“定位等待”：先查表确认问题落在哪一项，再读那一篇。
+> 🔑 **本章要点**：三十四篇按等待从内到外排成六级：L1 八篇、L2 四篇、L3 四篇、L4 四篇、L5 四篇、L6 十篇。每篇只深挖自己负责的那一项，别的等待一句话指向负责的篇。这一章是五步闭环的“定位等待”：先查表确认问题落在哪一项，再读那一篇。
 
 ## 第 4 章 · 五条读法：按手上的问题挑一条线
 
@@ -364,7 +365,7 @@ torch.cuda.is_available() 返回 False，最常见的原因是驱动和 CUDA 版
 | 三 | L3：GPU-13 到 GPU-16 | 一份 nccl-tests 结果、一份 nsys 加 ncu 的瓶颈分析、一份单机验收报告 |
 | 四 | L4：GPU-17 到 GPU-20 | 一份网络带宽账、一份 NCCL 调参记录、一份 checkpoint 间隔计算 |
 | 五 | L5：GPU-21 到 GPU-24 | 一份并行方案、一份 EP 通信账、一份 KV 账本、一份综合方案 |
-| 六 | L6：GPU-25 到 GPU-33 | 按第 4 章挑一条线读，交一份新硬件或新系统消掉哪一项等待的评估 |
+| 六 | L6：GPU-25 到 GPU-34 | 按第 4 章挑一条线读，交一份新硬件或新系统消掉哪一项等待的评估 |
 
 ### 每级验收题
 

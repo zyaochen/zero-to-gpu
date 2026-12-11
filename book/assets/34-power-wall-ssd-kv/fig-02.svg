@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 422" width="1200" height="422">
+<rect x="0" y="0" width="1200" height="422" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="26" fill="#1F2329" font-weight="bold" data-role="title">MSA2 双层前瞻腾出 0.36 ms 隐藏窗口，把 0.30 ms 的 SSD 波次完全盖住</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">单层计算 0.18 ms（sim_ssd_kv.py 示意）；第 n-2 层出块号，第 n-1 层异步读盘，第 n 层前就位</text>
+<rect x="40" y="129" width="14" height="14" rx="3" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5"/>
+<text x="62" y="141" font-size="13" fill="#646A73">主干层计算</text>
+<rect x="162.9" y="129" width="14" height="14" rx="3" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="184.9" y="141" font-size="13" fill="#646A73">藏进前瞻窗口的 SSD I/O</text>
+<rect x="368.7" y="129" width="14" height="14" rx="3" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5"/>
+<text x="390.7" y="141" font-size="13" fill="#646A73">消费就位 KV</text>
+<line x1="778.8" y1="186" x2="778.8" y2="322" stroke="#34C724" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="778.8" y="180" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">finish 就位</text>
+<text x="143.5" y="214" font-size="14" fill="#1F2329" text-anchor="end">主干计算流</text>
+<rect x="158.5" y="192" width="308.6" height="34" rx="6" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5" data-role="span"/>
+<text x="312.8" y="213.5" font-size="13" fill="#245BDB" text-anchor="middle">第 n-2 层计算</text>
+<rect x="469.1" y="192" width="308.6" height="34" rx="6" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5" data-role="span"/>
+<text x="623.4" y="213.5" font-size="13" fill="#245BDB" text-anchor="middle">第 n-1 层计算</text>
+<rect x="779.8" y="192" width="308.6" height="34" rx="6" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="span"/>
+<text x="934.1" y="213.5" font-size="13" fill="#2EA121" text-anchor="middle">第 n 层 MSA2</text>
+<text x="143.5" y="258" font-size="14" fill="#1F2329" text-anchor="end">索引与前瞻</text>
+<rect x="158.5" y="236" width="101.5" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="209.2" y="257.5" font-size="13" fill="#646A73" text-anchor="middle">索引选 128 块</text>
+<text x="143.5" y="302" font-size="14" fill="#1F2329" text-anchor="end">MFlashKV 流</text>
+<rect x="262" y="280" width="515.7" height="34" rx="6" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="519.9" y="301.5" font-size="13" fill="#2EA121" text-anchor="middle">submit + 4 KiB NVMe 波次 (0.30 ms)</text>
+<polyline points="157.5,332 1107.4,332" fill="none" stroke="#8F959E" stroke-width="1.5"/>
+<polygon points="1107.4,326 1117.4,332 1107.4,338" fill="#8F959E"/>
+<line x1="157.5" y1="328" x2="157.5" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="157.5" y="352" font-size="12" fill="#646A73" text-anchor="middle">0</text>
+<line x1="468.1" y1="328" x2="468.1" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="468.1" y="352" font-size="12" fill="#646A73" text-anchor="middle">0.18</text>
+<line x1="778.8" y1="328" x2="778.8" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="778.8" y="352" font-size="12" fill="#646A73" text-anchor="middle">0.36</text>
+<line x1="1089.4" y1="328" x2="1089.4" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="1089.4" y="352" font-size="12" fill="#646A73" text-anchor="middle">0.54</text>
+<text x="1125.4" y="336.5" font-size="12" fill="#646A73">ms</text>
+<text x="40" y="398" font-size="12" fill="#646A73" data-role="source">来源：sim_ssd_kv.py（对齐 arXiv:2612.11484 §3.1 与 §3.3.2 两阶段 API）</text>
+</svg>

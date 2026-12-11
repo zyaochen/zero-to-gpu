@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580">
+<rect x="0" y="0" width="1200" height="580" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="27" fill="#1F2329" font-weight="bold" data-role="title">MiniMax-M4 时代的五项时间账：TDP 功耗墙与 4 KiB SSD 对齐进主线</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">把全系列时间账 T = T_compute + W_mem + W_host + W_comm + W_idle 映射到四项硬件协同机制</text>
+<rect x="40" y="128" width="1120" height="88" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="168.8" font-size="18" fill="#646A73" font-weight="bold">T_compute</text>
+<text x="60" y="190.2" font-size="12" fill="#646A73">功耗墙下有效频率</text>
+<rect x="280" y="144" width="426" height="56" rx="8" fill="#FFFFFF" stroke="#F98E8B" stroke-width="1" data-role="layer-chip"/>
+<text x="493" y="167" font-size="14" fill="#1F2329" text-anchor="middle">TDP 功耗-频率耦合</text>
+<text x="493" y="187" font-size="12" fill="#646A73" text-anchor="middle">P_dyn ∝ f^κ (κ＞2)</text>
+<rect x="718" y="144" width="426" height="56" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="931" y="167" font-size="14" fill="#1F2329" text-anchor="middle">能耗导向算子调优</text>
+<text x="931" y="187" font-size="12" fill="#646A73" text-anchor="middle">减片外访存 · 延迟降 6%</text>
+<rect x="40" y="228" width="1120" height="88" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="268.8" font-size="18" fill="#646A73" font-weight="bold">W_mem</text>
+<text x="60" y="290.2" font-size="12" fill="#646A73">HBM 与 NVMe 对齐</text>
+<rect x="280" y="244" width="426" height="56" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="493" y="267" font-size="14" fill="#1F2329" text-anchor="middle">MSA2 128:1 共享 KV</text>
+<text x="493" y="287" font-size="12" fill="#646A73" text-anchor="middle">17.0 KiB/tok · 无旋转 V</text>
+<rect x="718" y="244" width="426" height="56" rx="8" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="layer-chip"/>
+<text x="931" y="267" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">MFlashKV 4 KiB 裸块</text>
+<text x="931" y="287" font-size="12" fill="#646A73" text-anchor="middle">16 tok = 4096 B · 省 99.4% 成本</text>
+<rect x="40" y="328" width="1120" height="88" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="368.8" font-size="18" fill="#646A73" font-weight="bold">W_comm</text>
+<text x="60" y="390.2" font-size="12" fill="#646A73">专家并行拐点</text>
+<rect x="280" y="344" width="426" height="56" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="493" y="367" font-size="14" fill="#1F2329" text-anchor="middle">AFD 分离 EP16</text>
+<text x="493" y="387" font-size="12" fill="#646A73" text-anchor="middle">跨微批共享融合 + INT8 Combine</text>
+<rect x="718" y="344" width="426" height="56" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="931" y="367" font-size="14" fill="#1F2329" text-anchor="middle">Peer-Mapped Arena</text>
+<text x="931" y="387" font-size="12" fill="#646A73" text-anchor="middle">16 B epoch 记录 · 无 NCCL</text>
+<rect x="40" y="428" width="1120" height="88" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="468.8" font-size="18" fill="#646A73" font-weight="bold">W_host + W_idle</text>
+<text x="60" y="490.2" font-size="12" fill="#646A73">发射与等待隐藏</text>
+<rect x="280" y="444" width="426" height="56" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="493" y="467" font-size="14" fill="#1F2329" text-anchor="middle">Fast MegaEngine</text>
+<text x="493" y="487" font-size="12" fill="#646A73" text-anchor="middle">68 层压至 136 核 · 省 4.49 ms</text>
+<rect x="718" y="444" width="426" height="56" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="931" y="467" font-size="14" fill="#1F2329" text-anchor="middle">MSA2 双层前瞻</text>
+<text x="931" y="487" font-size="12" fill="#646A73" text-anchor="middle">submit / finish 盖住 SSD 波次</text>
+<text x="40" y="556" font-size="12" fill="#646A73" data-role="source">来源：本文整理，对照 MiniMax-M4 技术报告（arXiv:2612.11484）§3</text>
+</svg>

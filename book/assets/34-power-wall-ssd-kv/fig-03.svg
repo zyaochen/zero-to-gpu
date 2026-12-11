@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">MSA2 内核较 MSA 全线提速，FP8 解码吞吐达到 8.00 倍</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">SM100 内核相对吞吐（MSA = 1.00×）；共享 KV 与 16-token 块同时压低了反向原子流量</text>
+<text x="130.4" y="165.3" font-size="14" fill="#1F2329" text-anchor="end">BF16 反向</text>
+<rect x="144.4" y="146.4" width="1015.6" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="144.4" y="146.4" width="149" height="28" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="301.3" y="164.9" font-size="13" fill="#646A73">1.54×</text>
+<text x="343" y="164.9" font-size="13" fill="#646A73">· Q-outer 原子流量 57.1%</text>
+<text x="130.4" y="207.3" font-size="14" fill="#1F2329" text-anchor="end">BF16 前向</text>
+<rect x="144.4" y="188.4" width="1015.6" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="144.4" y="188.4" width="385" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="537.4" y="206.9" font-size="13" fill="#245BDB" font-weight="bold">3.98×</text>
+<text x="130.4" y="249.3" font-size="14" fill="#1F2329" text-anchor="end">FP8 Prefill</text>
+<rect x="144.4" y="230.4" width="1015.6" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="144.4" y="230.4" width="433.4" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="585.7" y="248.9" font-size="13" fill="#245BDB" font-weight="bold">4.48×</text>
+<text x="130.4" y="291.3" font-size="14" fill="#1F2329" text-anchor="end">FP8 Decode</text>
+<rect x="144.4" y="272.4" width="1015.6" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="144.4" y="272.4" width="773.9" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="926.3" y="290.9" font-size="13" fill="#2EA121" font-weight="bold">8×</text>
+<text x="952.4" y="290.9" font-size="13" fill="#646A73">· 128:1 共享 KV</text>
+<line x1="241.1" y1="140.4" x2="241.1" y2="306.4" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="241.1" y="324.4" font-size="12" fill="#646A73" text-anchor="middle">MSA 1.0×</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：MiniMax-M4 技术报告 §3.1.2 与 MiniMax-AI/MSA（作者口径）</text>
+</svg>

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 446" width="1200" height="446">
+<rect x="0" y="0" width="1200" height="446" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="26" fill="#1F2329" font-weight="bold" data-role="title">AFD 解码下 EP16 吞吐最高，EP8 受权重带宽拖累而 EP32 撞 Combine 墙</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">sim_afd_ep.py（256 token/GPU，384 专家，INT8 combine）；绿色列为最优点</text>
+<rect x="40" y="128" width="1120" height="254" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1" data-role="table"/>
+<rect x="41" y="129" width="1118" height="43" rx="11" fill="#F5F6F7"/>
+<rect x="41" y="160" width="1118" height="12" fill="#F5F6F7"/>
+<rect x="583.8" y="129" width="288.1" height="252" fill="#F0FBEF"/>
+<rect x="583.8" y="129" width="288.1" height="43" fill="#E4FAE1"/>
+<line x1="40" y1="172" x2="1160" y2="172" stroke="#DEE0E3" stroke-width="1"/>
+<line x1="41" y1="214" x2="1159" y2="214" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="256" x2="1159" y2="256" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="298" x2="1159" y2="298" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="340" x2="1159" y2="340" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="583.8" y1="129" x2="583.8" y2="381" stroke="#8EE085" stroke-width="1"/>
+<line x1="871.9" y1="129" x2="871.9" y2="381" stroke="#8EE085" stroke-width="1"/>
+<rect x="40" y="128" width="1120" height="254" rx="12" fill="none" stroke="#DEE0E3" stroke-width="1"/>
+<text x="58" y="155" font-size="14" fill="#1F2329" font-weight="bold">指标</text>
+<text x="313.7" y="155" font-size="14" fill="#1F2329" font-weight="bold">EP8（偏小）</text>
+<text x="601.8" y="155" font-size="14" fill="#2EA121" font-weight="bold">EP16（最优）</text>
+<text x="889.9" y="155" font-size="14" fill="#1F2329" font-weight="bold">EP32（偏大）</text>
+<text x="58" y="197.9" font-size="14" fill="#1F2329">每卡专家数</text>
+<text x="313.7" y="197.9" font-size="14" fill="#1F2329">48 个</text>
+<text x="601.8" y="197.9" font-size="14" fill="#2EA121" font-weight="bold">24 个</text>
+<text x="889.9" y="197.9" font-size="14" fill="#1F2329">12 个</text>
+<text x="58" y="239.9" font-size="14" fill="#1F2329">每卡权重读取</text>
+<text x="313.7" y="239.9" font-size="14" fill="#D83931" font-weight="bold">2.97 GB（2 倍）</text>
+<text x="601.8" y="239.9" font-size="14" fill="#2EA121" font-weight="bold">1.49 GB</text>
+<text x="889.9" y="239.9" font-size="14" fill="#1F2329">0.74 GB</text>
+<text x="58" y="281.9" font-size="14" fill="#1F2329">权重 / 计算耗时</text>
+<text x="313.7" y="281.9" font-size="14" fill="#1F2329">0.929 / 0.188 ms</text>
+<text x="601.8" y="281.9" font-size="14" fill="#2EA121" font-weight="bold">0.464 / 0.188 ms</text>
+<text x="889.9" y="281.9" font-size="14" fill="#1F2329">0.232 / 0.188 ms</text>
+<text x="58" y="323.9" font-size="14" fill="#1F2329">Combine 通信耗时</text>
+<text x="313.7" y="323.9" font-size="14" fill="#1F2329">0.086 ms</text>
+<text x="601.8" y="323.9" font-size="14" fill="#2EA121" font-weight="bold">0.121 ms</text>
+<text x="889.9" y="323.9" font-size="14" fill="#D83931" font-weight="bold">0.467 ms（撞墙）</text>
+<text x="58" y="365.9" font-size="14" fill="#1F2329">单步耗时 / 吞吐</text>
+<text x="313.7" y="365.9" font-size="14" fill="#1F2329">1.014 ms · 252k tps</text>
+<text x="601.8" y="365.9" font-size="14" fill="#2EA121" font-weight="bold">0.586 ms · 437k tps</text>
+<text x="889.9" y="365.9" font-size="14" fill="#1F2329">0.699 ms · 366k tps</text>
+<text x="40" y="422" font-size="12" fill="#646A73" data-role="source">来源：sim_afd_ep.py（模型公式对齐 arXiv:2612.11484 §3.3.3）</text>
+</svg>
