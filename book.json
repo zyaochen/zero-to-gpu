@@ -1,0 +1,24 @@
+{
+  "title": "从 0 开始 GPU 优化",
+  "repo": "zero-to-gpu",
+  "github_user": "zyaochen",
+  "author": "陈子瑶",
+  "description": "从硬件到集群：性能账本、访存与 GEMM、Tensor Core、互联、NCCL、K8s 调度、可靠性与推理系统。",
+  "prefix": "GPU",
+  "index_stage": "索引",
+  "index_assets": "00-index",
+  "stages": [
+    "硬件",
+    "系统",
+    "单机",
+    "集群",
+    "LLM"
+  ],
+  "min_cjk": 6800,
+  "banned_phrases": [
+    "按五步闭环",
+    "KNOWN_ISSUES.md",
+    "code_outputs.md"
+  ],
+  "require_colab": true
+}

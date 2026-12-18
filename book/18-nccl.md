@@ -244,7 +244,7 @@ ncclras -p 28028
 
 拿到 `fr_trace` 汇总表后，如果绝大多数 rank 都卡在第 $`N`$ 次集合通信，唯独某个 rank 停在第 $`N-1`$ 次（或压根没发起第 $`N`$ 次），立刻就能把它揪出来——接着检查该 rank 的 Python 调用栈（代码条件分支错位）或它所在节点的硬件/网卡健康度（回到 GPU-16、GPU-17 与 GPU-20）。
 
-按挂死发生的阶段还可以快速区分三类典型故障签名：如果作业连第一步计算都没进、卡在 `init_process_group` 或第一次通信建环，八成是带外控制面网络（OOB Bootstrap）选错了网卡（如误选了 Docker 虚拟网桥或不可达内网口），打开 `NCCL_DEBUG_SUBSYS=INIT,BOOTSTRAP,NET` 并显式用 `NCCL_SOCKET_IFNAME` 绑定管理网卡即可秒解；如果训练稳定跑了几百步后突然在某一次 `all_reduce` 停住、且 Flight Recorder 显示所有 rank 都已经进入第 $`N`$ 次调用却无一返回，则重点转向底层物理通道（某条 IB/RoCE 链路闪断、PFC 死锁或某张 GPU 触发 Xid 74/79 掉线）；如果只有一个 rank 根本没进第 $`N`$ 次调用，则基本可锁定为应用层控制流不对称（例如某张卡的数据集提前读到 EOF、早停条件各卡不一致，或在条件判断里漏包了同步操作）。
+按挂死发生的阶段还可以快速区分三类典型故障签名：如果作业连第一步计算都没进、卡在 `init_process_group` 或第一次通信建环，八成是带外控制面网络（OOB Bootstrap）选错了网卡（如误选了 Docker 虚拟网桥或不可达私网口），打开 `NCCL_DEBUG_SUBSYS=INIT,BOOTSTRAP,NET` 并显式用 `NCCL_SOCKET_IFNAME` 绑定管理网卡即可秒解；如果训练稳定跑了几百步后突然在某一次 `all_reduce` 停住、且 Flight Recorder 显示所有 rank 都已经进入第 $`N`$ 次调用却无一返回，则重点转向底层物理通道（某条 IB/RoCE 链路闪断、PFC 死锁或某张 GPU 触发 Xid 74/79 掉线）；如果只有一个 rank 根本没进第 $`N`$ 次调用，则基本可锁定为应用层控制流不对称（例如某张卡的数据集提前读到 EOF、早停条件各卡不一致，或在条件判断里漏包了同步操作）。
 
 ## 第 9 章 · 环境变量：先看清再改
 
