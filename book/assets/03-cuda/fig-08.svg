@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">同步错在 launch 即报，异步错拖到下一次检查才冒头</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">CUDA 按主机线程维护错误状态，未用 cudaGetLastError 清零前会被后续所有 API 重复返回</text>
+<rect x="40" y="134.4" width="1120" height="212" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1" data-role="table"/>
+<rect x="41" y="135.4" width="1118" height="43" rx="11" fill="#F5F6F7"/>
+<rect x="41" y="166.4" width="1118" height="12" fill="#F5F6F7"/>
+<rect x="41" y="220.4" width="1118" height="42" fill="#FEF1F1"/>
+<line x1="40" y1="178.4" x2="1160" y2="178.4" stroke="#DEE0E3" stroke-width="1"/>
+<line x1="41" y1="220.4" x2="1159" y2="220.4" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="262.4" x2="1159" y2="262.4" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="304.4" x2="1159" y2="304.4" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="220.4" x2="1159" y2="220.4" stroke="#F98E8B" stroke-width="1"/>
+<line x1="41" y1="262.4" x2="1159" y2="262.4" stroke="#F98E8B" stroke-width="1"/>
+<rect x="40" y="134.4" width="1120" height="212" rx="12" fill="none" stroke="#DEE0E3" stroke-width="1"/>
+<text x="58" y="161.4" font-size="14" fill="#1F2329" font-weight="bold">错误阶段 / 场景</text>
+<text x="224.5" y="161.4" font-size="14" fill="#1F2329" font-weight="bold">典型原因</text>
+<text x="554" y="161.4" font-size="14" fill="#1F2329" font-weight="bold">首次暴露时机</text>
+<text x="806.5" y="161.4" font-size="14" fill="#1F2329" font-weight="bold">检查与定位手段</text>
+<text x="58" y="204.3" font-size="14" fill="#1F2329">同步配置错误</text>
+<text x="224.5" y="204.3" font-size="14" fill="#1F2329">grid / block 维度超限、非法参数</text>
+<text x="554" y="204.3" font-size="14" fill="#1F2329">launch 后立刻报出</text>
+<text x="806.5" y="204.3" font-size="14" fill="#1F2329">launch 后紧跟 cudaGetLastError()</text>
+<text x="58" y="246.3" font-size="14" fill="#D83931" font-weight="bold">异步执行错误</text>
+<text x="224.5" y="246.3" font-size="14" fill="#D83931" font-weight="bold">越界访存、非法地址、共享内存竞争</text>
+<text x="554" y="246.3" font-size="14" fill="#D83931" font-weight="bold">后续同步或下一次 API 调用</text>
+<text x="806.5" y="246.3" font-size="14" fill="#D83931" font-weight="bold">CUDA_LAUNCH_BLOCKING=1 锁定行号</text>
+<text x="58" y="288.3" font-size="14" fill="#1F2329">残留错误状态</text>
+<text x="224.5" y="288.3" font-size="14" fill="#1F2329">先前异步错误未重置</text>
+<text x="554" y="288.3" font-size="14" fill="#1F2329">此后每个 API 重复报同一错</text>
+<text x="806.5" y="288.3" font-size="14" fill="#1F2329">cudaGetLastError() 读取并重置</text>
+<text x="58" y="330.3" font-size="14" fill="#2EA121" font-weight="bold">开发期根因定位</text>
+<text x="224.5" y="330.3" font-size="14" fill="#1F2329">精确定位出错线程、越界字节与源码行</text>
+<text x="554" y="330.3" font-size="14" fill="#1F2329">小输入复现即可</text>
+<text x="806.5" y="330.3" font-size="14" fill="#1F2329">compute-sanitizer + nvcc -lineinfo</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：NVIDIA CUDA Programming Guide — Error Handling；Compute Sanitizer 文档</text>
+</svg>

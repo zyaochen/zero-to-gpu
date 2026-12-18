@@ -1,0 +1,42 @@
+{
+  "type": "compare",
+  "title": "融合 4 个逐元素算子：显存搬运和理论下限同降 4 倍",
+  "subtitle": "H100 SXM（3.35 TB/s），64M BF16 元素（128 MiB）；ReLU → GELU → Dropout → LayerNorm",
+  "source": "来源：NVIDIA GPU Performance Background Guide；sim_regime.py fuse --n 4（H100 SXM）",
+  "cards": [
+    {
+      "title": "分开跑（4 个 kernel）",
+      "subtitle": "每步中间结果都回写再读出 HBM",
+      "icon": "×",
+      "tone": "risk",
+      "verdict": "4 次 HBM 往返",
+      "rows": [
+        { "k": "每步 HBM 读写", "v": "各 256 MiB（读 + 写）" },
+        { "k": "总搬运量", "v": "1,024 MiB", "tone": "risk" },
+        { "k": "理论下限", "v": "320.5 µs", "tone": "risk" },
+        { "k": "kernel 发射次数", "v": "4 次" },
+        { "k": "片上内存压力", "v": "低" }
+      ]
+    },
+    {
+      "title": "融合跑（1 个 kernel）",
+      "subtitle": "一次读入，片上连续完成 4 步再写出",
+      "icon": "✓",
+      "tone": "good",
+      "primary": true,
+      "verdict": "提速 4.0×",
+      "rows": [
+        { "k": "每步 HBM 读写", "v": "中间值留寄存器 / SMEM" },
+        { "k": "总搬运量", "v": "256 MiB", "tone": "good" },
+        { "k": "理论下限", "v": "80.1 µs", "tone": "good" },
+        { "k": "kernel 发射次数", "v": "1 次（摊销启动开销）" },
+        { "k": "片上内存压力", "v": "需防寄存器溢出" }
+      ]
+    }
+  ],
+  "footline": {
+    "label": "边界",
+    "text": "融合后算术强度仍在约 1 FLOP/B，依然带宽受限；进一步提速靠降精度（FP8 / FP4）减少每元素字节。",
+    "tone": "contrast"
+  }
+}

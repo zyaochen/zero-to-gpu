@@ -6,23 +6,23 @@
 
 **使用方式**：第 1 到 3 章讲为什么换、怎样更新、混合比例。第 4、5 章算显存和速度。第 6 到 8 章讲推理系统要改的地方：前缀缓存、显存池、投机解码和张量并行。第 9 章讲什么时候值得换，第 10 章给清单和自测。
 
-**代码**：本篇没有配套代码，文中算例由主编按公开配置和论文核算，第 10 章给出可以自己写的练习。
+**代码**：配套目录 [`30-linear-attention/`](../30-linear-attention/) 包含 `sim_linear_attn.py`（Qwen3-Next 与 Kimi Linear 的混合显存账、KV 与固定状态平衡点、状态检查点显存膨胀与双池并发上限搜索）和 `test_gpu30.py`（纯 Python 3.9+ 标准库，CPU 直接运行），在线运行见 [Colab 入口](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/30-linear-attention.ipynb)。
 
-<b>🧭 主线位置</b>：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 T = T_compute + W_mem + W_host + W_comm + W_idle。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 怎样决定解码的 W_mem 和并发上限，GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）比较两个推理引擎怎样管理 KV。本篇看模型侧把大部分 KV 换成固定大小的状态以后，W_mem 随上下文增长的斜率怎样变小，以及系统侧的缓存管理要怎样跟着改。GPU-31（[GPU-31｜LLM｜Agent Workload Serving：会话原语与约束解码](./31-agent-serving.md)）接着讲 Agent 负载。
+**🧭 主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 怎样决定解码的 $`W_{\text{mem}}`$ 和并发上限，GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）比较两个推理引擎怎样管理 KV。本篇看模型侧把大部分 KV 换成固定大小的状态以后，$`W_{\text{mem}}`$ 随上下文增长的斜率怎样变小，以及系统侧的缓存管理要怎样跟着改。GPU-31（[GPU-31｜LLM｜Agent Workload Serving：会话原语与约束解码](./31-agent-serving.md)）接着讲 Agent 负载。
 
 ## 导读 · 先给结论
 
-- <b>KV 随上下文增长，状态不增长。</b>Llama 3 70B 在 1048576 个 token 时 KV 约 343.60 GB；线性注意力用常数大小的状态代替它，但纯线性受状态容量限制（第 1 章）。[[1]](https://arxiv.org/pdf/2006.16236)[[2]](https://arxiv.org/pdf/2510.26692)
-- <b>更新规则越来越细。</b>Gated DeltaNet 用门 αt 控制衰减，KDA 把每头一个门细化为每通道一个门（第 2 章）。[[3]](https://arxiv.org/pdf/2412.06464)[[2]](https://arxiv.org/pdf/2510.26692)
-- <b>上线的模型都是混合的。</b>Qwen3-Next 是 36 层线性加 12 层全注意力，Kimi Linear 是 20 层 KDA 加 7 层 MLA（第 3 章）。[[4]](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct)[[5]](https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct/raw/main/config.json)
-- <b>短上下文时状态是大头。</b>Qwen3-Next 的 KV 与 FP32 状态在约 3072 个 token 处相等；Kimi Linear 在 1048576 个 token 时比全 MLA 省 73.9%（第 4 章）。[[4]](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct)[[2]](https://arxiv.org/pdf/2510.26692)
-- <b>速度收益在长上下文。</b>Kimi Linear 在 4k 到 16k 时 prefill 和 MLA 相当，1M 时 prefill 快 2.9 倍、解码每 token 快 6.3 倍（第 5 章）。[[2]](https://arxiv.org/pdf/2510.26692)
-- <b>前缀缓存变成状态存档，显存分成两个池。</b>状态只能在少数位置存；并发数由先满的那个池决定（第 6、7 章）。[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)
-- <b>投机解码要回滚状态，张量并行按头切。</b>状态缓冲会压低并发；按头切分时递推不需要跨卡通信（第 8 章）。[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)
+- **KV 随上下文增长，状态不增长**。Llama 3 70B 在 1,048,576 个 token 时 KV 约 343.60 GB；线性注意力用常数大小的状态代替它，但纯线性受状态容量限制（第 1 章）。[[1]](https://arxiv.org/pdf/2006.16236)[[2]](https://arxiv.org/pdf/2510.26692)
+- **更新规则越来越细**。Gated DeltaNet 用门 $`\alpha_t`$ 控制衰减，KDA 把每头一个门细化为每通道一个门（第 2 章）。[[3]](https://arxiv.org/pdf/2412.06464)[[2]](https://arxiv.org/pdf/2510.26692)
+- **上线的模型都是混合的**。Qwen3-Next 是 36 层线性加 12 层全注意力，Kimi Linear 是 20 层 KDA 加 7 层 MLA（第 3 章）。[[4]](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct)[[5]](https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct/raw/main/config.json)
+- **短上下文时状态是大头**。Qwen3-Next 的 KV 与 FP32 状态在 3,072 个 token 处相等；Kimi Linear 在 1,048,576 个 token 时比全 MLA 省 73.9%（第 4 章）。[[4]](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct)[[2]](https://arxiv.org/pdf/2510.26692)
+- **速度收益在长上下文**。Kimi Linear 在 4k 到 16k 时 prefill 和 MLA 相当，1M 时 prefill 快 2.9 倍、解码每 token 快 6.3 倍（第 5 章）。[[2]](https://arxiv.org/pdf/2510.26692)
+- **前缀缓存变成状态存档，显存分成两个池**。状态只能在少数位置存；并发数由先满的那个池决定（第 6、7 章）。[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)
+- **投机解码要回滚状态，张量并行按头切**。状态缓冲会压低并发；按头切分时递推不需要跨卡通信（第 8 章）。[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)
 
 ![KV 变少了但没有消失，系统侧多了一个固定大小的状态要管](assets/30-linear-attention/fig-01.svg)
 
-<b>📎 与系列其他文档的分工</b>：GPU-21（[GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)）讲张量并行的通信。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 和分页。GPU-25（[GPU-25｜LLM｜投机解码：αK 与 MTP / EAGLE 谱系](./25-speculative.md)）讲投机解码。GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）讲 SGLang 和 vLLM 的缓存与调度。本篇只讲混合线性注意力模型给推理系统带来的变化，模型训练和质量评估不展开。
+**📎 与系列其他文档的分工**：GPU-21（[GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)）讲张量并行的通信。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 和分页。GPU-25（[GPU-25｜LLM｜投机解码：αK 与 MTP / EAGLE 谱系](./25-speculative.md)）讲投机解码。GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）讲 SGLang 和 vLLM 的缓存与调度。本篇只讲混合线性注意力模型给推理系统带来的变化，模型训练和质量评估不展开。
 
 ## 第 1 章 · 为什么要换注意力：KV 随上下文增长，状态不增长
 
@@ -40,19 +40,7 @@
 
 ![全注意力的 KV 随上下文线性增长，1M 上下文要 343.60 GB](assets/30-linear-attention/fig-02.svg)
 
-放进时间账：全注意力解码每步要读的 KV 随上下文线性增长，是 W_mem 里随上下文变大的那一块。线性注意力层把这一块换成读一个固定大小的状态，上下文再长，这部分也不变。
-
-按五步闭环看换注意力：
-
-- **定天花板**：按层数、头数、上下文算出全注意力的 KV 和线性层的状态。
-- **测实际**：在目标上下文长度上量显存占用和每 token 延迟。
-- **定位等待**：长上下文时解码的 W_mem 是否主要来自 KV。
-- **消除或隐藏**：在质量可接受的前提下，换用混合线性注意力的模型。
-- **复测**：同样上下文下的并发数和每 token 延迟。
-
-一个常见的误区是以为线性注意力模型完全没有 KV。现象是按“没有 KV”做容量规划，上线后长上下文请求照样把显存占满。原因是实际模型都是混合架构，全注意力层的 KV 仍然随上下文增长。改法是按模型配置分别算全注意力层的 KV 和线性层的状态，两者相加才是一个请求的显存。
-
-> 🔑 **本章要点**：Llama 3 70B 每 token 的 KV 是 327680 字节，1048576 个 token 的上下文要约 343.60 GB。线性注意力用常数大小的状态代替随上下文增长的 KV，但纯线性结构受状态容量限制，实际模型都是混合架构，KV 只是变少了。这一章是五步闭环的“定天花板”：先算清 KV 和状态各有多大。
+放进时间账：全注意力解码每步要读的 KV 随上下文线性增长，是 $`W_{\text{mem}}`$ 里随上下文变大的那一块；线性注意力层把这一块换成读一个固定大小的状态，上下文再长这部分也不变。做容量规划时切忌按「线性注意力没有 KV」估算——实际模型都是混合架构，全注意力层的 KV 依然随长度增长，单请求显存必须是全注意力 KV 与线性层状态之和。
 
 ## 第 2 章 · 从 DeltaNet 到 KDA：状态怎样更新决定了它能记住什么
 
@@ -60,7 +48,13 @@
 
 ### delta 规则与门控
 
-最早的线性注意力只是把每个 token 的键值外积累加进状态，没有办法删掉旧内容。DeltaNet 用了 delta 规则：写入新的键值对时，按新键把对应的旧值替换掉[[3]](https://arxiv.org/pdf/2412.06464)，相当于做一次在线的纠错。Gated DeltaNet 在这个基础上加了一个门控，更新规则是 St = St−1 (αt(I− βtktk⊺t )) + βtvtk⊺t[[3]](https://arxiv.org/pdf/2412.06464)。其中 αt 是一个随数据变化、取值在 0 到 1 之间的门，控制状态衰减[[3]](https://arxiv.org/pdf/2412.06464)；把 αt 设得接近 0，就能迅速清空记忆[[3]](https://arxiv.org/pdf/2412.06464)。论文报告，Gated DeltaNet 在多项基准上超过了 Mamba2 和 DeltaNet[[3]](https://arxiv.org/pdf/2412.06464)。Qwen3-Next 的线性层用的就是 Gated DeltaNet[[4]](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct)。
+最早的线性注意力只是把每个 token 的键值外积累加进状态，没有办法删掉旧内容。DeltaNet 用了 delta 规则：写入新的键值对时，按新键把对应的旧值替换掉[[3]](https://arxiv.org/pdf/2412.06464)，相当于做一次在线的纠错。Gated DeltaNet 在这个基础上加了一个门控，更新规则为：
+
+$$
+S_t = S_{t-1}\bigl(\alpha_t (I - \beta_t k_t k_t^\top)\bigr) + \beta_t v_t k_t^\top
+$$
+
+其中 $`\alpha_t \in (0, 1)`$ 是一个随数据变化的门，控制状态衰减[[3]](https://arxiv.org/pdf/2412.06464)；把 $`\alpha_t`$ 设得接近 0，就能迅速清空记忆[[3]](https://arxiv.org/pdf/2412.06464)。论文报告，Gated DeltaNet 在多项基准上超过了 Mamba2 和 DeltaNet[[3]](https://arxiv.org/pdf/2412.06464)。Qwen3-Next 的线性层用的就是 Gated DeltaNet[[4]](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct)。
 
 ### KDA：每个通道各忘各的
 
@@ -68,21 +62,9 @@ Kimi Delta Attention（KDA）在 Gated DeltaNet 的基础上加了更细粒度�
 
 ![更新规则一步步变细：替换旧值、按头遗忘、按通道遗忘](assets/30-linear-attention/fig-03.svg)
 
-对推理系统来说，这些更新规则有两点共同之处。其一，状态的大小只由头数和头维度决定，和上下文长度无关，第 4 章会算具体数字。其二，状态必须按 token 顺序更新，第 t 个 token 的状态依赖第 t−1 个，prefill 不能像全注意力那样把所有 token 完全并行地算，第 5 章会讲怎样分块并行。
+对推理系统来说，这些更新规则有两点共同之处。其一，状态的大小只由头数和头维度决定，和上下文长度无关，第 4 章会算具体数字。其二，状态必须按 token 顺序更新，第 $`t`$ 个 token 的状态依赖第 $`t-1`$ 个，prefill 不能像全注意力那样把所有 token 完全并行地算，第 5 章会讲怎样分块并行。
 
-放进时间账：更新规则决定每个 token 的计算量（T_compute）和状态的大小（解码时每步要读写的 W_mem）。KDA 的门控更细，计算稍多，状态大小和 Gated DeltaNet 相同。
-
-按五步闭环看更新规则：
-
-- **定天花板**：按头数和头维度算出每层状态的元素数。
-- **测实际**：用对应的 kernel 量每层 prefill 和解码的耗时。
-- **定位等待**：看线性层的时间花在状态读写还是门控计算上。
-- **消除或隐藏**：用分块并行的 kernel，避免逐 token 递推。
-- **复测**：线性层在长上下文下的耗时基本不随长度增长。
-
-一个常见的误区是把这几种模型的差别只看成精度问题，和推理系统无关。现象是换模型时沿用旧的 kernel 和缓存逻辑，结果跑不起来或者很慢。原因是门控的粒度和转移矩阵的形式不同，kernel 和状态的管理方式都要跟着变。改法是换模型时同时确认推理引擎对这种层有专门的 kernel 支持。
-
-> 🔑 **本章要点**：DeltaNet 用 delta 规则替换旧的键值对；Gated DeltaNet 加了随数据变化的门 αt，能迅速清空记忆，更新规则是 St = St−1 (αt(I− βtktk⊺t )) + βtvtk⊺t；KDA 把每头一个门细化为每通道一个门，并用特化的 DPLR 形式保证分块并行的效率。状态大小与上下文无关，但必须按顺序更新。这一章是五步闭环的“定天花板”：先弄清状态怎样更新。
+放进时间账：更新规则决定每个 token 的计算量（$`T_{\text{compute}}`$）和状态的大小（解码时每步要读写的 $`W_{\text{mem}}`$）。KDA 的门控更细，计算稍多，状态大小和 Gated DeltaNet 相同。千万不要把这几种线性层的区别只看成训练精度差异——门控粒度和转移矩阵形式不同，底层分块并行 kernel 与状态缓存格式都要随之匹配，换模型前必须先核实推理引擎已经提供该层的专用 kernel。
 
 ## 第 3 章 · 混合比例：三层线性配一层全注意力
 
@@ -100,19 +82,7 @@ Kimi Linear 把 KDA 和全注意力层按统一的 3:1 交错[[2]](https://arxiv
 
 对推理系统，混合比例直接决定两件事。先是 KV 的总量：只有全注意力层有 KV，Kimi Linear 的 KV 约是全部 27 层都用 MLA 时的 7 ÷ 27，第 4 章细算。再是每一层的类型不同，引擎要同时管理两种缓存：全注意力层的分页 KV，线性层的固定大小状态，第 6、7 章讲这带来的新问题。
 
-放进时间账：混合比例把 W_mem 拆成两部分，全注意力层的 KV 读取随上下文增长，线性层的状态读取不随上下文变化。全注意力层越少，长上下文时 W_mem 增长得越慢。
-
-按五步闭环看混合比例：
-
-- **定天花板**：从配置文件数出线性层和全注意力层各有多少。
-- **测实际**：在长上下文上量两类层各自的耗时占比。
-- **定位等待**：长上下文时耗时是否集中在少数全注意力层。
-- **消除或隐藏**：对全注意力层继续用分页、前缀缓存和 KV 分层这些既有手段。
-- **复测**：总 KV 和每 token 延迟随上下文的增长斜率。
-
-一个常见的误区是看到“3:1”就按四分之一估算 KV。现象是估算和实际差一截。原因是具体层数要看配置，Kimi Linear 是 20 层 KDA 加 7 层 MLA，不是严格的 3:1；全注意力层的 KV 结构（GQA 还是 MLA）也各不相同。改法是直接从配置文件读层类型列表和每层的 KV 维度来算。
-
-> 🔑 **本章要点**：Qwen3-Next 48 层是 12 组“3 层 Gated DeltaNet 加 1 层门控注意力”，即 36 层线性、12 层全注意力；Kimi Linear 按 3:1 交错 KDA 和 MLA，配置里是 20 层 KDA、7 层 MLA，MLA 层不用位置编码。混合比例决定 KV 剩多少，也让引擎要同时管理两种缓存。这一章是五步闭环的“定天花板”：从配置文件读出每层的类型。
+放进时间账：混合比例把 $`W_{\text{mem}}`$ 拆成两部分，全注意力层的 KV 读取随上下文增长，线性层的状态读取不随上下文变化。全注意力层越少，长上下文时 $`W_{\text{mem}}`$ 增长得越慢。注意看到「3:1」时不能直接按四分之一粗估 KV——像 Kimi Linear 实际是 20 层 KDA 配 7 层 MLA（$`7/27 \approx 25.9\%`$），且每层是 GQA 还是 MLA 差别极大，必须直接从模型 `config.json` 的层类型列表与每层维度精算。
 
 ## 第 4 章 · 显存账：短上下文时状态是大头，长上下文时 KV 仍是大头
 
@@ -128,23 +98,43 @@ Kimi Linear 把 KDA 和全注意力层按统一的 3:1 交错[[2]](https://arxiv
 
 全注意力是 7 层 MLA[[5]](https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct/raw/main/config.json)。主编按 MLA 每层每个 token 缓存 kv_lora_rank 加 qk_rope_head_dim 共 576 个元素估算（配置为 512 和 64[[5]](https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct/raw/main/config.json)；MLA 层不用位置编码，实际缓存可能更小），每个 token 的 KV 是 8064 字节；如果 27 层全用 MLA，是 31104 字节，混合模型只有全 MLA 的 25.9%。KDA 是 20 层、每层 32 个头、头维度 128[[5]](https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct/raw/main/config.json)，一个请求的状态按 FP32 约 41.9 MB。
 
-和全 MLA 比：上下文 4096 时省 41.2%，131072 时省 73.0%，1048576 时省 73.9%。上下文越长，越接近只剩全注意力层那 7 ÷ 27 的 KV。技术报告给的数是 KV 最多减少 75%[[2]](https://arxiv.org/pdf/2510.26692)，和这个估算的量级一致。
+一个混合模型请求的总缓存显存由两部分组成，KV 与固定状态相等的平衡点上下文长度为：
+
+$$
+M_{\text{req}}(L) = b_{\text{KV}} \cdot L + M_{\text{state}}, \qquad L_{\text{eq}} = \frac{M_{\text{state}}}{b_{\text{KV}}}
+$$
+
+运行 `30-linear-attention/sim_linear_attn.py` 直接复现 Llama-3-70B 基线以及 Qwen3-Next、Kimi Linear 的逐长度显存账：
+
+```bash
+cd 30-linear-attention
+python3 sim_linear_attn.py
+```
+
+```text
+=== 1. Hybrid Memory Ledger (Full KV vs Linear State) ===
+Llama-3-70B full GQA @ 1M ctx : 343.60 GB/req (327680 B/tok)
+
+Qwen3-Next-80B-A3B (36 linear + 12 full): KV=24576 B/tok (25.0% of full)
+  State/req: FP32=75.5 MB (KV=State @ 3072 tok), BF16=37.7 MB (@ 1536 tok)
+   Context   KV(GB) Total(GB) FullBase(GB)  Savings  Dominant
+      4096    0.101     0.176        0.403    56.2%  kv
+     32768    0.805     0.881        3.221    72.7%  kv
+    262144    6.442     6.518       25.770    74.7%  kv
+
+Kimi-Linear-48B-A3B (20 linear + 7 full): KV=8064 B/tok (25.9% of full)
+  State/req: FP32=41.9 MB (KV=State @ 5201 tok), BF16=21.0 MB (@ 2601 tok)
+   Context   KV(GB) Total(GB) FullBase(GB)  Savings  Dominant
+      4096    0.033     0.075        0.127    41.2%  state
+    131072    1.057     1.099        4.077    73.0%  kv
+   1048576    8.456     8.498       32.615    73.9%  kv
+```
+
+可以看到，上下文越长越接近只剩全注意力层那 $`7 / 27`$ 的 KV，技术报告给出的 KV 最多减少 75%[[2]](https://arxiv.org/pdf/2510.26692) 与此完全吻合；但反过来，Kimi Linear 在 4,096 token 下主导项仍然是固定状态（FP32 下平衡点在 5,201 token），Qwen3-Next 在 3,072 token 以下也是状态比 KV 更大。
 
 ![Qwen3-Next：约 3072 个 token 以下，状态比 KV 还大](assets/30-linear-attention/fig-05.svg)
 
-放进时间账：显存决定能开多大的批，批大小又决定解码时权重读取被分摊得多薄。混合模型在长上下文时 KV 少了约四分之三，同样的显存能放更多请求，W_mem 被摊得更薄；短上下文时省得不多，状态反而是主要开销。
-
-按五步闭环看显存账：
-
-- **定天花板**：按配置算出每 token 的 KV 和每请求的状态，再按上下文分布加总。
-- **测实际**：读引擎启动日志里 KV 池和状态池的大小。
-- **定位等待**：并发上不去时，是 KV 池满还是状态池满。
-- **消除或隐藏**：短上下文为主时关注状态池，长上下文为主时关注 KV 池。
-- **复测**：在目标上下文分布下的最大并发数。
-
-一个常见的误区是只在长上下文上估算线性注意力的收益。现象是用在短对话服务上，并发数没有比全注意力模型高多少。原因是 4096 个 token 时 Qwen3-Next 每个请求的 FP32 状态约 0.075 GB，比 KV 的 0.101 GB 小不了多少，省下的 KV 有限。改法是按自己业务的上下文长度分布来算收益。
-
-> 🔑 **本章要点**：Qwen3-Next 每 token KV 是 24576 字节，每请求 FP32 状态约 75.5 MB，两者在约 3072 个 token 处相等；Kimi Linear 混合 KV 只有全 MLA 的 25.9%，上下文 1048576 时总显存省 73.9%，接近报告的 75%。短上下文时状态是大头，长上下文时 KV 仍是大头。这一章是五步闭环的“测实际”：按上下文分布算两块显存。
+放进时间账：显存决定能开多大的批，批大小又决定解码时权重读取被分摊得多薄。混合模型在长上下文时 KV 少了约四分之三，同样的显存能放更多请求，$`W_{\text{mem}}`$ 被摊得更薄；而在短对话业务里，每请求几十 MB 的固定状态抵消了大部分 KV 节省，规划收益时必须按自身业务的真实上下文长度分布来算。
 
 ## 第 5 章 · 时间账：长上下文才拉开差距，短上下文和全注意力相当
 
@@ -164,19 +154,7 @@ Qwen3-Next 的模型卡说，在 32K 以上的上下文，Qwen3-Next-80B-A3B-Bas
 
 这些数说明一件事：混合线性注意力的收益集中在长上下文。4k 到 16k 时 prefill 和全注意力相当，解码的收益主要来自 KV 变少后批能开大。如果业务的上下文多数只有几千 token，换模型带来的速度提升有限。
 
-放进时间账：prefill 的 T_compute 在长上下文时由全注意力层的平方项主导，线性层把这部分换成线性项；解码的 W_mem 里 KV 读取减少，加上批变大，每个 token 分到的权重读取更少。
-
-按五步闭环看时间账：
-
-- **定天花板**：按上下文长度分别估算全注意力层和线性层的 prefill 计算量。
-- **测实际**：在 4k、32k、128k 上分别量 TTFT 和每 token 延迟。
-- **定位等待**：长上下文时耗时集中在全注意力层还是线性层的 kernel。
-- **消除或隐藏**：线性层用分块并行的 kernel；解码时把省下的显存用来开大批。
-- **复测**：在业务的上下文分布上对比全注意力模型。
-
-一个常见的误区是拿 1M 上下文的 6 倍加速去估算短上下文业务的收益。现象是换了模型，短对话的延迟和吞吐几乎没变。原因是报告自己说明，4k 到 16k 时速度和 MLA 相当，收益要到 128k 以后才明显。改法是按业务上下文长度的分布，对照报告里对应长度的数据估算。
-
-> 🔑 **本章要点**：线性层的 prefill 用分块并行，块内矩阵乘、块间传递状态。Kimi Linear 对同配置 MLA：4k 到 16k prefill 相当，512k 快 2.3 倍、1M 快 2.9 倍；1M 解码每 token 1.84ms 对 11.48ms，快 6.3 倍，来自更大的批。Qwen3-Next 的 10 倍是对不同规模模型的比较。这一章是五步闭环的“测实际”：按业务上下文长度看收益。
+放进时间账：prefill 的 $`T_{\text{compute}}`$ 在长上下文时由全注意力层的平方项主导，线性层把这部分换成线性项；解码的 $`W_{\text{mem}}`$ 里 KV 读取减少，加上批变大，每个 token 分到的权重读取更少。评估选型时不能直接拿 1M 上下文的 6.3 倍加速去推算几千 token 的短对话——报告本身就写明 4k 到 16k 时与 MLA 相当，收益要到 128k 以后才真正拉开。
 
 ## 第 6 章 · 前缀缓存变成状态检查点：只能在少数位置存
 
@@ -184,31 +162,30 @@ Qwen3-Next 的模型卡说，在 32K 以上的上下文，Qwen3-Next-80B-A3B-Bas
 
 ### 为什么不能每个位置都存
 
-按第 4 章用模型卡里的头数和头维度[[4]](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct)做的估算，Qwen3-Next 每个请求的 FP32 状态约 75.5 MB，而 32768 个 token 的 KV 只有约 0.805 GB。如果每 256 个 token 存一份状态，32768 个 token 要存 128 份，约 9.66 GB，是这段上下文 KV 的十倍以上。所以状态只能在少数位置存，前缀缓存的命中粒度变粗了：只有恰好在存档位置分叉的前缀才能直接复用，其余部分要从最近的存档点往后重算。
+按第 4 章用模型卡里的头数和头维度[[4]](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct)做的估算，Qwen3-Next 每个请求的 FP32 状态约 75.5 MB，而 32,768 个 token 的 KV 只有约 0.805 GB。`sim_linear_attn.py` 第二段给出了不同检查点间隔的显存膨胀倍数：
+
+```text
+=== 2. State Checkpoint Overhead (Qwen3-Next FP32, ctx=32768) ===
+ Interval  Checkpoints  State Total(GB)  Ratio vs KV(0.805 GB)
+      256          128             9.66                  12.0x
+     1024           32             2.42                   3.0x
+     4096            8             0.60                   0.8x
+    32768            1             0.08                   0.1x
+```
+
+如果每 256 个 token 存一份状态，32,768 个 token 要存 128 份、占 9.66 GB，是整段上下文 KV 的 12 倍。所以状态只能在少数位置存，前缀缓存的命中粒度变粗了：只有恰好在存档位置分叉的前缀才能直接复用，其余部分要从最近的存档点往后重算。
 
 ### 两个引擎的做法
 
-vLLM 的混合 KV 缓存管理器对“Mamba 层加全注意力层”的模型支持前缀缓存，Mamba 状态在块边界上缓存[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)。它的协调器正好处理两组缓存，其中一组必须是全注意力[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)，从文档的描述看，一个前缀要两组缓存都命中才能复用。
+vLLM 的混合 KV 缓存管理器对「Mamba 层加全注意力层」的模型支持前缀缓存，Mamba 状态在块边界上缓存[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)。它的协调器正好处理两组缓存，其中一组必须是全注意力[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)，从文档的描述看，一个前缀要两组缓存都命中才能复用。
 
-SGLang 提供了几个参数控制这件事。mamba-radix-cache-strategy 的默认值 no_buffer 不额外分配状态缓冲，因此不支持 GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）第 4 章讲的重叠调度[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)；extra_buffer 额外分配缓冲来跟踪状态，非投机解码时每个运行中请求的状态用量变成 2 倍[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)。跟踪的间隔由 mamba-track-interval 决定，指解码时每隔多少 token 记录一次状态[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)，默认 256[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)。另一个参数 hybrid-cache-checkpoints-level 设为 2 时，只在分叉点和请求结束处存状态，每条路径大致只留一份[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)，文档说这适合每一轮都在上一轮基础上延伸的多轮对话和 Agent 流量[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)。
+SGLang 提供了几个参数控制这件事。`mamba-radix-cache-strategy` 的默认值 `no_buffer` 不额外分配状态缓冲，因此不支持 GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）第 4 章讲的重叠调度[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)；`extra_buffer` 额外分配缓冲来跟踪状态，非投机解码时每个运行中请求的状态用量变成 2 倍[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)。跟踪的间隔由 `mamba-track-interval` 决定，指解码时每隔多少 token 记录一次状态[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)，默认 256[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)。另一个参数 `hybrid-cache-checkpoints-level` 设为 2 时，只在分叉点和请求结束处存状态，每条路径大致只留一份[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)，文档说这适合每一轮都在上一轮基础上延伸的多轮对话和 Agent 流量[[7]](https://docs.sglang.io/advanced_features/server_arguments.html)。
 
 ![状态存档每份 75.5 MB：每 256 个 token 存一份，32768 个 token 要 9.66 GB](assets/30-linear-attention/fig-07.svg)
 
-多轮对话和 Agent 正是前缀复用最多的负载。好在它们的前缀结构很规整：下一轮请求的前缀就是上一轮请求加上回复，在请求结束处存一份状态，下一轮就能从那里接着算。系统提示词这类多个会话共享的前缀，存档点要落在它结束的地方。这是主编按上面两个参数的说明做的归纳。
+多轮对话和 Agent 正是前缀复用最多的负载。好在它们的前缀结构很规整：下一轮请求的前缀就是上一轮请求加上回复，在请求结束处存一份状态，下一轮就能从那里接着算；系统提示词这类多个会话共享的前缀，存档点则要对齐到它结束的位置。
 
-放进时间账：命中存档点时，省掉的是存档点之前那一段的 prefill T_compute；没命中时，要从最近的存档点往后重算，或者整段重算。状态存档本身要占显存，存得越密，可用于批的显存越少。
-
-按五步闭环看状态检查点：
-
-- **定天花板**：按业务的前缀结构，列出最有价值的存档位置。
-- **测实际**：统计前缀命中率，以及命中后仍需重算的 token 数。
-- **定位等待**：TTFT 偏高时，看是没命中还是命中后重算太多。
-- **消除或隐藏**：多轮和 Agent 负载在请求结束处存档；共享系统提示词的位置单独存档。
-- **复测**：命中率、重算 token 数和状态显存占用一起看。
-
-一个常见的误区是以为前缀缓存在混合模型上和全注意力模型一样好用。现象是同样的多轮对话流量，命中率明显变低。原因是线性层只能在存档点命中，存档点没有对齐公共前缀的结束位置。改法是确认引擎的存档策略，让存档点落在会话轮次和共享提示词的结束处。
-
-> 🔑 **本章要点**：线性层的前缀缓存要存状态快照，Qwen3-Next 每份 FP32 状态约 75.5 MB，每 256 个 token 存一份时 32768 个 token 要 9.66 GB，所以只能在少数位置存。vLLM 在块边界存 Mamba 状态；SGLang 可以选择额外缓冲、跟踪间隔和只在分叉点与请求结束处存档。这一章是五步闭环的“定位等待”：分清是没命中还是命中后要重算。
+放进时间账：命中存档点时省掉存档点之前那一段的 prefill $`T_{\text{compute}}`$；没对齐存档点时则要从最近存档点往后重算，状态存档存得越密，可用于批的显存又越少。这也是为什么把全注意力多轮流量直接迁到混合模型时，若没对齐存档策略，命中率往往明显下跌。
 
 ## 第 7 章 · 两个显存池：并发数由先满的那个决定
 
@@ -222,25 +199,33 @@ SGLang 把两个池分开管理，用 mamba-full-memory-ratio 设定状态池和
 
 ### 一个分配的算例
 
-假设一张 80 GB 的 H100[[12]](https://www.nvidia.com/en-us/data-center/h100/) 上，扣掉权重和激活以后留给缓存 40 GB（这是主编取的假设值），模型是 Qwen3-Next，状态按 FP32。按 0.9 的比例，状态池约 18.95 GB，KV 池约 21.05 GB。状态池能放 250 个请求；KV 池能放约 856,634 个 token，平分给这 250 个请求，每个请求约 3,427 个 token。也就是说，平均上下文短于约 3,427 个 token 时，状态池先满，并发数被卡在 250；平均上下文更长时，KV 池先满。
+设缓存总预算为 $`C_{\text{cache}}`$，状态池与 KV 池的显存比为 $`r = M_{\text{state\_pool}} / M_{\text{kv\_pool}}`$，状态缓冲倍率为 $`m`$（`no_buffer` 时 $`m=1`$，非投机 `extra_buffer` 时 $`m=2`$），则在平均上下文长度 $`\bar{L}`$ 下，两个池同时写满的最优比例与最大并发分别为：
+
+$$
+r^*(\bar{L}) = \frac{m \cdot M_{\text{state}}}{b_{\text{KV}} \cdot \bar{L}}, \qquad N_{\max} = \min\!\left(\left\lfloor\frac{M_{\text{state\_pool}}}{m \cdot M_{\text{state}}}\right\rfloor,\; \left\lfloor\frac{M_{\text{kv\_pool}}}{b_{\text{KV}} \cdot \bar{L}}\right\rfloor\right)
+$$
+
+假设一张 80 GB 的 H100[[12]](https://www.nvidia.com/en-us/data-center/h100/) 留给缓存 40 GB、模型为 Qwen3-Next（FP32 状态），`sim_linear_attn.py` 第三段直接算出了默认 `ratio=0.90` 下三种缓冲策略的平衡上下文长度与针对 16K 平均上下文的最优比例：
+
+```bash
+cd 30-linear-attention
+python3 sim_linear_attn.py --cache-gb 40 --pool-ratio 0.9
+```
+
+```text
+=== 3. Dual-Pool Concurrency (Qwen3-Next FP32, budget=40 GB, ratio=0.90) ===
+  State pool = 18.95 GB, KV pool = 21.05 GB (856,633 tokens)
+  no_buffer (1.00x)        : state cap = 250 reqs -> balanced @ 3427 tok/req
+  spec 4-tok extra_buffer (1.16x) : state cap = 216 reqs -> balanced @ 3966 tok/req
+  non-spec extra_buffer (2.00x) : state cap = 125 reqs -> balanced @ 6853 tok/req
+  Optimal pool ratio for avg_ctx=16384 : 0.188
+```
+
+按默认 0.9 分配时，状态池能放 250 个请求、KV 池能放 856,633 个 token：平均上下文短于 3,427 个 token 时状态池先满，并发被卡在 250；如果业务平均上下文是 16,384 token，最优池比其实只有 0.188，沿用默认 0.9 会白白闲置大半状态池。
 
 ![两个显存池：平均上下文短于约 3,427 个 token 时，状态池先满](assets/30-linear-attention/fig-08.svg)
 
-这个算例说明，混合模型的容量规划要先看上下文分布。短对话为主的服务，应该把更多显存给状态池，或者把状态降到 BF16；长文档为主的服务，KV 池仍然是瓶颈，状态池可以小一些。状态精度降低会不会影响输出质量，要按模型实测，本篇不下结论。
-
-放进时间账：两个池中先满的那个决定了能开多大的批，批大小又决定解码时权重读取被摊得多薄。池分得不对，一个池满了另一个池空着，显存就成了 W_idle。
-
-按五步闭环看显存池：
-
-- **定天花板**：按上下文分布算出两个池的理想比例。
-- **测实际**：观察线上两个池各自的占用率。
-- **定位等待**：并发上不去时，是哪个池先满。
-- **消除或隐藏**：调整比例或状态池大小；短上下文为主时考虑降低状态精度。
-- **复测**：两个池的占用率接近，并发数上升。
-
-一个常见的误区是沿用全注意力模型的经验，只盯 KV 池的占用率。现象是 KV 池还有大量空间，新请求却在排队。原因是状态池已经满了，每个请求不管多短都要占一份完整的状态。改法是同时监控两个池，按业务的上下文分布调整比例。
-
-> 🔑 **本章要点**：vLLM 只支持单一页大小，要加大注意力层的块来对齐状态，块可能超过 400 个 token；SGLang 分开管理两个池，默认状态与 KV 显存比 0.9。主编的算例里，40 GB 缓存给 Qwen3-Next，状态池放 250 个请求，平均上下文短于约 3,427 个 token 时状态池先满。这一章是五步闭环的“定位等待”：看哪个池先满。
+这个算例说明，混合模型的容量规划要先看上下文分布。短对话为主的服务应该把更多显存给状态池，或在实测精度无损的前提下把状态降到 BF16；长文档为主的服务里 KV 池仍是瓶颈，状态池应当调小。放进时间账：两个池里先满的那个决定批大小上限，池分错了一满一空，剩下的显存就变成了 $`W_{\text{idle}}`$；监控告警必须同时盯住两个池，而不是沿用全注意力模型只看 KV 池的习惯。
 
 ## 第 8 章 · 投机解码与张量并行：状态要能回滚，按头切分最自然
 
@@ -258,19 +243,7 @@ SGLang 的参数说明从侧面印证了这笔开销：使用 extra_buffer 策�
 
 ![投机解码要能回滚状态，张量并行按头切最自然](assets/30-linear-attention/fig-09.svg)
 
-放进时间账：投机解码在混合模型上多付的是状态缓冲的显存，它挤占批大小，间接增加 W_mem；张量并行按头切分时，线性层的递推不增加 W_comm，输出投影的 all-reduce 和全注意力模型一样。
-
-按五步闭环看投机解码与张量并行：
-
-- **定天花板**：算出投机解码额外的状态缓冲，以及按 TP 切分后每卡的状态大小。
-- **测实际**：开关投机解码，比较并发数和每 token 延迟。
-- **定位等待**：投机解码收益被并发下降抵消了多少。
-- **消除或隐藏**：状态池紧张时减少草稿 token 数；TP 度选头数的约数。
-- **复测**：在目标并发下比较开和关的吞吐。
-
-一个常见的误区是直接把全注意力模型上调好的投机解码参数搬过来。现象是单请求延迟降了，高并发时总吞吐却下降。原因是状态缓冲占了显存，状态池能容纳的请求变少，批变小了。改法是在状态池的约束下重新选草稿 token 数，并在目标并发下验证。
-
-> 🔑 **本章要点**：投机解码在线性层上要能回退状态，SGLang 的 extra_buffer 策略下状态用量非投机时 2 倍、4 个草稿 token 时约 1.16 倍，会压低并发。线性层的状态按头组织，按头切分时递推不需要跨卡通信，输出投影仍要 all-reduce，TP 度要能整除头数。这一章是五步闭环的“消除或隐藏”：在状态池的约束下重选投机和并行参数。
+放进时间账：投机解码在混合模型上多付的是状态缓冲的显存，它挤占批大小（第 7 章模拟里 4-token 投机 `extra_buffer` 让状态池容量从 250 降到 216 请求），间接增加 $`W_{\text{mem}}`$，因此不能直接把全注意力上调好的草稿长度原样搬过来，而要在状态池约束下按目标并发重选；张量并行按头切分时，线性层递推本身不增加 $`W_{\text{comm}}`$，输出投影的 all-reduce 与全注意力相同。
 
 ## 第 9 章 · 什么时候值得换：长上下文和 Agent 负载
 
@@ -288,19 +261,7 @@ Kimi Linear 的报告把目标说得很直接：为智能体和测试时扩展�
 
 ![长上下文、多轮、Agent 值得换；几千 token 的短对话收益有限](assets/30-linear-attention/fig-10.svg)
 
-放进时间账：换模型改变的是 W_mem 和 T_compute 随上下文增长的斜率。上下文越长，斜率的差别越重要；上下文短时，固定的状态开销和新增的系统复杂度可能抵消收益。
-
-按五步闭环看要不要换：
-
-- **定天花板**：按业务的上下文分布，用第 4 章的方法算两类模型的显存。
-- **测实际**：在真实流量上对比并发数、TTFT 和每 token 延迟，同时评估质量。
-- **定位等待**：收益不及预期时，查状态池、检查点命中和 kernel 支持。
-- **消除或隐藏**：调两个池的比例、存档策略和投机参数。
-- **复测**：在业务的上下文分布和质量要求下，确认净收益。
-
-一个常见的误区是只看模型的质量分数和长上下文加速比就决定换。现象是上线后命中率下降、并发不升反降，运维还多了一套状态池要盯。原因是混合模型改变了缓存的基本单位，系统侧的配套没跟上。改法是把第 6、7 章的检查点和显存池配置当作上线前的必查项，和质量评估一起验收。
-
-> 🔑 **本章要点**：混合线性注意力的收益集中在长上下文和多轮 Agent 负载：131072 个 token 时显存省 73.0%，128k 以后 prefill 明显更快。上下文只有几千 token 时收益有限，状态池可能先满。上线前确认引擎对线性层的 kernel、前缀缓存、投机解码和张量并行的支持。这一章是五步闭环的“复测”：按业务上下文分布确认净收益。
+放进时间账：换模型改变的是 $`W_{\text{mem}}`$ 和 $`T_{\text{compute}}`$ 随上下文增长的斜率。上下文越长，斜率差别越关键；上下文短时，固定状态开销和状态池、检查点的新系统复杂度可能抵消收益。决定切换时，必须把第 6、7 章的检查点对齐和双池比例当成上线前必查项，和质量评测同步验收，避免只看长上下文基准倍数而上线后命中率和并发双双回落。
 
 ## 第 10 章 · 上线前核对清单与自测
 
@@ -323,13 +284,19 @@ Kimi Linear 的报告把目标说得很直接：为智能体和测试时扩展�
 
 ### 练习
 
-本篇没有配套代码。下面几个练习可以用几十行 Python 完成：
+混合显存账、检查点显存膨胀与双池比例搜索均可在 [`30-linear-attention/`](../30-linear-attention/) 的纯 CPU 环境下运行（或点击章末 Colab 链接）：
 
-- **读配置算显存**：从 Hugging Face 下载一个混合模型的 config.json，写脚本自动算出每 token 的 KV、每请求的状态，以及给定上下文下的总显存。
-- **平衡点**：对 Qwen3-Next 和 Kimi Linear，分别算出 KV 与状态相等的上下文长度，比较 FP32 和 BF16 状态下的差别。
-- **池比例**：给一个上下文长度分布，按第 7 章的方法搜索使并发数最大的状态池比例。
-- **存档开销**：比较每 256、1024、4096 个 token 存一份状态和只在请求结束处存档的显存开销。
-- **递推实现**：用 NumPy 实现第 2 章的门控 delta 规则，逐 token 更新一个 128 × 128 的状态，验证状态大小与序列长度无关。
+```bash
+cd 30-linear-attention
+python3 test_gpu30.py -v
+python3 sim_linear_attn.py
+python3 sim_linear_attn.py --cache-gb 40 --pool-ratio 0.9
+```
+
+- **双池比例调优**：固定 `--cache-gb 40`，把 `--pool-ratio` 改为 `0.188`（16K 上下文最优比）和 `0.5`，观察状态池请求上限与 KV 池 token 上限如何重新对齐。
+- **显存预算敏感度**：模拟单卡 141 GB H200 或 288 GB Rubin 场景，将 `--cache-gb` 调到 `100` 和 `200`，验证 KV 与状态的平衡点 $`L_{\text{eq}}`$ 只由模型配置决定、与总显存无关，而并发上限线性扩大。
+- **检查点粒度权衡**：对照模拟器第二段结果，分析在 32K 上下文下，将检查点间隔从 256 拉宽到 4,096 后显存降幅与最大重算长度（4,095 token）的取舍。
+- **门控 Delta 递推验证**：参照第 2 章公式，用 NumPy 实现一个 $`128 \times 128`$ 状态的逐 token 门控 delta 递推，验证序列从 100 增到 100,000 时状态字节数保持严格不变。
 
 ### 自测题
 
@@ -374,4 +341,4 @@ Kimi Linear 的报告把目标说得很直接：为智能体和测试时扩展�
 
 ---
 
-上一章：[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md) · [目录](./README.md) · 下一章：[GPU-31｜LLM｜Agent Workload Serving：会话原语与约束解码](./31-agent-serving.md)
+[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/30-linear-attention.ipynb) · 上一章：[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md) · [目录](./README.md) · 下一章：[GPU-31｜LLM｜Agent Workload Serving：会话原语与约束解码](./31-agent-serving.md)

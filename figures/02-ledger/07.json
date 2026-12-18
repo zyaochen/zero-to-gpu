@@ -1,0 +1,21 @@
+{
+  "type": "bars",
+  "title": "Decode 注意力强度恒定：上下文翻倍，KV 搬运与耗时同翻倍",
+  "subtitle": "H100 SXM（32 query 头、8 KV 头、head_dim=128，BF16）；单层强度恒为 4.0 FLOP/B，全程带宽受限",
+  "source": "来源：Kwon et al. (2023) PagedAttention；sim_roofline.py attn（H100 SXM，3.35 TB/s）",
+  "unit": " µs",
+  "rows": [
+    { "label": "ctx = 1K", "value": 1.3, "tone": "base", "note": "KV 读 4 MiB" },
+    { "label": "ctx = 4K", "value": 5.0, "tone": "base", "note": "KV 读 16 MiB" },
+    { "label": "ctx = 8K", "value": 10.0, "tone": "main", "note": "KV 读 32 MiB" },
+    { "label": "ctx = 16K", "value": 20.0, "tone": "main", "note": "KV 读 64 MiB" },
+    { "label": "ctx = 32K", "value": 40.1, "tone": "contrast", "note": "KV 读 128 MiB" },
+    { "label": "ctx = 64K", "value": 80.1, "tone": "contrast", "note": "KV 读 256 MiB" },
+    { "label": "ctx = 128K", "value": 160.3, "tone": "risk", "note": "KV 读 512 MiB" }
+  ],
+  "callout": {
+    "label": "优化方向",
+    "text": "decode 注意力强度只取决于 GQA 组大小，与上下文无关；提速靠压缩 KV 字节（FP8 / 4-bit、GQA）而非加算力。",
+    "tone": "main"
+  }
+}

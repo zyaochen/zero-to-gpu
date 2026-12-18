@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'>
 <rect x="0" y="0" width="1200" height="580" rx="16" fill="#FAFBFD" stroke="#DEE0E3"/>
 <text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold">128 台机器：收敛比只影响离开 leaf 的流量</text>
 <text x="40" y="92" font-size="14" fill="#646A73">每卡可用跨机带宽（GB/s），流体模型，不含哈希碰撞和拥塞</text>

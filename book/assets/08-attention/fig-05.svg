@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'>
 <rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3"/>
 <text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold">FlashAttention-2：warp 改按 Q 分工，省掉中间结果的汇总</text>
 <text x="40" y="92" font-size="14" fill="#646A73">一个线程块里的 4 个 warp 怎么分活</text>

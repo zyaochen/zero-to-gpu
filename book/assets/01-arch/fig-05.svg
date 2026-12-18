@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 549" width="1200" height="549">
+<rect x="0" y="0" width="1200" height="549" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">单次加载加宽 4 倍，填满带宽的在途请求减到四分之一</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">H100 SXM 每 SM 需约 6.8 KB 在途字节；对比每线程单次读 4 B（float）与 16 B（float4）</text>
+<rect x="40" y="128" width="548" height="301" rx="12" fill="#FEF1F1" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="495.1" y="148" width="72.9" height="24" rx="12" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="pill"/>
+<text x="531.6" y="164.2" font-size="12" fill="#D83931" text-anchor="middle" data-role="pill">线程吃紧</text>
+<text x="60" y="168.5" font-size="20" fill="#D83931" font-weight="bold" data-role="card-title">× float（4 B）</text>
+<text x="60" y="191.6" font-size="13" fill="#646A73">标量加载，每线程每次 4 字节</text>
+<line x1="60" y1="213" x2="568" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="247" font-size="14" fill="#646A73">单次加载宽度</text>
+<text x="568" y="247" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">4 B（float）</text>
+<line x1="60" y1="261" x2="568" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="285" font-size="14" fill="#646A73">每 SM 需在途加载</text>
+<rect x="455.4" y="270" width="112.6" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="560" y="285" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">约 1,740 条</text>
+<line x1="60" y1="299" x2="568" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="323" font-size="14" fill="#646A73">占 2048 线程上限</text>
+<rect x="492.7" y="308" width="75.3" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="560" y="323" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">85.0%</text>
+<line x1="60" y1="337" x2="568" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="361" font-size="14" fill="#646A73">地址对齐要求</text>
+<text x="568" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">4 B 对齐</text>
+<line x1="60" y1="375" x2="568" y2="375" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="399" font-size="14" fill="#646A73">非对齐尾部处理</text>
+<text x="568" y="399" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">无需额外路径</text>
+<rect x="612" y="128" width="548" height="301" rx="12" fill="#F0FBEF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="624" y="127" width="524" height="3" rx="1.5" fill="#34C724" data-role="colorline"/>
+<rect x="1092.6" y="148" width="47.4" height="24" rx="12" fill="#E4FAE1" stroke="#8EE085" stroke-width="1" data-role="pill"/>
+<text x="1116.3" y="164.2" font-size="12" fill="#2EA121" text-anchor="middle" data-role="pill">推荐</text>
+<text x="632" y="168.5" font-size="20" fill="#2EA121" font-weight="bold" data-role="card-title">✓ float4（16 B）</text>
+<text x="632" y="191.6" font-size="13" fill="#646A73">向量加载，单条指令 4 倍宽度</text>
+<line x1="632" y1="213" x2="1140" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="247" font-size="14" fill="#646A73">单次加载宽度</text>
+<text x="1140" y="247" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">16 B（float4）</text>
+<line x1="632" y1="261" x2="1140" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="285" font-size="14" fill="#646A73">每 SM 需在途加载</text>
+<rect x="1043.7" y="270" width="96.3" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="285" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">约 435 条</text>
+<line x1="632" y1="299" x2="1140" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="323" font-size="14" fill="#646A73">占 2048 线程上限</text>
+<rect x="918.5" y="308" width="221.5" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="323" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">21.2%（约 13.6 warp）</text>
+<line x1="632" y1="337" x2="1140" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="361" font-size="14" fill="#646A73">地址对齐要求</text>
+<text x="1140" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">16 B 对齐</text>
+<line x1="632" y1="375" x2="1140" y2="375" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="399" font-size="14" fill="#646A73">非对齐尾部处理</text>
+<text x="1140" y="399" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">非 4 倍数需标量尾部</text>
+<rect x="40" y="447" width="1120" height="38" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1" data-role="footline"/>
+<rect x="40" y="447" width="4" height="38" rx="2" fill="#3370FF"/>
+<text x="60" y="470" font-size="14" fill="#245BDB" font-weight="bold">取舍：</text>
+<text x="114.4" y="468.9" font-size="14" fill="#1F2329">加宽单次加载是在不增加线程数的前提下提高在途字节最直接的办法；代价是 16 B 对齐与尾部路径。</text>
+<text x="40" y="525" font-size="12" fill="#646A73" data-role="source">来源：NVIDIA H100 SXM Datasheet（3.35 TB/s、132 SM）与 sim_inflight.py（480 周期 ≈ 274 ns）</text>
+</svg>

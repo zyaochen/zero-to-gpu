@@ -1,0 +1,38 @@
+{
+  "type": "line",
+  "title": "Decode 线性层强度随批大小爬升：4-bit 比 BF16 早 4 倍过拐点",
+  "subtitle": "H100 SXM（d=4096, f=14336，理论拐点 295 FLOP/B）；权重只读一遍，token 数越多复用越高",
+  "source": "来源：Pope et al. (2023) Efficiently Scaling Transformer Inference；sim_roofline.py decode",
+  "x": {
+    "labels": ["1", "8", "32", "64", "128", "256", "512", "1024"],
+    "title": "Decode 批大小（tokens）"
+  },
+  "y": {
+    "title": "算术强度（FLOP/B）",
+    "min": 0,
+    "max": 2000
+  },
+  "series": [
+    {
+      "name": "4-bit 权重（0.5 B）",
+      "values": [4.0, 31.7, 123.1, 237.0, 441.1, 774.9, 1246.6, 1792.0],
+      "tone": "good",
+      "labels": true
+    },
+    {
+      "name": "BF16 权重（2 B）",
+      "values": [1.0, 8.0, 31.7, 62.7, 123.1, 237.0, 441.1, 774.9],
+      "tone": "main",
+      "labels": true
+    },
+    {
+      "name": "H100 BF16 拐点（295）",
+      "values": [295, 295, 295, 295, 295, 295, 295, 295],
+      "tone": "risk"
+    }
+  ],
+  "notes": [
+    { "series": 0, "index": 4, "text": "128 tok 过拐点" },
+    { "series": 1, "index": 6, "text": "512 tok 过拐点" }
+  ]
+}

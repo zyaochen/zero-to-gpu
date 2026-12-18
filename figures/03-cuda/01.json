@@ -1,0 +1,23 @@
+{
+  "type": "sequence",
+  "title": "kernel launch 立即返回，同步点才让主机等 GPU 清空队列",
+  "subtitle": "主机只负责把任务排进 stream；未同步前异步推进，遇到 Sync 点主机阻塞并暴露 W_host",
+  "source": "来源：NVIDIA CUDA Programming Guide — Asynchronous Execution",
+  "actors": [
+    { "name": "Host（CPU）", "sub": "提交任务", "tone": "main" },
+    { "name": "Stream 队列", "sub": "按入队顺序排队", "tone": "base" },
+    { "name": "GPU 执行引擎", "sub": "SM / 拷贝引擎", "tone": "good" }
+  ],
+  "sections": [
+    { "at": 0, "label": "异步提交阶段（非阻塞）" },
+    { "at": 4, "label": "同步点（主机阻塞，延迟全部暴露）" }
+  ],
+  "messages": [
+    { "from": "Host（CPU）", "to": "Stream 队列", "text": "launch kernel1（异步入队）" },
+    { "from": "Stream 队列", "to": "Host（CPU）", "text": "立即返回，CPU 继续执行", "reply": true },
+    { "from": "Host（CPU）", "to": "Stream 队列", "text": "launch kernel2（异步入队）" },
+    { "from": "Stream 队列", "to": "GPU 执行引擎", "text": "按序调度 kernel1 → kernel2" },
+    { "from": "Host（CPU）", "to": "GPU 执行引擎", "text": "cudaDeviceSynchronize() 阻塞等待" },
+    { "from": "GPU 执行引擎", "to": "Host（CPU）", "text": "队列清空后返回，W_host 落账", "reply": true }
+  ]
+}

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'>
 <rect x="0" y="0" width="1200" height="520" rx="16" fill="#FAFBFD" stroke="#DEE0E3"/>
 <text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold">Philly 的排队主要来自碎片；配套代码的碎片率与策略无关</text>
 <text x="40" y="92" font-size="14" fill="#646A73">碎片排队：配额内，却找不到足够局部性的卡</text>

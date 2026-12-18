@@ -1,0 +1,33 @@
+{
+  "type": "line",
+  "title": "8B 稠密训练 MFU 随吞吐线性增长：达 50% 需每卡 8,098 tok/s",
+  "subtitle": "H100 SXM（989 TFLOPS 标称）；8.03B 模型每 token 61.1 GFLOP（矩阵乘 48.2 + 注意力 12.9）；9,000 tok/s 对应 55.6%",
+  "source": "来源：Chowdhery et al. (2023) PaLM；Grattafiori et al. (2024) Llama 3；sim_roofline.py mfu",
+  "x": {
+    "labels": ["0", "2000", "4000", "6000", "8000", "10000", "12000"],
+    "title": "每卡有效吞吐（token/s）"
+  },
+  "y": {
+    "title": "MFU（%）",
+    "min": 0,
+    "max": 80,
+    "unit": "%"
+  },
+  "series": [
+    {
+      "name": "8.03B 稠密训练 MFU",
+      "values": [0.0, 12.3, 24.7, 37.0, 49.4, 61.7, 74.1],
+      "tone": "good",
+      "area": true,
+      "labels": true
+    },
+    {
+      "name": "50% MFU 参考线",
+      "values": [50, 50, 50, 50, 50, 50, 50],
+      "tone": "contrast"
+    }
+  ],
+  "notes": [
+    { "series": 0, "index": 4, "text": "8,098 tok/s 达 50%" }
+  ]
+}

@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 493" width="1200" height="493">
+<rect x="0" y="0" width="1200" height="493" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">三类瓶颈的治疗路径相反：先用 batch 翻倍判类，再动手</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">将 batch 翻倍观察端到端时间比 t2/t1；开销、带宽、算力三类瓶颈对应不同诊断与优化手段</text>
+<rect x="40" y="128" width="357.3" height="301" rx="12" fill="#FFF5EB" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="285.3" y="148" width="92.1" height="24" rx="12" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1" data-role="pill"/>
+<text x="331.3" y="164.2" font-size="12" fill="#D46B08" text-anchor="middle" data-role="pill">减 kernel 数</text>
+<circle cx="71" cy="157" r="11" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="card-id"/>
+<text x="71" y="162" font-size="13" fill="#D46B08" font-weight="bold" text-anchor="middle">①</text>
+<text x="90" y="168.5" font-size="20" fill="#D46B08" font-weight="bold" data-role="card-title">开销受限</text>
+<text x="90" y="191.6" font-size="13" fill="#646A73">固定成本压过计算与搬运</text>
+<line x1="60" y1="213" x2="377.3" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="247" font-size="14" fill="#646A73">batch 翻倍时间比</text>
+<rect x="245.7" y="232" width="131.7" height="24" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1" data-role="value-chip"/>
+<text x="369.3" y="247" font-size="14" fill="#D46B08" font-weight="bold" text-anchor="end">t2 / t1 ≈ 1.1</text>
+<line x1="60" y1="261" x2="377.3" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="285" font-size="14" fill="#646A73">主要等待</text>
+<text x="377.3" y="285" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">launch / 调度 / 同步</text>
+<line x1="60" y1="299" x2="377.3" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="323" font-size="14" fill="#646A73">Roofline 位置</text>
+<text x="377.3" y="323" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">小数据，未画入折线</text>
+<line x1="60" y1="337" x2="377.3" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="361" font-size="14" fill="#646A73">优化手段</text>
+<text x="377.3" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">CUDA Graph、编译</text>
+<line x1="60" y1="375" x2="377.3" y2="375" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="399" font-size="14" fill="#646A73">代表场景</text>
+<text x="377.3" y="399" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">小 batch / 逐元素链</text>
+<rect x="421.3" y="128" width="357.3" height="301" rx="12" fill="#FEF1F1" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="673.1" y="148" width="85.6" height="24" rx="12" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="pill"/>
+<text x="715.9" y="164.2" font-size="12" fill="#D83931" text-anchor="middle" data-role="pill">减搬运字节</text>
+<circle cx="452.3" cy="157" r="11" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="card-id"/>
+<text x="452.3" y="162" font-size="13" fill="#D83931" font-weight="bold" text-anchor="middle">②</text>
+<text x="471.3" y="168.5" font-size="20" fill="#D83931" font-weight="bold" data-role="card-title">带宽受限</text>
+<text x="471.3" y="191.6" font-size="13" fill="#646A73">浮点单元空等 HBM 搬运</text>
+<line x1="441.3" y1="213" x2="758.7" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="247" font-size="14" fill="#646A73">batch 翻倍时间比</text>
+<rect x="589" y="232" width="169.7" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="750.7" y="247" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">t2 / t1 ≈ 1.5–2.0</text>
+<line x1="441.3" y1="261" x2="758.7" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="285" font-size="14" fill="#646A73">主要等待</text>
+<text x="758.7" y="285" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">W_mem（HBM 读写）</text>
+<line x1="441.3" y1="299" x2="758.7" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="323" font-size="14" fill="#646A73">Roofline 位置</text>
+<text x="758.7" y="323" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">强度 ＜ 拐点（295）</text>
+<line x1="441.3" y1="337" x2="758.7" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="361" font-size="14" fill="#646A73">优化手段</text>
+<text x="758.7" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">融合、降精度、分块</text>
+<line x1="441.3" y1="375" x2="758.7" y2="375" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="399" font-size="14" fill="#646A73">代表场景</text>
+<text x="758.7" y="399" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">ReLU、Norm、decode</text>
+<rect x="802.7" y="128" width="357.3" height="301" rx="12" fill="#F0FBEF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="814.7" y="127" width="333.3" height="3" rx="1.5" fill="#34C724" data-role="colorline"/>
+<rect x="1015.3" y="148" width="124.7" height="24" rx="12" fill="#E4FAE1" stroke="#8EE085" stroke-width="1" data-role="pill"/>
+<text x="1077.6" y="164.2" font-size="12" fill="#2EA121" text-anchor="middle" data-role="pill">吃满 Tensor Core</text>
+<circle cx="833.7" cy="157" r="11" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="card-id"/>
+<text x="833.7" y="162" font-size="13" fill="#2EA121" font-weight="bold" text-anchor="middle">③</text>
+<text x="852.7" y="168.5" font-size="20" fill="#2EA121" font-weight="bold" data-role="card-title">算力受限</text>
+<text x="852.7" y="191.6" font-size="13" fill="#646A73">矩阵单元饱和，存储有余量</text>
+<line x1="822.7" y1="213" x2="1140" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="247" font-size="14" fill="#646A73">batch 翻倍时间比</text>
+<rect x="1008.3" y="232" width="131.7" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="247" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">t2 / t1 ≥ 2.0</text>
+<line x1="822.7" y1="261" x2="1140" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="285" font-size="14" fill="#646A73">主要等待</text>
+<text x="1140" y="285" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">T_compute（矩阵单元）</text>
+<line x1="822.7" y1="299" x2="1140" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="323" font-size="14" fill="#646A73">Roofline 位置</text>
+<text x="1140" y="323" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">强度 ＞ 拐点（295）</text>
+<line x1="822.7" y1="337" x2="1140" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="361" font-size="14" fill="#646A73">优化手段</text>
+<text x="1140" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">Tensor Core、低精度</text>
+<line x1="822.7" y1="375" x2="1140" y2="375" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="399" font-size="14" fill="#646A73">代表场景</text>
+<text x="1140" y="399" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">大 GEMM、长 prefill</text>
+<text x="40" y="469" font-size="12" fill="#646A73" data-role="source">来源：Horace He (2022) Making Deep Learning Go Brrrr；NVIDIA GPU Performance Background Guide</text>
+</svg>

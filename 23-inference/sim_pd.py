@@ -1,314 +1,310 @@
-"""Prefill/Decode 分离：显存与带宽分配决策（CPU 模拟）。对应 GPU-23 第 5 至 7 章。
+"""Prefill/Decode 分离：Roofline 预填充、单次 KV 传输与 DistServe Goodput（CPU 模拟）。对应 GPU-23 第 1、7、9 章。
 
-核心问题：
-  给定请求分布（arrival rate、prefill 长度、decode 步数）和单机资源，
-  如何在 Prefill 和 Decode 卡之间分配资源，以最大化吞吐同时满足 SLO？
-
-账本给出：
-  - Prefill 和 Decode 阶段各自的计算模式与内存约束
-  - 两阶段的 KV 传输带宽需求
-  - 给定卡数分配，估算吞吐与 TTFT/TPOT
-  - 不同 batch 和分离比例下的 goodput
+核心物理口径：
+  1. Prefill Roofline：T_prefill = max(FLOPs_per_gpu / (Peak_BF16 * compute_eff), Bytes_per_gpu / HBM_BW)
+     其中 FLOPs_total = 2 * params * batch * seq_len（线性投影）。
+     例：Llama 3 70B (70.6B), batch=1, seq=4096, TP=8, H100 (989 TFLOPS 稠密):
+       FLOPs = 578.4 TFLOPs -> 峰值下限 73.1 ms（算力约束，绝非带宽时间）。
+  2. KV 跨卡传输：只在预填充结束后单次传输（与 TPOT 无关）。
+     例：Llama 3 70B, seq=4096, TP=8 -> 每卡 167.8 MB：
+       - 400 Gb/s ConnectX-7 RDMA (50 GB/s): 3.36 ms（约为 73.1 ms 预填充的 4.6%）
+       - H100 NVLink 单向 (450 GB/s):         0.37 ms
+  3. DistServe Goodput (Zhong et al., OSDI 2024, arXiv 2401.09670)：
+     TTFT 与 TPOT 分别设上限，且 batch 须满足 HBM 容量；只有同时满足
+     TTFT <= ttft_slo_ms AND TPOT <= tpot_slo_ms 才计入有效吞吐（req/s 及 req/s/GPU），
+     否则 goodput = 0。
 
 子命令：
-  prefill_roofline  Prefill 阶段的 Roofline（高算术强度）
-  pd_split          给定总卡数，扫描最优的 PD 分离比例
-  kv_transfer       估算 KV cache 从 prefill 卡流向 decode 卡的带宽
-  goodput           给定 SLO，估算有效吞吐（goodput）与浪费
-
-用法：
-  python3 sim_pd.py prefill_roofline --model llama-70b-bf16 --gpu h100-sxm
-  python3 sim_pd.py pd_split --model llama-70b-bf16 --gpu h100-sxm --total-gpus 8
-  python3 sim_pd.py kv_transfer --model llama-70b-bf16 --batch 256 --seq-len 4096
-  python3 sim_pd.py goodput --model llama-70b-bf16 --gpu h100-sxm --slo-ms 200
+  prefill_roofline  Prefill Roofline 分析（同时算 T_compute 与 T_mem 取 max）
+  pd_split          给定总卡数与 TP，按实例扫描 PD 分离配比
+  kv_transfer       单次 KV 传输延迟（RDMA / NVLink）与稳态到达率带宽需求
+  goodput           按 DistServe 定义在 (TTFT SLO, TPOT SLO) 下求最大 goodput
 """
 import argparse
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
 from specs import GPUS, get  # noqa: E402
 from sim_kv import (  # noqa: E402
-    compute_weight_bytes, kv_bytes_per_token, kv_bytes_per_request,
-    MODEL_CONFIGS, max_concurrent_requests
+    compute_weight_bytes,
+    kv_bytes_per_token,
+    kv_bytes_per_request,
+    kv_bytes_per_request_per_gpu,
+    check_hbm_capacity,
+    MODEL_CONFIGS,
 )
 from sim_decode import decode_time_per_token_us  # noqa: E402
 
 
-def prefill_time_per_batch_ms(config, batch_size, seq_len, hbm_tbs, tp=1):
-    """Prefill 阶段一个 batch 的总时间（毫秒）。
+def prefill_roofline_details(config, batch_size, seq_len, gpu, tp=1, compute_eff=1.0):
+    """Prefill Roofline 分解：T_prefill = max(T_compute, T_mem)。
 
-    Prefill 是计算密集的：Q, K, V 线性投影、注意力矩阵乘法都涉及 seq_len × seq_len。
-    粗估：权重加载一遍 + batch 中所有请求的 KV 读写。
-
-    TP：单 GPU 权重和 KV 均除以 tp。
+    返回 dict: flops_total, flops_per_gpu, weight_per_gpu_b, kv_write_per_gpu_b,
+              bytes_per_gpu, intensity, ridge, t_compute_ms, t_mem_ms, time_ms, bound.
     """
-    weight_total = compute_weight_bytes(config, config)
-    weight_per_gpu = weight_total / tp
-    head_dim = config['hidden_size'] // config['num_heads']
-    num_layers = config['num_layers']
+    weight_per_gpu = compute_weight_bytes(config) / float(tp)
+    kv_write_per_gpu = batch_size * kv_bytes_per_request_per_gpu(config, seq_len, tp)
+    bytes_per_gpu = weight_per_gpu + kv_write_per_gpu
 
-    # Prefill 中，权重加载一遍（all tokens use it），每 GPU 只加载 1/tp
-    # 所有 token 的 KV 写入：batch_size * seq_len * num_layers * KV_per_token，每 GPU 也只写 1/tp
-    kv_bytes_total = batch_size * seq_len * 2 * num_layers * config['num_kv_heads'] * head_dim * config['dtype_bytes']
-    kv_bytes_per_gpu = kv_bytes_total / tp
+    flops_total = 2.0 * config['params_b'] * 1e9 * batch_size * seq_len
+    flops_per_gpu = flops_total / float(tp)
 
-    # 单 GPU 的搬运
-    total_bytes = weight_per_gpu + kv_bytes_per_gpu
+    t_compute_ms = flops_per_gpu / (gpu.bf16_tflops * 1e12 * compute_eff) * 1000.0
+    t_mem_ms = bytes_per_gpu / (gpu.hbm_tbs * 1e12) * 1000.0
+    time_ms = max(t_compute_ms, t_mem_ms)
 
-    # 以带宽估时间
-    latency_us = total_bytes / (hbm_tbs * 1e12) * 1e6
-    return latency_us / 1000  # 转成毫秒
+    intensity = flops_per_gpu / bytes_per_gpu if bytes_per_gpu > 0 else 0.0
+    ridge = gpu.ridge('bf16') * compute_eff
+    bound = 'compute' if t_compute_ms >= t_mem_ms else 'memory'
+
+    return {
+        'flops_total': flops_total,
+        'flops_per_gpu': flops_per_gpu,
+        'weight_per_gpu_b': weight_per_gpu,
+        'kv_write_per_gpu_b': kv_write_per_gpu,
+        'bytes_per_gpu': bytes_per_gpu,
+        'intensity': intensity,
+        'ridge': ridge,
+        't_compute_ms': t_compute_ms,
+        't_mem_ms': t_mem_ms,
+        'time_ms': time_ms,
+        'bound': bound,
+    }
 
 
-def prefill_batch_throughput_tps(config, batch_size, prefill_seq_len, hbm_tbs, tp=1):
-    """Prefill 阶段的吞吐：每秒处理多少 token（输入 token）。
+def prefill_time_per_batch_ms(config, batch_size, seq_len, gpu_or_hbm_tbs, tp=1,
+                              peak_tflops=None, compute_eff=1.0):
+    """Prefill 一个 batch 的时间（毫秒），按 Roofline max(FLOPs/Peak, Bytes/BW) 计算。"""
+    if hasattr(gpu_or_hbm_tbs, 'bf16_tflops'):
+        return prefill_roofline_details(config, batch_size, seq_len, gpu_or_hbm_tbs, tp=tp, compute_eff=compute_eff)['time_ms']
 
-    一个 batch 的 prefill 时间（毫秒）
-    吞吐 = batch_size * prefill_seq_len / (time_ms / 1000)
+    hbm_tbs = float(gpu_or_hbm_tbs)
+    weight_per_gpu = compute_weight_bytes(config) / float(tp)
+    kv_write_per_gpu = batch_size * kv_bytes_per_request_per_gpu(config, seq_len, tp)
+    t_mem_ms = (weight_per_gpu + kv_write_per_gpu) / (hbm_tbs * 1e12) * 1000.0
+    if peak_tflops is None:
+        peak_tflops = get('h100-sxm').bf16_tflops
+    flops_per_gpu = 2.0 * config['params_b'] * 1e9 * batch_size * seq_len / float(tp)
+    t_compute_ms = flops_per_gpu / (peak_tflops * 1e12 * compute_eff) * 1000.0
+    return max(t_compute_ms, t_mem_ms)
+
+
+def kv_transfer_time_ms(config, seq_len, tp=1, link_bw_gbs=50.0):
+    """单个请求在预填充完成后单次传 KV 的延迟（毫秒）。
+
+    默认 link_bw_gbs=50.0 GB/s（单卡 400 Gb/s ConnectX-7 RDMA 网卡）。
+    机内 NVLink 单向可传 link_bw_gbs=450.0 GB/s。
     """
-    time_ms = prefill_time_per_batch_ms(config, batch_size, prefill_seq_len, hbm_tbs, tp=tp)
-    total_tokens = batch_size * prefill_seq_len
-    tps = total_tokens / (time_ms / 1000)
-    return tps
+    kv_req_gpu = kv_bytes_per_request_per_gpu(config, seq_len, tp)
+    return kv_req_gpu / (link_bw_gbs * 1e9) * 1000.0
 
 
-def kv_transfer_bandwidth_gbs(batch_size, seq_len, config, num_prefill_gpus, nvlink_gbs_per_gpu, tp=1):
-    """KV cache 从 prefill 卡集群流向 decode 卡集群的带宽需求（GB/s）。
+def pd_split_analysis(config, gpu, total_gpus, prefill_seq_len, decode_output_len,
+                      tp=8, decode_batch=None, compute_eff=0.4):
+    """按实例（每实例占 tp 张卡）扫描 PD 分离配比，计算真实预填充 req/s 与解码 req/s。"""
+    total_instances = total_gpus // tp
+    if total_instances < 1:
+        return []
 
-    假设 prefill 完成后，KV 立即从 prefill GPU 传到 decode GPU。
-    decode 卡数 = total_gpus - num_prefill_gpus。
-    KV 传输额度：每生成一个 decode token，需要读一遍 KV（已考虑 TP 分片）。
+    total_seq = prefill_seq_len + decode_output_len
+    cap = check_hbm_capacity(config, 1, total_seq, gpu.hbm_gb, tp=tp)
+    max_b = cap['max_batch']
+    if max_b <= 0:
+        return []
 
-    TP：KV 也跨 tp 卡分布，传输字节数除以 tp。
-    """
-    head_dim = config['hidden_size'] // config['num_heads']
-    num_layers = config['num_layers']
-    kv_per_token = 2 * num_layers * config['num_kv_heads'] * head_dim * config['dtype_bytes']
-    kv_per_request_total = kv_per_token * seq_len
-    kv_per_request_per_gpu = kv_per_request_total / tp
+    eff_batch = max_b if decode_batch is None else min(decode_batch, max_b)
 
-    # 假设每个 prefill GPU 有 batch_size // num_prefill_gpus 个请求
-    # 每个请求的 KV 传输体积 = kv_per_request_per_gpu（应用 TP）
-    # 假设传输时间窗口为 decode 的一个 token 步（几十 ms）
-    # 简化：给出单位时间的数据速率
+    # 单个 Prefill 实例（tp 卡）：按单个请求 TTFT 算持续 req/s（compute_eff 默认 0.4，对应 GPU-24 第 7 章）
+    ttft_ms = prefill_time_per_batch_ms(config, 1, prefill_seq_len, gpu, tp=tp, compute_eff=compute_eff)
+    pfill_rps_per_inst = 1000.0 / ttft_ms if ttft_ms > 0 else 0.0
 
-    # 按 NVLink 估计（可用带宽）
-    available_bw = nvlink_gbs_per_gpu
-    return available_bw
+    # 单个 Decode 实例（tp 卡）：在 eff_batch 下的输出 token/s 及等价 req/s
+    tpot_us = decode_time_per_token_us(config, eff_batch, total_seq, gpu.hbm_tbs, tp=tp)
+    tpot_ms = tpot_us / 1000.0
+    decode_tps_per_inst = eff_batch / (tpot_us / 1e6)
+    decode_rps_per_inst = decode_tps_per_inst / float(decode_output_len)
 
-
-def pd_split_analysis(config, gpu, total_gpus, batch_size, prefill_seq_len, decode_output_len, tp=1):
-    """分析不同 PD 分离比例下的性能。
-
-    简化模型：
-    - Prefill GPU：每个 GPU 处理 batch/num_pfill 个请求的 prefill
-    - Decode GPU：每个 GPU 处理 batch/num_decode 个请求的 decode
-    - TP：权重和 KV 均分散到 tp 卡上
-    """
-    results = []
-
-    # 单个 GPU 处理全 batch 的时间（应用 TP）
-    pfill_time_ms = prefill_time_per_batch_ms(config, batch_size, prefill_seq_len, gpu.hbm_tbs, tp=tp)
-    decode_latency_us = decode_time_per_token_us(config, batch_size, prefill_seq_len, gpu.hbm_tbs, tp=tp)
-    decode_tpot_ms = decode_latency_us / 1000
-
-    # 尝试不同的 prefill GPU 数量
-    for num_pfill in range(1, total_gpus):
-        num_decode = total_gpus - num_pfill
-
-        # 单个 Prefill GPU 的吞吐率（input token/s）
-        # batch prefill 时间不变，但分散到多个 GPU
-        pfill_tps_per_gpu = batch_size * prefill_seq_len / (pfill_time_ms / 1000)
-
-        # 单个 Decode GPU 的吞吐率（output token/s）
-        # 每个 batch 的 decode 时间也不变，所以 decode tps 也不变
-        decode_tps_per_gpu = batch_size / (decode_tpot_ms / 1000)
-
-        # 总吞吐考虑并行度
-        # Prefill 总吞吐 = pfill_tps_per_gpu × num_pfill（处理更多请求）
-        # Decode 总吞吐 = decode_tps_per_gpu × num_decode（产生更多 token）
-        pfill_tps_total = pfill_tps_per_gpu * num_pfill
-        decode_tps_total = decode_tps_per_gpu * num_decode
-
-        # TTFT（第一个 output token）：prefill 时间
-        ttft_ms = pfill_time_ms
-
-        # 瓶颈判定
-        bottleneck = 'Pfill' if pfill_tps_total < decode_tps_total else 'Decode'
-
-        results.append({
-            'num_pfill': num_pfill,
-            'num_decode': num_decode,
-            'pfill_tps': pfill_tps_total,
-            'decode_tps': decode_tps_total,
+    if total_instances == 1:
+        return [{
+            'num_pfill_inst': 1,
+            'num_decode_inst': 0,
+            'pfill_gpus': tp,
+            'decode_gpus': 0,
+            'pfill_rps': pfill_rps_per_inst,
+            'decode_rps': decode_rps_per_inst,
+            'system_rps': min(pfill_rps_per_inst, decode_rps_per_inst),
             'ttft_ms': ttft_ms,
-            'tpot_ms': decode_tpot_ms,
+            'tpot_ms': tpot_ms,
+            'eff_batch': eff_batch,
+            'bottleneck': 'Colocated(1 inst)',
+        }]
+
+    results = []
+    for n_p in range(1, total_instances):
+        n_d = total_instances - n_p
+        p_rps = pfill_rps_per_inst * n_p
+        d_rps = decode_rps_per_inst * n_d
+        sys_rps = min(p_rps, d_rps)
+        bottleneck = 'Prefill' if p_rps < d_rps else 'Decode'
+        results.append({
+            'num_pfill_inst': n_p,
+            'num_decode_inst': n_d,
+            'pfill_gpus': n_p * tp,
+            'decode_gpus': n_d * tp,
+            'pfill_rps': p_rps,
+            'decode_rps': d_rps,
+            'system_rps': sys_rps,
+            'ttft_ms': ttft_ms,
+            'tpot_ms': tpot_ms,
+            'eff_batch': eff_batch,
             'bottleneck': bottleneck,
         })
-
     return results
 
 
-def goodput_with_slo(config, gpu, batch_size, seq_len, slo_ms, decode_output_len, tp=1):
-    """估算满足 SLO 的有效吞吐（goodput）。
+def goodput_with_slo(config, gpu, batch_size, seq_len, ttft_slo_ms, tpot_slo_ms,
+                     decode_output_len=128, tp=8, compute_eff=0.4):
+    """按 DistServe (OSDI 2024) 定义计算 Goodput：同时满足 TTFT SLO、TPOT SLO 与 HBM 容量。
 
-    端到端延迟 = TTFT + TPOT × decode_output_tokens
-    如果超过 SLO，作为违反 SLO 的请求处理。
-
-    TP：权重和 KV 均分散，单 GPU 延迟减少。
+    只要任一约束不满足（OOM / TTFT > ttft_slo_ms / TPOT > tpot_slo_ms），goodput 严格为 0。
+    满足全部约束时，返回单实例及每卡的可持续有效请求率（req/s）和有效输出吞吐（tok/s）。
     """
-    # Decode 每个 token 的时间
-    decode_latency_us = decode_time_per_token_us(config, batch_size, seq_len, gpu.hbm_tbs, tp=tp)
-    tpot_ms = decode_latency_us / 1000
+    total_seq = seq_len + decode_output_len
+    cap = check_hbm_capacity(config, batch_size, total_seq, gpu.hbm_gb, tp=tp)
 
-    # TTFT = Prefill 的批处理时间（生成 KV 缓存）
-    ttft_ms = prefill_time_per_batch_ms(config, batch_size, seq_len, gpu.hbm_tbs, tp=tp)
+    # 单请求预填充 TTFT（不与 decode 互相阻塞的分离/分块下限）
+    ttft_ms = prefill_time_per_batch_ms(config, 1, seq_len, gpu, tp=tp, compute_eff=compute_eff)
+    tpot_us = decode_time_per_token_us(config, batch_size, total_seq, gpu.hbm_tbs, tp=tp)
+    tpot_ms = tpot_us / 1000.0
 
-    # 总延迟：TTFT（处理输入）+ TPOT × 输出 token 数
-    total_latency_ms = ttft_ms + tpot_ms * decode_output_len
+    meets_hbm = cap['fits']
+    meets_ttft = ttft_ms <= ttft_slo_ms
+    meets_tpot = tpot_ms <= tpot_slo_ms
+    meets_slo = meets_hbm and meets_ttft and meets_tpot
 
-    # 如果超过 SLO，goodput 打折
-    if total_latency_ms > slo_ms:
-        reduction_ratio = slo_ms / total_latency_ms
-    else:
-        reduction_ratio = 1.0
+    decode_tps = batch_size / (tpot_us / 1e6)
+    decode_rps = decode_tps / float(decode_output_len)
+    prefill_rps = 1000.0 / ttft_ms if ttft_ms > 0 else 0.0
+    sustainable_rps = min(prefill_rps, decode_rps)
 
-    # 理论吞吐：batch / latency
-    theoretical_tps = batch_size / (total_latency_ms / 1000)
-    goodput = theoretical_tps * reduction_ratio
+    goodput_rps = sustainable_rps if meets_slo else 0.0
+    goodput_rps_per_gpu = goodput_rps / float(tp)
+    goodput_tps = (goodput_rps * decode_output_len) if meets_slo else 0.0
 
     return {
+        'batch': batch_size,
+        'fits_hbm': meets_hbm,
+        'max_batch': cap['max_batch'],
         'ttft_ms': ttft_ms,
         'tpot_ms': tpot_ms,
-        'total_latency_ms': total_latency_ms,
-        'slo_ms': slo_ms,
-        'meets_slo': total_latency_ms <= slo_ms,
-        'reduction_ratio': reduction_ratio,
-        'theoretical_tps': theoretical_tps,
-        'goodput_tps': goodput,
+        'ttft_slo_ms': ttft_slo_ms,
+        'tpot_slo_ms': tpot_slo_ms,
+        'meets_ttft': meets_ttft,
+        'meets_tpot': meets_tpot,
+        'meets_slo': meets_slo,
+        'goodput_rps': goodput_rps,
+        'goodput_rps_per_gpu': goodput_rps_per_gpu,
+        'goodput_tps': goodput_tps,
     }
 
 
 def cmd_prefill_roofline(args):
-    """Prefill 阶段的 Roofline 分析。"""
+    """Prefill 阶段的 Roofline 分析（正确取 max(T_compute, T_mem)）。"""
     gpu = get(args.gpu)
     if args.model not in MODEL_CONFIGS:
         print(f"未知模型 {args.model}")
         return
 
     config = MODEL_CONFIGS[args.model]
-    batch = args.batch
-    seq_len = args.seq_len
-    tp = args.tp
-
-    weight_total = compute_weight_bytes(config, config)
-    weight_per_gpu = weight_total / tp
-    head_dim = config['hidden_size'] // config['num_heads']
-    num_layers = config['num_layers']
-
-    # Prefill 涉及高度的矩阵乘法，算术强度较高
-    # 粗估：每个 token 至少做 2 * params 的乘加
-    flops_estimate = batch * seq_len * config['params_b'] * 1e9 * 2
-    kv_bytes_total = batch * seq_len * 2 * num_layers * config['num_kv_heads'] * head_dim * config['dtype_bytes']
-    kv_bytes_per_gpu = kv_bytes_total / tp
-    total_bytes = weight_per_gpu + kv_bytes_per_gpu
-
-    # 每张卡只算 1/tp 的 FLOP，也只搬自己那份字节
-    intensity = flops_estimate / tp / total_bytes if total_bytes > 0 else 0
-    ridge = gpu.ridge('bf16')
-
-    time_ms = prefill_time_per_batch_ms(config, batch, seq_len, gpu.hbm_tbs, tp=tp)
+    d = prefill_roofline_details(config, args.batch, args.seq_len, gpu, tp=args.tp, compute_eff=args.compute_eff)
 
     print(f"\n{'=' * 80}")
-    print(f"Prefill Roofline（{args.model}, batch={batch}, seq_len={seq_len}, TP={tp}）")
+    print(f"Prefill Roofline（{args.model}, batch={args.batch}, seq_len={args.seq_len}, TP={args.tp}, eff={args.compute_eff:.0%}）")
     print(f"{'=' * 80}")
-    print(f"{'权重 (per GPU)':30} {weight_per_gpu / 1e9:>10.1f} GB")
-    print(f"{'KV 写入 (per GPU)':30} {kv_bytes_per_gpu / 1e9:>10.1f} GB")
-    print(f"{'总搬运 (per GPU)':30} {total_bytes / 1e9:>10.1f} GB")
-    print(f"{'估计 FLOP':30} {flops_estimate / 1e12:>10.1f} TFLOP")
-    print(f"{'算术强度':30} {intensity:>10.2f} FLOP/B")
-    print(f"{'Ridge Point':30} {ridge:>10.1f} FLOP/B")
-    print(f"{'处理时间':30} {time_ms:>10.1f} ms")
+    print(f"{'权重 (per GPU)':30} {d['weight_per_gpu_b'] / 1e9:>10.2f} GB")
+    print(f"{'KV 写入 (per GPU)':30} {d['kv_write_per_gpu_b'] / 1e9:>10.2f} GB")
+    print(f"{'总搬运 (per GPU)':30} {d['bytes_per_gpu'] / 1e9:>10.2f} GB")
+    print(f"{'总 FLOP (2*N*B*S)':30} {d['flops_total'] / 1e12:>10.1f} TFLOP")
+    print(f"{'算术强度':30} {d['intensity']:>10.2f} FLOP/B")
+    print(f"{'有效 Roofline 拐点':30} {d['ridge']:>10.1f} FLOP/B")
+    print(f"{'算力下限 T_compute':30} {d['t_compute_ms']:>10.2f} ms")
+    print(f"{'带宽下限 T_mem':30} {d['t_mem_ms']:>10.2f} ms")
+    print(f"{'Roofline 预填充时间 max()':30} {d['time_ms']:>10.2f} ms ({args.batch * args.seq_len / (d['time_ms'] / 1000):.0f} tok/s)")
 
-    if intensity >= ridge:
-        print(f"\n>>> Prefill 处于算力约束（intensity {intensity:.2f} >= ridge {ridge:.1f}）")
+    if d['bound'] == 'compute':
+        print(f"\n>>> Prefill 处于算力约束（T_compute {d['t_compute_ms']:.2f} ms >= T_mem {d['t_mem_ms']:.2f} ms）")
     else:
-        print(f"\n>>> Prefill 处于带宽约束（intensity {intensity:.2f} < ridge {ridge:.1f}）")
+        print(f"\n>>> Prefill 处于带宽约束（T_mem {d['t_mem_ms']:.2f} ms > T_compute {d['t_compute_ms']:.2f} ms）")
 
 
 def cmd_pd_split(args):
-    """扫描最优的 PD 分离比例。"""
+    """按实例扫描 PD 分离比例。"""
     gpu = get(args.gpu)
     if args.model not in MODEL_CONFIGS:
         print(f"未知模型 {args.model}")
         return
 
     config = MODEL_CONFIGS[args.model]
-    total_gpus = args.total_gpus
-    batch = args.batch
-    prefill_seq = args.prefill_seq
-    decode_output = args.decode_output
-    tp = args.tp
+    results = pd_split_analysis(
+        config, gpu, args.total_gpus, args.prefill_seq, args.decode_output,
+        tp=args.tp, decode_batch=args.batch, compute_eff=args.compute_eff,
+    )
+    if not results:
+        print(f"错误：total_gpus={args.total_gpus} 不足 1 个 TP={args.tp} 实例或模型显存装不下。")
+        return
 
-    results = pd_split_analysis(config, gpu, total_gpus, batch, prefill_seq, decode_output, tp=tp)
-
-    print(f"\n{'=' * 120}")
-    print(f"PD 分离决策分析（{args.model}，总卡数={total_gpus}，batch={batch}，TP={tp}）")
-    print(f"{'=' * 120}")
-    print(f"{'PF卡':>6} {'Dec卡':>7} {'Pfill吞 (tok/s)':>18} {'Decode吞 (tok/s)':>20} {'瓶颈':>9} {'TTFT (ms)':>11} {'TPOT (ms)':>11}")
-    print(f"{'-' * 120}")
-
+    print(f"\n{'=' * 106}")
+    print(f"PD 分离实例配比（{args.model} on {args.gpu}，总卡={args.total_gpus}，TP={args.tp}，"
+          f"in={args.prefill_seq}, out={args.decode_output}, eff_batch={results[0]['eff_batch']}）")
+    print(f"{'=' * 106}")
+    if args.total_gpus < 2 * args.tp:
+        print(f"提示：PD 分离至少需要 2 个实例（>= {2 * args.tp} 卡），以下为单实例共置基线：")
+    print(f"{'P实例(卡)':>10} {'D实例(卡)':>10} {'Prefill(req/s)':>16} {'Decode(req/s)':>16} {'系统(req/s)':>13} {'TTFT(ms)':>10} {'TPOT(ms)':>10} {'瓶颈':>12}")
+    print(f"{'-' * 106}")
     for r in results:
-        print(f"{r['num_pfill']:>6} {r['num_decode']:>7} {r['pfill_tps']:>18.1f} "
-              f"{r['decode_tps']:>20.1f} {r['bottleneck']:>9} {r['ttft_ms']:>11.1f} {r['tpot_ms']:>11.3f}")
+        p_lbl = f"{r['num_pfill_inst']}({r['pfill_gpus']})"
+        d_lbl = f"{r['num_decode_inst']}({r['decode_gpus']})"
+        print(f"{p_lbl:>10} {d_lbl:>10} {r['pfill_rps']:>16.2f} {r['decode_rps']:>16.2f} "
+              f"{r['system_rps']:>13.2f} {r['ttft_ms']:>10.1f} {r['tpot_ms']:>10.2f} {r['bottleneck']:>12}")
 
 
 def cmd_kv_transfer(args):
-    """估算 KV 从 prefill 卡流向 decode 卡的带宽需求。"""
+    """计算预填充完成后单次 KV 跨卡传输延迟与稳态到达率带宽需求（非按 TPOT 算）。"""
+    gpu = get(args.gpu)
     if args.model not in MODEL_CONFIGS:
         print(f"未知模型 {args.model}")
         return
 
     config = MODEL_CONFIGS[args.model]
-    batch = args.batch
     seq_len = args.seq_len
     tp = args.tp
 
-    head_dim = config['hidden_size'] // config['num_heads']
-    num_layers = config['num_layers']
-    kv_per_token = 2 * num_layers * config['num_kv_heads'] * head_dim * config['dtype_bytes']
-    kv_per_request_total = kv_per_token * seq_len
-    kv_per_request_per_gpu = kv_per_request_total / tp
-    kv_total_per_gpu = batch * kv_per_request_per_gpu
+    kv_tok = kv_bytes_per_token(config)
+    kv_req_total = kv_bytes_per_request(config, seq_len)
+    kv_req_gpu = kv_bytes_per_request_per_gpu(config, seq_len, tp)
 
-    # 假设 decode 阶段产生 output_tokens 个 token，每次都要读一遍 KV
-    # 传输周期 = TPOT（几十 ms）
-    tpot_ms = args.decode_output_tokens / 1000  # 粗估
-
-    # 带宽需求 = 总 KV 体积 / 传输周期
-    if tpot_ms > 0:
-        bw_required_gbs = kv_total_per_gpu / 1e9 / (tpot_ms / 1000)
-    else:
-        bw_required_gbs = 0
+    t_rdma_ms = kv_transfer_time_ms(config, seq_len, tp=tp, link_bw_gbs=50.0)
+    t_nvlink_ms = kv_transfer_time_ms(config, seq_len, tp=tp, link_bw_gbs=gpu.nvlink_gbs / 2.0)
+    t_prefill_peak_ms = prefill_time_per_batch_ms(config, 1, seq_len, gpu, tp=tp, compute_eff=1.0)
+    sustained_bw_gbs = args.rps * kv_req_gpu / 1e9
 
     print(f"\n{'=' * 80}")
-    print(f"KV Cache 跨卡传输（{args.model}, batch={batch}, seq_len={seq_len}, TP={tp}）")
+    print(f"KV Cache 单次跨卡传输（{args.model}, seq_len={seq_len}, TP={tp}）")
     print(f"{'=' * 80}")
-    print(f"{'KV/token':30} {kv_per_token:>10} bytes")
-    print(f"{'KV/请求':30} {kv_per_request_total / 1e6:>10.1f} MB")
-    print(f"{'KV/请求 (per GPU)':30} {kv_per_request_per_gpu / 1e6:>10.1f} MB")
-    print(f"{'总 KV (batch, per GPU)':30} {kv_total_per_gpu / 1e9:>10.1f} GB")
-    print(f"{'Decode 输出 token':30} {args.decode_output_tokens:>10}")
-    print(f"{'估计传输周期 (TPOT)':30} {tpot_ms:>10.2f} ms")
-    print(f"{'所需带宽 (per GPU)':30} {bw_required_gbs:>10.1f} GB/s")
-    print(f"\n说明：")
-    print(f"  NVLink 单向 450 GB/s，PCIe Gen5 x16 单向 ~63 GB/s")
-    print(f"  如果需求 > 450 GB/s，需多条 NVLink 或分片")
+    print(f"{'KV / token (整模型)':34} {kv_tok:>10} bytes")
+    print(f"{'KV / 请求 (整模型)':34} {kv_req_total / 1e6:>10.2f} MB")
+    print(f"{'KV / 请求 (per GPU)':34} {kv_req_gpu / 1e6:>10.2f} MB")
+    print(f"{'预填充峰值时间 (B=1)':34} {t_prefill_peak_ms:>10.2f} ms")
+    print(f"{'RDMA 单次传输 (50 GB/s)':34} {t_rdma_ms:>10.2f} ms ({t_rdma_ms / t_prefill_peak_ms * 100:.1f}% of prefill)")
+    print(f"{f'NVLink 单次传输 ({gpu.nvlink_gbs/2:.0f} GB/s)':34} {t_nvlink_ms:>10.2f} ms ({t_nvlink_ms / t_prefill_peak_ms * 100:.1f}% of prefill)")
+    print(f"{f'稳态带宽需求 (@ {args.rps:.1f} req/s)':34} {sustained_bw_gbs:>10.2f} GB/s per GPU")
+    print("\n说明：每个请求只在预填充完成后传输一次 KV（可按层流水隐藏），与解码 TPOT 无关。")
 
 
 def cmd_goodput(args):
-    """估算满足 SLO 的 goodput。"""
+    """按 DistServe 定义在 (TTFT SLO, TPOT SLO) 下扫 batch 求最大 goodput。"""
     gpu = get(args.gpu)
     if args.model not in MODEL_CONFIGS:
         print(f"未知模型 {args.model}")
@@ -317,65 +313,77 @@ def cmd_goodput(args):
     config = MODEL_CONFIGS[args.model]
     tp = args.tp
 
-    print(f"\n{'=' * 100}")
-    print(f"SLO 下的 Goodput 分析（{args.model} on {args.gpu}, TP={tp}）")
-    print(f"{'=' * 100}")
-    print(f"{'SLO (ms)':>12} {'TTFT (ms)':>12} {'TPOT (ms)':>12} {'总延迟 (ms)':>15} {'违反?':>8} {'Goodput (tok/s)':>15}")
-    print(f"{'-' * 80}")
+    print(f"\n{'=' * 104}")
+    print(f"DistServe Goodput 分析（{args.model} on {args.gpu}, TP={tp}, in={args.seq_len}, out={args.decode_output_tokens}）")
+    print(f"SLO 约束：TTFT <= {args.ttft_slo_ms:.0f} ms 且 TPOT <= {args.tpot_slo_ms:.1f} ms（两者全满足才计入）")
+    print(f"{'=' * 104}")
+    print(f"{'batch':>6} {'HBM':>6} {'TTFT(ms)':>10} {'TPOT(ms)':>10} {'达标?':>6} {'Goodput(req/s)':>16} {'req/s/GPU':>11} {'Goodput(tok/s)':>16}")
+    print(f"{'-' * 94}")
 
-    for slo_ms in [50, 100, 200, 500, 1000]:
-        result = goodput_with_slo(config, gpu, args.batch, args.seq_len, slo_ms, args.decode_output_tokens, tp=tp)
-        violate = "Y" if not result['meets_slo'] else "N"
-        print(f"{result['slo_ms']:>12.0f} {result['ttft_ms']:>12.1f} {result['tpot_ms']:>12.3f} "
-              f"{result['total_latency_ms']:>15.1f} {violate:>8} {result['goodput_tps']:>15.1f}")
+    best = None
+    for b in [1, 4, 8, 16, 32, 64, 88, 128, 256]:
+        r = goodput_with_slo(
+            config, gpu, b, args.seq_len, args.ttft_slo_ms, args.tpot_slo_ms,
+            decode_output_len=args.decode_output_tokens, tp=tp, compute_eff=args.compute_eff
+        )
+        hbm_str = "OK" if r['fits_hbm'] else "OOM"
+        ok_str = "YES" if r['meets_slo'] else "NO"
+        print(f"{b:>6} {hbm_str:>6} {r['ttft_ms']:>10.1f} {r['tpot_ms']:>10.2f} {ok_str:>6} "
+              f"{r['goodput_rps']:>16.2f} {r['goodput_rps_per_gpu']:>11.3f} {r['goodput_tps']:>16.1f}")
+        if best is None or r['goodput_rps'] > best['goodput_rps']:
+            best = r
+
+    if best and best['goodput_rps'] > 0:
+        print(f"\n最优 batch = {best['batch']}：Goodput = {best['goodput_rps']:.2f} req/s "
+              f"({best['goodput_rps_per_gpu']:.3f} req/s/GPU, {best['goodput_tps']:.1f} tok/s)")
+    else:
+        print("\n所有扫描 batch 均未同时满足 TTFT 与 TPOT SLO（Goodput = 0）。")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Prefill/Decode 分离：资源配置与吞吐决策',
+        description='Prefill/Decode 分离：Roofline、KV 传输与 DistServe Goodput',
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog='示例：\n'
-               '  python3 sim_pd.py prefill_roofline --model llama-70b-bf16 --gpu h100-sxm\n'
-               '  python3 sim_pd.py pd_split --model llama-70b-bf16 --total-gpus 8\n'
-               '  python3 sim_pd.py kv_transfer --model llama-70b-bf16 --batch 256 --seq-len 4096\n'
-               '  python3 sim_pd.py goodput --model llama-70b-bf16 --gpu h100-sxm --slo-ms 200\n'
     )
-
     subparsers = parser.add_subparsers(dest='cmd', help='子命令')
 
     p_pfill = subparsers.add_parser('prefill_roofline', help='Prefill Roofline 分析')
     p_pfill.add_argument('--model', default='llama-70b-bf16', help='模型名')
     p_pfill.add_argument('--gpu', default='h100-sxm', help='GPU 型号')
-    p_pfill.add_argument('--batch', type=int, default=256, help='batch size')
-    p_pfill.add_argument('--seq-len', type=int, default=4096, help='序列长度')
-    p_pfill.add_argument('--tp', type=int, default=8, help='Tensor Parallel 度数（8B 默认 1，70B 默认 8）')
+    p_pfill.add_argument('--batch', type=int, default=1, help='batch size')
+    p_pfill.add_argument('--seq-len', type=int, default=4096, help='提示词长度')
+    p_pfill.add_argument('--tp', type=int, default=8, help='Tensor Parallel 度数')
+    p_pfill.add_argument('--compute-eff', type=float, default=1.0, help='算力利用率（1.0=峰值下限，0.4=典型实测）')
     p_pfill.set_defaults(func=cmd_prefill_roofline)
 
-    p_split = subparsers.add_parser('pd_split', help='扫 PD 分离比例')
+    p_split = subparsers.add_parser('pd_split', help='按实例扫 PD 分离配比')
     p_split.add_argument('--model', default='llama-70b-bf16', help='模型名')
     p_split.add_argument('--gpu', default='h100-sxm', help='GPU 型号')
-    p_split.add_argument('--total-gpus', type=int, default=8, help='总 GPU 数')
-    p_split.add_argument('--batch', type=int, default=256, help='batch size')
-    p_split.add_argument('--prefill-seq', type=int, default=4096, help='prefill 序列长度')
-    p_split.add_argument('--decode-output', type=int, default=100, help='decode 输出 token 数')
-    p_split.add_argument('--tp', type=int, default=8, help='Tensor Parallel 度数（8B 默认 1，70B 默认 8）')
+    p_split.add_argument('--total-gpus', type=int, default=32, help='总 GPU 数（须 >= 2*TP 才能分离）')
+    p_split.add_argument('--batch', type=int, default=None, help='Decode 实例 batch size（默认用 HBM 上限）')
+    p_split.add_argument('--prefill-seq', type=int, default=4096, help='预填充输入长度')
+    p_split.add_argument('--decode-output', type=int, default=256, help='解码输出 token 数')
+    p_split.add_argument('--tp', type=int, default=8, help='每实例 TP 度数')
+    p_split.add_argument('--compute-eff', type=float, default=0.4, help='预填充实际算力利用率')
     p_split.set_defaults(func=cmd_pd_split)
 
-    p_kv = subparsers.add_parser('kv_transfer', help='KV 跨卡传输带宽')
+    p_kv = subparsers.add_parser('kv_transfer', help='KV 单次跨卡传输延迟与稳态带宽')
     p_kv.add_argument('--model', default='llama-70b-bf16', help='模型名')
-    p_kv.add_argument('--batch', type=int, default=256, help='batch size')
-    p_kv.add_argument('--seq-len', type=int, default=4096, help='序列长度')
-    p_kv.add_argument('--decode-output-tokens', type=int, default=100, help='decode 输出 token')
-    p_kv.add_argument('--tp', type=int, default=8, help='Tensor Parallel 度数（8B 默认 1，70B 默认 8）')
+    p_kv.add_argument('--gpu', default='h100-sxm', help='GPU 型号')
+    p_kv.add_argument('--seq-len', type=int, default=4096, help='输入序列长度')
+    p_kv.add_argument('--rps', type=float, default=10.0, help='稳态请求到达率（req/s）')
+    p_kv.add_argument('--tp', type=int, default=8, help='Tensor Parallel 度数')
     p_kv.set_defaults(func=cmd_kv_transfer)
 
-    p_goodput = subparsers.add_parser('goodput', help='SLO 下的 goodput 分析')
+    p_goodput = subparsers.add_parser('goodput', help='DistServe Goodput 分析（TTFT 与 TPOT 双 SLO）')
     p_goodput.add_argument('--model', default='llama-70b-bf16', help='模型名')
     p_goodput.add_argument('--gpu', default='h100-sxm', help='GPU 型号')
-    p_goodput.add_argument('--batch', type=int, default=256, help='batch size')
-    p_goodput.add_argument('--seq-len', type=int, default=4096, help='序列长度')
-    p_goodput.add_argument('--decode-output-tokens', type=int, default=100, help='decode 输出 token')
-    p_goodput.add_argument('--tp', type=int, default=8, help='Tensor Parallel 度数（8B 默认 1，70B 默认 8）')
+    p_goodput.add_argument('--seq-len', type=int, default=4096, help='输入序列长度')
+    p_goodput.add_argument('--decode-output-tokens', type=int, default=256, help='解码输出 token 数')
+    p_goodput.add_argument('--ttft-slo-ms', type=float, default=500.0, help='TTFT SLO 上限（ms）')
+    p_goodput.add_argument('--tpot-slo-ms', type=float, default=30.0, help='TPOT SLO 上限（ms）')
+    p_goodput.add_argument('--compute-eff', type=float, default=0.4, help='预填充实际算力利用率')
+    p_goodput.add_argument('--tp', type=int, default=8, help='Tensor Parallel 度数')
     p_goodput.set_defaults(func=cmd_goodput)
 
     args = parser.parse_args()

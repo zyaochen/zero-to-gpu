@@ -1,0 +1,55 @@
+{
+  "type": "timeline",
+  "title": "多 stream 切块把拷贝藏进计算：串行 9t 压到重叠 5t",
+  "subtitle": "同一 stream 内严格按序；分到非阻塞 stream 且使用 pinned 内存，拷贝引擎与 SM 才能并发",
+  "source": "来源：NVIDIA CUDA Programming Guide — Asynchronous Execution；Harris (2012) Overlap Data Transfers",
+  "axis": {
+    "min": 0,
+    "max": 9,
+    "ticks": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    "unit": "t"
+  },
+  "lanes": [
+    {
+      "label": "默认 stream 0（串行基线）",
+      "spans": [
+        { "start": 0, "end": 3, "text": "H2D", "tone": "base" },
+        { "start": 3, "end": 6, "text": "Kernel 计算", "tone": "base" },
+        { "start": 6, "end": 9, "text": "D2H", "tone": "base", "dashed": true }
+      ]
+    },
+    {
+      "label": "非阻塞 Stream 1（块 1）",
+      "spans": [
+        { "start": 0, "end": 1, "text": "H2D 1", "tone": "contrast" },
+        { "start": 1, "end": 2, "text": "K1", "tone": "main", "emph": true },
+        { "start": 2, "end": 3, "text": "D2H 1", "tone": "base", "dashed": true }
+      ]
+    },
+    {
+      "label": "非阻塞 Stream 2（块 2）",
+      "spans": [
+        { "start": 1, "end": 2, "text": "H2D 2", "tone": "contrast" },
+        { "start": 2, "end": 3, "text": "K2", "tone": "main" },
+        { "start": 3, "end": 4, "text": "D2H 2", "tone": "base", "dashed": true }
+      ]
+    },
+    {
+      "label": "非阻塞 Stream 3（块 3）",
+      "spans": [
+        { "start": 2, "end": 3, "text": "H2D 3", "tone": "contrast" },
+        { "start": 3, "end": 4, "text": "K3", "tone": "main" },
+        { "start": 4, "end": 5, "text": "D2H 3", "tone": "base", "dashed": true }
+      ]
+    }
+  ],
+  "markers": [
+    { "at": 5, "label": "多 stream 完工 (5t)", "tone": "good" },
+    { "at": 9, "label": "单 stream 完工 (9t)", "tone": "risk" }
+  ],
+  "legend": [
+    { "label": "H2D 异步拷贝", "tone": "contrast" },
+    { "label": "Kernel 计算", "tone": "main" },
+    { "label": "D2H 异步拷贝 / 串行基线", "tone": "base", "style": "dashed" }
+  ]
+}

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 445" width="1200" height="445">
+<rect x="0" y="0" width="1200" height="445" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">片外到共享内存三代演进：从寄存器中转到 TMA 硬件搬运</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">数据搬运逐步从 CUDA 线程手中剥离，降低寄存器压力并让搬运与计算重叠</text>
+<rect x="40" y="128" width="1120" height="46" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1" data-role="callout"/>
+<rect x="40" y="128" width="4" height="46" rx="2" fill="#3370FF"/>
+<text x="60" y="155.9" font-size="14" fill="#245BDB" font-weight="bold">适用边界：</text>
+<text x="148" y="155.9" font-size="14" fill="#1F2329">异步拷贝的收益来自省寄存器与搬运/计算重叠；只读一次的逐元素算子没有可重叠计算，不必引入。</text>
+<line x1="40" y1="367" x2="1160" y2="367" stroke="#C9CDD4" stroke-width="2"/>
+<line x1="226.7" y1="359" x2="226.7" y2="339" stroke="#C9CDD4" stroke-width="1.5" stroke-dasharray="6 4"/>
+<rect x="87.5" y="198" width="278.4" height="141" rx="12" fill="#FFFFFF" stroke="#F98E8B" stroke-width="1" data-role="milestone"/>
+<circle cx="226.7" cy="367" r="7" fill="#F54A45" stroke="#FFFFFF" stroke-width="2"/>
+<text x="103.5" y="226.6" font-size="13" fill="#D83931" font-weight="bold">Volta（CC 7.0）</text>
+<text x="103.5" y="254.1" font-size="16" fill="#1F2329" font-weight="bold">LDG → 寄存器 → STS</text>
+<text x="103.5" y="275.6" font-size="13" fill="#646A73">数据经寄存器中转，占用寄存器预算</text>
+<text x="103.5" y="295.6" font-size="13" fill="#646A73">线程阻塞等加载返回，难与计算重叠</text>
+<line x1="600" y1="359" x2="600" y2="339" stroke="#C9CDD4" stroke-width="1.5" stroke-dasharray="6 4"/>
+<rect x="460.8" y="198" width="278.4" height="141" rx="12" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="milestone"/>
+<circle cx="600" cy="367" r="7" fill="#FF8800" stroke="#FFFFFF" stroke-width="2"/>
+<text x="476.8" y="226.6" font-size="13" fill="#D46B08" font-weight="bold">Ampere（CC 8.0）</text>
+<text x="476.8" y="254.1" font-size="16" fill="#1F2329" font-weight="bold">LDGSTS / cp.async</text>
+<text x="476.8" y="275.6" font-size="13" fill="#646A73">全局直达共享内存，绕过寄存器</text>
+<text x="476.8" y="295.6" font-size="13" fill="#646A73">支持 4 / 8 / 16 B，16 B 可绕过 L1</text>
+<text x="476.8" y="315.6" font-size="13" fill="#646A73">配合 cuda::pipeline 多级流水藏延迟</text>
+<line x1="973.3" y1="359" x2="973.3" y2="339" stroke="#C9CDD4" stroke-width="1.5" stroke-dasharray="6 4"/>
+<rect x="834.1" y="198" width="278.4" height="141" rx="12" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="milestone"/>
+<circle cx="973.3" cy="367" r="13" fill="#E4FAE1" stroke="#8EE085" stroke-width="1"/>
+<circle cx="973.3" cy="367" r="7" fill="#34C724" stroke="#FFFFFF" stroke-width="2"/>
+<text x="850.1" y="226.6" font-size="13" fill="#2EA121" font-weight="bold">Hopper（CC 9.0）</text>
+<text x="850.1" y="254.1" font-size="16" fill="#1F2329" font-weight="bold">TMA 多维批量搬运</text>
+<text x="850.1" y="275.6" font-size="13" fill="#646A73">单线程凭 CUtensorMap 发起整块搬运</text>
+<text x="850.1" y="295.6" font-size="13" fill="#646A73">硬件接管多维寻址、边界与 swizzle</text>
+<text x="850.1" y="315.6" font-size="13" fill="#646A73">支持集群多播，mbarrier 通知完成</text>
+<text x="40" y="421" font-size="12" fill="#646A73" data-role="source">来源：NVIDIA CUDA Programming Guide — Asynchronous Data Copies（CC 7.0–9.0）</text>
+</svg>

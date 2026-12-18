@@ -3,43 +3,43 @@
   "compute": [
     {
       "gpu": 0,
-      "bf16_tflops": 774.0,
+      "bf16_tflops": 909.0,
       "fp32_tflops": 56.4
     },
     {
       "gpu": 1,
-      "bf16_tflops": 775.5,
+      "bf16_tflops": 910.5,
       "fp32_tflops": 56.5
     },
     {
       "gpu": 2,
-      "bf16_tflops": 777.0,
-      "fp32_tflops": 56.599999999999994
+      "bf16_tflops": 912.0,
+      "fp32_tflops": 56.6
     },
     {
       "gpu": 3,
-      "bf16_tflops": 778.5,
-      "fp32_tflops": 56.699999999999996
+      "bf16_tflops": 913.5,
+      "fp32_tflops": 56.7
     },
     {
       "gpu": 4,
-      "bf16_tflops": 780.0,
+      "bf16_tflops": 915.0,
       "fp32_tflops": 56.8
     },
     {
       "gpu": 5,
-      "bf16_tflops": 650.0,
+      "bf16_tflops": 850.0,
       "fp32_tflops": 56.9
     },
     {
       "gpu": 6,
-      "bf16_tflops": 783.0,
+      "bf16_tflops": 918.0,
       "fp32_tflops": 57.0
     },
     {
       "gpu": 7,
-      "bf16_tflops": 784.5,
-      "fp32_tflops": 57.099999999999994
+      "bf16_tflops": 919.5,
+      "fp32_tflops": 57.1
     }
   ],
   "memory": [
@@ -52,7 +52,7 @@
     },
     {
       "gpu": 1,
-      "hbm_bw_tbs": 2.9699999999999998,
+      "hbm_bw_tbs": 2.97,
       "hbm_gb": 79.5,
       "ecc_dbe": 0,
       "max_temp_c": 76
@@ -66,7 +66,7 @@
     },
     {
       "gpu": 3,
-      "hbm_bw_tbs": 2.9699999999999998,
+      "hbm_bw_tbs": 2.97,
       "hbm_gb": 79.5,
       "ecc_dbe": 0,
       "max_temp_c": 75
@@ -80,7 +80,7 @@
     },
     {
       "gpu": 5,
-      "hbm_bw_tbs": 2.9699999999999998,
+      "hbm_bw_tbs": 2.97,
       "hbm_gb": 79.5,
       "ecc_dbe": 0,
       "max_temp_c": 77
@@ -94,7 +94,7 @@
     },
     {
       "gpu": 7,
-      "hbm_bw_tbs": 2.9699999999999998,
+      "hbm_bw_tbs": 2.97,
       "hbm_gb": 79.5,
       "ecc_dbe": 0,
       "max_temp_c": 76
@@ -147,49 +147,49 @@
       "gpu": 0,
       "link_gen": 5,
       "link_width": 16,
-      "bw_gbs": 50.5
+      "bw_gbs": 51.2
     },
     {
       "gpu": 1,
       "link_gen": 5,
       "link_width": 16,
-      "bw_gbs": 50.5
+      "bw_gbs": 51.2
     },
     {
       "gpu": 2,
       "link_gen": 5,
       "link_width": 16,
-      "bw_gbs": 50.5
+      "bw_gbs": 51.2
     },
     {
       "gpu": 3,
       "link_gen": 5,
       "link_width": 16,
-      "bw_gbs": 50.5
+      "bw_gbs": 51.2
     },
     {
       "gpu": 4,
       "link_gen": 5,
       "link_width": 16,
-      "bw_gbs": 50.5
+      "bw_gbs": 51.2
     },
     {
       "gpu": 5,
       "link_gen": 5,
       "link_width": 16,
-      "bw_gbs": 50.5
+      "bw_gbs": 51.2
     },
     {
       "gpu": 6,
       "link_gen": 5,
       "link_width": 16,
-      "bw_gbs": 50.5
+      "bw_gbs": 51.2
     },
     {
       "gpu": 7,
       "link_gen": 5,
       "link_width": 16,
-      "bw_gbs": 50.5
+      "bw_gbs": 51.2
     }
   ],
   "xids": [],

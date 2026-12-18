@@ -1,0 +1,22 @@
+{
+  "type": "bars",
+  "title": "3907 块排 4 波，末波仅 70.0% 有活，空出 317 个块位",
+  "subtitle": "H100（132 SM × 每 SM 8 块 = 1056 块/波），百万元素 256 线程/块；4 波共 4224 块位，尾效应占 7.5%",
+  "source": "来源：NVIDIA Nsight Compute Profiling Guide（wave quantization）；sim_launch.py grid",
+  "unit": " 块",
+  "ref": {
+    "value": 1056,
+    "label": "单波容量 1056 块"
+  },
+  "rows": [
+    { "label": "Wave 1", "value": 1056, "tone": "good", "note": "100% 满波" },
+    { "label": "Wave 2", "value": 1056, "tone": "good", "note": "100% 满波" },
+    { "label": "Wave 3", "value": 1056, "tone": "good", "note": "100% 满波" },
+    { "label": "Wave 4（尾波）", "value": 739, "tone": "risk", "note": "70.0%，空 317 块位" }
+  ],
+  "callout": {
+    "label": "常见错算",
+    "text": "单波容量是 SM 数 × 每 SM 驻留块数（132 × 8 = 1056），不能直接拿 3907 ÷ 132。",
+    "tone": "contrast"
+  }
+}

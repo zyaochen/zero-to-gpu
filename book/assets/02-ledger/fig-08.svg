@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 568" width="1200" height="568">
+<rect x="0" y="0" width="1200" height="568" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">8B 稠密训练 MFU 随吞吐线性增长：达 50% 需每卡 8,098 tok/s</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">H100 SXM（989 TFLOPS 标称）；8.03B 模型每 token 61.1 GFLOP（矩阵乘 48.2 + 注意力 12.9）；9,000 tok/s 对应 55.6%</text>
+<text x="40" y="140" font-size="12" fill="#646A73">MFU（%）</text>
+<line x1="72.4" y1="452" x2="956.3" y2="452" stroke="#C9CDD4" stroke-width="1"/>
+<text x="62.4" y="456" font-size="12" fill="#646A73" text-anchor="end">0</text>
+<line x1="72.4" y1="377" x2="956.3" y2="377" stroke="#EFF0F1" stroke-width="1"/>
+<text x="62.4" y="381" font-size="12" fill="#646A73" text-anchor="end">20</text>
+<line x1="72.4" y1="302" x2="956.3" y2="302" stroke="#EFF0F1" stroke-width="1"/>
+<text x="62.4" y="306" font-size="12" fill="#646A73" text-anchor="end">40</text>
+<line x1="72.4" y1="227" x2="956.3" y2="227" stroke="#EFF0F1" stroke-width="1"/>
+<text x="62.4" y="231" font-size="12" fill="#646A73" text-anchor="end">60</text>
+<line x1="72.4" y1="152" x2="956.3" y2="152" stroke="#EFF0F1" stroke-width="1"/>
+<text x="62.4" y="156" font-size="12" fill="#646A73" text-anchor="end">80</text>
+<text x="72.4" y="474" font-size="12" fill="#646A73" text-anchor="middle">0</text>
+<text x="219.7" y="474" font-size="12" fill="#646A73" text-anchor="middle">2000</text>
+<text x="367" y="474" font-size="12" fill="#646A73" text-anchor="middle">4000</text>
+<text x="514.3" y="474" font-size="12" fill="#646A73" text-anchor="middle">6000</text>
+<text x="661.7" y="474" font-size="12" fill="#646A73" text-anchor="middle">8000</text>
+<text x="809" y="474" font-size="12" fill="#646A73" text-anchor="middle">10000</text>
+<text x="956.3" y="474" font-size="12" fill="#646A73" text-anchor="middle">12000</text>
+<text x="514.3" y="498" font-size="12" fill="#646A73" text-anchor="middle">每卡有效吞吐（token/s）</text>
+<polygon points="72.4,452 219.7,405.9 367,359.4 514.3,313.2 661.7,266.8 809,220.6 956.3,174.1 956.3,452 72.4,452" fill="#E4FAE1" fill-opacity="0.6"/>
+<polyline points="72.4,452 219.7,405.9 367,359.4 514.3,313.2 661.7,266.8 809,220.6 956.3,174.1" fill="none" stroke="#34C724" stroke-width="2.5"/>
+<circle cx="72.4" cy="452" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<circle cx="219.7" cy="405.9" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="219.7" y="427.9" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">12.3%</text>
+<circle cx="367" cy="359.4" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="367" y="381.4" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">24.7%</text>
+<circle cx="514.3" cy="313.2" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="514.3" y="335.2" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">37%</text>
+<circle cx="661.7" cy="266.8" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="661.7" y="288.8" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">49.4%</text>
+<circle cx="809" cy="220.6" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="809" y="242.6" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">61.7%</text>
+<circle cx="956.3" cy="174.1" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<polyline points="72.4,264.5 219.7,264.5 367,264.5 514.3,264.5 661.7,264.5 809,264.5 956.3,264.5" fill="none" stroke="#FF8800" stroke-width="2.5"/>
+<circle cx="72.4" cy="264.5" r="4" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="series-point"/>
+<circle cx="219.7" cy="264.5" r="4" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="series-point"/>
+<circle cx="367" cy="264.5" r="4" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="series-point"/>
+<circle cx="514.3" cy="264.5" r="4" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="series-point"/>
+<circle cx="661.7" cy="264.5" r="4" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="series-point"/>
+<circle cx="809" cy="264.5" r="4" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="series-point"/>
+<circle cx="956.3" cy="264.5" r="4" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="series-point"/>
+<text x="968.3" y="175.1" font-size="13" fill="#2EA121" font-weight="bold">8.03B 稠密训练 MFU</text>
+<text x="968.3" y="191.1" font-size="12" fill="#2EA121">74.1%</text>
+<text x="968.3" y="269" font-size="13" fill="#D46B08" font-weight="bold">50% MFU 参考线</text>
+<text x="653.7" y="256.8" font-size="13" fill="#2EA121" font-weight="bold" text-anchor="end">8,098 tok/s 达 50%</text>
+<text x="40" y="544" font-size="12" fill="#646A73" data-role="source">来源：Chowdhery et al. (2023) PaLM；Grattafiori et al. (2024) Llama 3；sim_roofline.py mfu</text>
+</svg>

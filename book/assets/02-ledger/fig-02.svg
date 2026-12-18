@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 500" width="1200" height="500">
+<rect x="0" y="0" width="1200" height="500" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">常见算子强度跨四个数量级：只有大矩阵乘和长 prefill 过拐点</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">H100 SXM BF16 算术强度（对数轴，单位 FLOP/B）；虚线为理论拐点 295 FLOP/B</text>
+<text x="226.7" y="146.9" font-size="14" fill="#1F2329" text-anchor="end">ReLU（64M BF16）</text>
+<rect x="240.7" y="128" width="919.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="240.7" y="128" width="116" height="28" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="364.7" y="146.5" font-size="13" fill="#D83931" font-weight="bold">0.25</text>
+<text x="405.7" y="146.5" font-size="13" fill="#646A73">· 带宽受限</text>
+<text x="226.7" y="188.9" font-size="14" fill="#1F2329" text-anchor="end">Decode 1-tok 线性层</text>
+<rect x="240.7" y="170" width="919.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="240.7" y="170" width="206.4" height="28" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="455.1" y="188.5" font-size="13" fill="#D83931" font-weight="bold">1</text>
+<text x="471" y="188.5" font-size="13" fill="#646A73">· 权重只用一次</text>
+<text x="226.7" y="230.9" font-size="14" fill="#1F2329" text-anchor="end">LayerNorm（8K×8K）</text>
+<rect x="240.7" y="212" width="919.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="240.7" y="212" width="251.6" height="28" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="500.3" y="230.5" font-size="13" fill="#D83931" font-weight="bold">2</text>
+<text x="516.2" y="230.5" font-size="13" fill="#646A73">· 带宽受限</text>
+<text x="226.7" y="272.9" font-size="14" fill="#1F2329" text-anchor="end">4096³ 分块 64×64 片上</text>
+<rect x="240.7" y="254" width="919.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="240.7" y="254" width="432.4" height="28" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="681" y="272.5" font-size="13" fill="#D46B08" font-weight="bold">32</text>
+<text x="706.9" y="272.5" font-size="13" fill="#646A73">· 片上 L2/SMEM 强度</text>
+<text x="226.7" y="314.9" font-size="14" fill="#1F2329" text-anchor="end">4096³ 分块 256×256 片上</text>
+<rect x="240.7" y="296" width="919.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="240.7" y="296" width="522.7" height="28" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="771.4" y="314.5" font-size="13" fill="#D46B08" font-weight="bold">128</text>
+<text x="807.1" y="314.5" font-size="13" fill="#646A73">· 大分块复用更高</text>
+<text x="226.7" y="356.9" font-size="14" fill="#1F2329" text-anchor="end">GEMM 4096³ 全局</text>
+<rect x="240.7" y="338" width="919.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="240.7" y="338" width="677.1" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="925.7" y="356.5" font-size="13" fill="#2EA121" font-weight="bold">1,365</text>
+<text x="976.6" y="356.5" font-size="13" fill="#646A73">· 算力受限</text>
+<text x="226.7" y="398.9" font-size="14" fill="#1F2329" text-anchor="end">Prefill 注意力（8K 因果）</text>
+<rect x="240.7" y="380" width="919.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="240.7" y="380" width="703.5" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="952.2" y="398.5" font-size="13" fill="#2EA121" font-weight="bold">2,048</text>
+<text x="1003.1" y="398.5" font-size="13" fill="#646A73">· 算力受限</text>
+<line x1="817.9" y1="122" x2="817.9" y2="252" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<line x1="817.9" y1="284" x2="817.9" y2="294" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<line x1="817.9" y1="326" x2="817.9" y2="414" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="817.9" y="432" font-size="12" fill="#646A73" text-anchor="middle">拐点 295</text>
+<text x="40" y="476" font-size="12" fill="#646A73" data-role="source">来源：NVIDIA GPU Performance Background Guide；sim_roofline.py（H100 SXM BF16 口径）</text>
+</svg>

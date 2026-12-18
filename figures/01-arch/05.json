@@ -1,0 +1,42 @@
+{
+  "type": "compare",
+  "title": "单次加载加宽 4 倍，填满带宽的在途请求减到四分之一",
+  "subtitle": "H100 SXM 每 SM 需约 6.8 KB 在途字节；对比每线程单次读 4 B（float）与 16 B（float4）",
+  "source": "来源：NVIDIA H100 SXM Datasheet（3.35 TB/s、132 SM）与 sim_inflight.py（480 周期 ≈ 274 ns）",
+  "cards": [
+    {
+      "title": "float（4 B）",
+      "subtitle": "标量加载，每线程每次 4 字节",
+      "icon": "×",
+      "tone": "risk",
+      "verdict": "线程吃紧",
+      "rows": [
+        { "k": "单次加载宽度", "v": "4 B（float）" },
+        { "k": "每 SM 需在途加载", "v": "约 1,740 条", "tone": "risk" },
+        { "k": "占 2048 线程上限", "v": "85.0%", "tone": "risk" },
+        { "k": "地址对齐要求", "v": "4 B 对齐" },
+        { "k": "非对齐尾部处理", "v": "无需额外路径" }
+      ]
+    },
+    {
+      "title": "float4（16 B）",
+      "subtitle": "向量加载，单条指令 4 倍宽度",
+      "icon": "✓",
+      "tone": "good",
+      "primary": true,
+      "verdict": "推荐",
+      "rows": [
+        { "k": "单次加载宽度", "v": "16 B（float4）" },
+        { "k": "每 SM 需在途加载", "v": "约 435 条", "tone": "good" },
+        { "k": "占 2048 线程上限", "v": "21.2%（约 13.6 warp）", "tone": "good" },
+        { "k": "地址对齐要求", "v": "16 B 对齐" },
+        { "k": "非对齐尾部处理", "v": "非 4 倍数需标量尾部" }
+      ]
+    }
+  ],
+  "footline": {
+    "label": "取舍",
+    "text": "加宽单次加载是在不增加线程数的前提下提高在途字节最直接的办法；代价是 16 B 对齐与尾部路径。",
+    "tone": "main"
+  }
+}

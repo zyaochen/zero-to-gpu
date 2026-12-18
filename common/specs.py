@@ -38,10 +38,14 @@ GPUS = {
     # H800 SXM：算力与显存同 H100 SXM，NVLink 降为 400 GB/s（双向合计），DeepSeek-V3 报告用的就是这款卡
     'h800': GPU('H800 SXM', 'Hopper', 132, 989, 1979, 0, 80, 3.35, 400, 128, 700),
     # NVIDIA DGX B200 产品页整机数字除以 8：HBM 1440 GB / 64 TB/s，FP8 稀疏 72 PF，FP4 稠密 72 PF，NVLink 14.4 TB/s
-    # BF16 稠密 2250 取 stas00/ml-engineering 加速器表的理论值列（核对于 2026-11-02）
-    'b200': GPU('B200（DGX B200 / 8）', 'Blackwell', 0, 2250, 4500, 9000, 180, 8.0, 1800, 128, 0),
-    # NVIDIA Technical Blog, Inside NVIDIA Rubin GPU Architecture (2026-07)：224 SM，NVFP4 50 PF，HBM4 288 GB / 22 TB/s，NVLink 6 3.6 TB/s
-    'rubin': GPU('Rubin', 'Rubin', 224, 0, 0, 50000, 288, 22.0, 3600, 0, 0),
+    # BF16 稠密 2250 取 stas00/ml-engineering 加速器表的理论值列；单卡 TDP 1000 W（HGX B200）
+    'b200': GPU('B200（DGX B200 / 8）', 'Blackwell', 0, 2250, 4500, 9000, 180, 8.0, 1800, 128, 1000),
+    # NVIDIA GB200 NVL72 产品页：单卡约 186 GB HBM3e / 8.0 TB/s，BF16 稠密 2500 / FP8 稠密 5000 / FP4 稠密 10000，NVLink 5 1800 GB/s，1200 W
+    'gb200': GPU('GB200（NVL72 / 72）', 'Blackwell', 0, 2500, 5000, 10000, 186, 8.0, 1800, 128, 1200),
+    # NVIDIA GB300 NVL72 产品页（核对于 2026-11）：整柜 20 TB HBM / 576 TB/s，FP4 稠密 1080 PF / 72 = 15000 TF，FP8 稀疏 720 PF -> 稠密 5000 TF，BF16 稀疏 360 PF -> 稠密 2500 TF，NVLink 130 TB/s / 72 ≈ 1806 GB/s
+    'gb300': GPU('GB300（NVL72 / 72）', 'Blackwell Ultra', 0, 2500, 5000, 15000, 278, 8.0, 1806, 128, 1400),
+    # NVIDIA Vera Rubin NVL72 产品页（核对于 2026-11）：单卡 BF16 稠密 4 PF / FP8 稠密 17.5 PF / NVFP4 训练(稠密) 35 PF（推理 50 PF 为稀疏），HBM4 288 GB / 19.2 TB/s，NVLink 6 3 TB/s
+    'rubin': GPU('Rubin', 'Rubin', 224, 4000, 17500, 35000, 288, 19.2, 3000, 256, 1800),
 }
 
 

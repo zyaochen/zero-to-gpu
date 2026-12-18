@@ -1,15 +1,24 @@
-# Synthetic sample in a simplified nccl-tests layout (not a measurement): H100 HGX 8 GPUs, all NVLink4 via NVSwitch
-# Command it stands for: all_reduce_perf -b 1G -e 1G -f 2 -g 1
-[GPU0]  size 1073741824, count 268435456, type float, op sum, root 0, in_place 0, algorithm RING, protocol Simple
-#       out-of-place
-#                                     bytes  count      type   op     time     algbw  busbw
-  rank= 0 nranks= 8 cudaDev= 0  root= 0 avg=4908 algbw=218.76 busbw=382.83
-  rank= 1 nranks= 8 cudaDev= 1  root= 0 avg=4908 algbw=218.76 busbw=382.83
-  rank= 2 nranks= 8 cudaDev= 2  root= 0 avg=4908 algbw=218.76 busbw=382.83
-  rank= 3 nranks= 8 cudaDev= 3  root= 0 avg=4908 algbw=218.76 busbw=382.83
-  rank= 4 nranks= 8 cudaDev= 4  root= 0 avg=4908 algbw=218.76 busbw=382.83
-  rank= 5 nranks= 8 cudaDev= 5  root= 0 avg=4908 algbw=218.76 busbw=382.83
-  rank= 6 nranks= 8 cudaDev= 6  root= 0 avg=4908 algbw=218.76 busbw=382.83
-  rank= 7 nranks= 8 cudaDev= 7  root= 0 avg=4908 algbw=218.76 busbw=382.83
-
-# Ceiling: busbw <= 450 GB/s (NVLink4 per GPU per direction); 382.83 / 450 = 85%
+# SYNTHETIC FIXTURE (not a hardware measurement) — formatted to match real nccl-tests all_reduce_perf output
+# Simulated command: mpirun -np 8 ./build/all_reduce_perf -b 8M -e 1G -f 2 -g 1
+# Scenario: 8 x H100 HGX over NVSwitch (NVLink4 per-direction ceiling = 450 GB/s; 1 GiB busbw = 382.83 GB/s, 85.1%)
+# nThread 1 nGpus 1 minBytes 8388608 maxBytes 1073741824 step: 2(factor) warmup iters: 5 iters: 20 agg iters: 1 validation: 1 graph: 0
+#
+# Using devices
+#  Rank  0 Group  0 Pid 10001 on h100-node device  0 [0x1b] NVIDIA H100 80GB HBM3
+#  Rank  1 Group  0 Pid 10002 on h100-node device  1 [0x3d] NVIDIA H100 80GB HBM3
+#  Rank  2 Group  0 Pid 10003 on h100-node device  2 [0x4e] NVIDIA H100 80GB HBM3
+#  Rank  3 Group  0 Pid 10004 on h100-node device  3 [0x5f] NVIDIA H100 80GB HBM3
+#  Rank  4 Group  0 Pid 10005 on h100-node device  4 [0x9b] NVIDIA H100 80GB HBM3
+#  Rank  5 Group  0 Pid 10006 on h100-node device  5 [0xac] NVIDIA H100 80GB HBM3
+#  Rank  6 Group  0 Pid 10007 on h100-node device  6 [0xbd] NVIDIA H100 80GB HBM3
+#  Rank  7 Group  0 Pid 10008 on h100-node device  7 [0xce] NVIDIA H100 80GB HBM3
+#
+#                                                              out-of-place                       in-place
+#       size         count      type   redop    root     time   algbw   busbw #wrong     time   algbw   busbw #wrong
+#        (B)    (elements)                               (us)  (GB/s)  (GB/s)            (us)  (GB/s)  (GB/s)
+     8388608       2097152     float     sum      -1     89.5   93.73  164.03      0     88.9   94.36  165.13      0
+    67108864      16777216     float     sum      -1    365.4  183.66  321.40      0    362.1  185.33  324.33      0
+   268435456      67108864     float     sum      -1   1289.0  208.25  364.44      0   1281.5  209.47  366.57      0
+  1073741824     268435456     float     sum      -1   4908.3  218.76  382.83      0   4895.0  219.36  383.88      0
+# Out of bounds values : 0 OK
+# Avg bus bandwidth    : 309.08

@@ -1,4 +1,8 @@
 """sim_pfc.py 的单元测试。python3 test_pfc.py"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sim_pfc import incast, pause_max_us
 
 

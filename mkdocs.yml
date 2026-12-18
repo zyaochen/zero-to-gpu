@@ -73,8 +73,14 @@ markdown_extensions:
       block_syntax: [dollar, square]
 
 extra:
-  katex: false
+  katex: true
   repo_prefix: "book"
+  nav_stages:
+    硬件: 硬件
+    系统: 系统
+    单机: 单机
+    集群: 集群
+    LLM: LLM
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/zyaochen

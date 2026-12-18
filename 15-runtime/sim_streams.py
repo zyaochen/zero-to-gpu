@@ -8,9 +8,12 @@ Core model:
     T = N * (h2d_time + compute_time + d2h_time)
 
   Three-stream pipeline (H2D in stream_copy1, compute in stream_main, D2H in stream_copy2):
-    Throughput: max(h2d_time, compute_time, d2h_time) per batch at steady state
-    T ≈ (N+2) * max(h2d, compute, d2h)
-    SM utilization: compute_time / max(...) across N steady-state batches
+    Exact 3-stage flowshop makespan for N identical batches (a=H2D, b=Compute, c=D2H):
+      T = (h2d + compute + d2h) + (N - 1) * max(h2d, compute, d2h)
+    For balanced stages (h2d = compute = d2h = t_stage):
+      T = (N + stages - 1) * t_stage = (N + 2) * t_stage
+      Fill + drain overhead = (stages - 1) * t_stage = 2 * t_stage
+    SM utilization: (N * compute_time) / T
 
 Parameters (H100 SXM, unit: microseconds, 128 MiB per batch typical):
   - PCIe Gen5 x16: ~63 GB/s per direction; 128 MiB @ 63 GB/s ≈ 2 ms [1]
@@ -31,8 +34,8 @@ Usage:
 [1] PCIe Gen5 x16 bandwidth: 64 GB/s nominal, ~50-63 GB/s effective per direction
     128 MiB / 63 GB/s ≈ 2030 us
 [2] GPU kernel execution: 100 us (small), 500 us (medium), 2000 us (large)
-[3] NVIDIA Blackwell Tuning Guide: overlap strategies with copy engines
-    https://docs.nvidia.com/cuda/blackwell-tuning-guide/
+[3] NVIDIA CUDA C++ Programming Guide: Asynchronous Concurrent Execution
+    https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#asynchronous-concurrent-execution
 """
 import argparse
 import sys
@@ -47,29 +50,42 @@ def serial_timeline(h2d_us, compute_us, d2h_us, num_batches):
 
 
 def parallel_timeline(h2d_us, compute_us, d2h_us, num_batches):
-    """Three-stream pipelined execution.
-    After warmup (2 batches), overlap: H2D(n), compute(n), D2H(n-1) in parallel.
-    Throughput = max(h2d, compute, d2h) per batch.
-    Total ≈ initial pipeline fill + steady state.
+    """Three-stream pipelined execution including pipeline fill and drain.
+
+    Exact 3-stage flowshop makespan for N identical batches (H2D -> Compute -> D2H):
+      T = (h2d + compute + d2h) + (N - 1) * max(h2d, compute, d2h)
+    When all 3 stages equal t_stage, T = (N + 2) * t_stage, where (3 - 1) * t_stage
+    is the pipeline fill + drain overhead.
     """
-    if num_batches == 0:
-        return {'total': 0, 'max_segment': 0, 'sm_busy_pct': 0}
+    if num_batches <= 0:
+        return {'total': 0.0, 'max_segment': 0.0, 'fill_drain_overhead': 0.0, 'sm_busy_pct': 0.0}
 
     max_seg = max(h2d_us, compute_us, d2h_us)
-    # Warmup: 2 batches to fill pipeline
-    # Batch 0: H2D(0) happens
-    # Batch 1: H2D(1) + compute(0) in parallel, then D2H(0)
-    # After batch 2, steady state: max_seg per batch
+    steady_only = num_batches * max_seg
+    total = (h2d_us + compute_us + d2h_us) + (num_batches - 1) * max_seg
+    fill_drain_overhead = total - steady_only
 
-    warmup_cost = 2 * max_seg  # simplified: first 2 batches to fill pipeline
-    steady_cost = (num_batches - 2) * max_seg if num_batches > 2 else 0
-    total = warmup_cost + steady_cost if num_batches > 0 else max_seg
+    # Actual SM utilization across full wall-clock time (including fill & drain)
+    sm_busy_pct = (num_batches * compute_us / total) * 100.0 if total > 0 else 0.0
 
-    # SM utilization: fraction of time SM is executing (not stalled on H2D or D2H)
-    # In perfectly balanced pipeline, SM busy time = compute_us per cycle, cycle = max_seg
-    sm_busy_pct = (compute_us / max_seg) * 100 if max_seg > 0 else 0
+    return {
+        'total': total,
+        'max_segment': max_seg,
+        'fill_drain_overhead': fill_drain_overhead,
+        'sm_busy_pct': sm_busy_pct,
+    }
 
-    return {'total': total, 'max_segment': max_seg, 'sm_busy_pct': sm_busy_pct}
+
+def identify_bottleneck(h2d_us, compute_us, d2h_us):
+    """Return a human-readable bottleneck description handling ties accurately."""
+    stages = [('H2D', h2d_us), ('Compute', compute_us), ('D2H', d2h_us)]
+    max_val = max(v for _, v in stages)
+    tied = [name for name, v in stages if v == max_val]
+    if len(tied) == 3:
+        return f"Balanced ({' = '.join(tied)} = {max_val:g} us)"
+    if len(tied) == 2:
+        return f"Tied ({' = '.join(tied)} = {max_val:g} us)"
+    return f"{tied[0]} ({max_val:g} us)"
 
 
 def cmd_serial(args):
@@ -124,10 +140,7 @@ def cmd_compare(args):
 
     speedup = serial_res['total'] / parallel_res['total'] if parallel_res['total'] > 0 else 1.0
     print(f"\nSpeedup (serial / pipeline): {speedup:.2f}x")
-
-    # Identify bottleneck
-    max_idx = max([(h2d, 'H2D'), (compute, 'Compute'), (d2h, 'D2H')], key=lambda x: x[0])
-    print(f"Bottleneck: {max_idx[1]} ({max_idx[0]} us)")
+    print(f"Bottleneck: {identify_bottleneck(h2d, compute, d2h)}")
 
 
 def cmd_utilization(args):

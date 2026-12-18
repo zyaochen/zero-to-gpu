@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 608" width="1200" height="608">
+<rect x="0" y="0" width="1200" height="608" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">H100 SXM 屋顶线：拐点左侧等带宽，右侧才拼算力</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">BF16 稠密算力与 HBM3 带宽（对数坐标）；实线为理论峰值，虚线为持续实测上限</text>
+<text x="40" y="140" font-size="12" fill="#646A73">吞吐（TFLOPS）</text>
+<text x="915.8" y="140" font-size="13" fill="#D46B08" font-weight="bold">持续 786 TFLOPS · 3.02 TB/s</text>
+<line x1="889.8" y1="135.5" x2="909.8" y2="135.5" stroke="#FF8800" stroke-width="2.5" stroke-dasharray="6 4"/>
+<text x="625.6" y="140" font-size="13" fill="#245BDB" font-weight="bold">理论 989 TFLOPS · 3.35 TB/s</text>
+<line x1="599.6" y1="135.5" x2="619.6" y2="135.5" stroke="#3370FF" stroke-width="2.5"/>
+<line x1="77.6" y1="494" x2="1152" y2="494" stroke="#EFF0F1" stroke-width="1"/>
+<text x="69.6" y="498" font-size="12" fill="#646A73" text-anchor="end">0.1</text>
+<line x1="77.6" y1="416.6" x2="1152" y2="416.6" stroke="#EFF0F1" stroke-width="1"/>
+<text x="69.6" y="420.6" font-size="12" fill="#646A73" text-anchor="end">1</text>
+<line x1="77.6" y1="339.2" x2="1152" y2="339.2" stroke="#EFF0F1" stroke-width="1"/>
+<text x="69.6" y="343.2" font-size="12" fill="#646A73" text-anchor="end">10</text>
+<line x1="77.6" y1="261.8" x2="1152" y2="261.8" stroke="#EFF0F1" stroke-width="1"/>
+<text x="69.6" y="265.8" font-size="12" fill="#646A73" text-anchor="end">100</text>
+<line x1="77.6" y1="184.4" x2="1152" y2="184.4" stroke="#EFF0F1" stroke-width="1"/>
+<text x="69.6" y="188.4" font-size="12" fill="#646A73" text-anchor="end">1K</text>
+<line x1="77.6" y1="154" x2="77.6" y2="494" stroke="#EFF0F1" stroke-width="1"/>
+<text x="77.6" y="512" font-size="12" fill="#646A73" text-anchor="middle">0.1</text>
+<line x1="292.5" y1="154" x2="292.5" y2="494" stroke="#EFF0F1" stroke-width="1"/>
+<text x="292.5" y="512" font-size="12" fill="#646A73" text-anchor="middle">1</text>
+<line x1="507.4" y1="154" x2="507.4" y2="494" stroke="#EFF0F1" stroke-width="1"/>
+<text x="507.4" y="512" font-size="12" fill="#646A73" text-anchor="middle">10</text>
+<line x1="722.2" y1="154" x2="722.2" y2="494" stroke="#EFF0F1" stroke-width="1"/>
+<text x="722.2" y="512" font-size="12" fill="#646A73" text-anchor="middle">100</text>
+<line x1="937.1" y1="154" x2="937.1" y2="494" stroke="#EFF0F1" stroke-width="1"/>
+<text x="937.1" y="512" font-size="12" fill="#646A73" text-anchor="middle">1K</text>
+<line x1="1152" y1="154" x2="1152" y2="494" stroke="#EFF0F1" stroke-width="1"/>
+<text x="1152" y="512" font-size="12" fill="#646A73" text-anchor="middle">10K</text>
+<line x1="77.6" y1="494" x2="1152" y2="494" stroke="#C9CDD4" stroke-width="1"/>
+<line x1="77.6" y1="154" x2="77.6" y2="494" stroke="#C9CDD4" stroke-width="1"/>
+<text x="614.8" y="536" font-size="12" fill="#646A73" text-anchor="middle">算术强度（FLOP/Byte）</text>
+<polyline points="77.6,453.4 823.3,184.8 1152,184.8" fill="none" stroke="#3370FF" stroke-width="2.5"/>
+<line x1="823.3" y1="184.8" x2="823.3" y2="494" stroke="#82A7FC" stroke-width="1" stroke-dasharray="6 4"/>
+<polyline points="77.6,456.9 811.5,192.5 1152,192.5" fill="none" stroke="#FF8800" stroke-width="2" stroke-dasharray="6 4"/>
+<line x1="811.5" y1="192.5" x2="811.5" y2="494" stroke="#FFBA6B" stroke-width="1" stroke-dasharray="6 4"/>
+<circle cx="163.1" cy="426.3" r="5" fill="#F54A45" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="292.5" cy="379.7" r="5" fill="#F54A45" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="678.7" cy="241.1" r="5" fill="#FF8800" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="966.2" cy="192.5" r="6.5" fill="#34C724" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="829.3" y="484" font-size="12" fill="#245BDB">理论拐点 295</text>
+<text x="805.5" y="484" font-size="12" fill="#D46B08" text-anchor="end">实测拐点 260</text>
+<text x="155.1" y="416.3" font-size="12" fill="#D83931" text-anchor="end">ReLU 64M</text>
+<text x="284.5" y="369.7" font-size="12" fill="#D83931" text-anchor="end">1-tok LayerNorm</text>
+<text x="670.7" y="231.1" font-size="12" fill="#D46B08" text-anchor="end">64-tok Decode</text>
+<text x="966.2" y="214.5" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">GEMM 4096³</text>
+<text x="444.6" y="482" font-size="13" fill="#646A73" text-anchor="middle">带宽受限</text>
+<text x="987.6" y="482" font-size="13" fill="#646A73" text-anchor="middle">算力受限</text>
+<text x="40" y="584" font-size="12" fill="#646A73" data-role="source">来源：NVIDIA H100 SXM Datasheet（2023）；Williams et al. (2009) Roofline Model；Bekman ML Engineering</text>
+</svg>

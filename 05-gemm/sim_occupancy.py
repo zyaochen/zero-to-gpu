@@ -1,24 +1,19 @@
-"""寄存器与占用率的权衡：GEMM 中累加器、共享内存对占用率的影响。
+"""寄存器、共享内存与占用率的权衡：GEMM 中累加器与多块驻留对 SM 占用率的影响。
 
-对应 GPU-05 第 6 章。核心问题：
-1. 线程分块越大，累加器使用越多，SM 上驻留的 warp 越少（占用率降低）
-2. 占用率低是否意味着性能差？对于 GEMM，答案是否定的，因为存在指令级并行
-3. 给定 block size，怎样平衡累加器与占用率
+对应 GPU-05 第 5 章。核心规则（NVIDIA Hopper H100, Compute Capability 9.0）：
+  - 每 SM 最多 64 个 warp（2048 个线程）、最多 32 个线程块
+  - 每 SM 寄存器文件：65536 个 32-bit 寄存器（256 KB），每线程硬上限 255 个，分配粒度 256 regs/warp（8 regs/thread）
+  - 每 SM 共享内存：228 KiB（CUDA 每块保留 1 KiB），单块静态默认 48 KiB，动态 opt-in 最大 227 KiB
+  - 每 SM 驻留块数 = min(块数上限, 线程数上限, 寄存器上限, 共享内存上限)
+  - 占用率 = (驻留块数 × 每块 warp 数) / 每 SM 最大 warp 数
 
-关键公式（基于 Hopper/H100）：
-  寄存器文件大小    = 256 KB / SM
-  共享内存大小      = 228 KB / SM (可配置，单个 block 最多 227 KB with opt-in，48 KB without)
-  线程寄存器占用    = ceil(寄存器总数 / 256)  [单位：256 元素块]
-  warp 占用        = SM寄存器 / 线程寄存器 / 32 threads/warp
-  block 驻留warp数  = min(SM_count * warp_占用, ceil(threads_per_block / 32))
-
-单位约定：
-  寄存器  4 字节单位（元素数）
-  SM     个数
-  warp   32 线程
-  占用率  %
+用法：
+  python3 sim_occupancy.py analyze
+  python3 sim_occupancy.py sweep
+  python3 sim_occupancy.py shared-memory
 """
 import argparse
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -27,210 +22,227 @@ from typing import Tuple
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
 from specs import GPUS, get  # noqa: E402
 
-# Hopper (H100) shared memory and warp constants
-SMEM_PER_SM = 228 * 1024  # Total shared memory per SM
-SMEM_PER_BLOCK_DEFAULT = 48 * 1024  # Default per-block limit without opt-in
-SMEM_PER_BLOCK_OPTIN = 227 * 1024  # Max per-block with cudaFuncSetAttribute opt-in
-MAX_WARPS_PER_SM = 64  # Hopper supports up to 64 warps per SM
+# Hopper (H100, CC 9.0) SM 资源常量（NVIDIA Hopper Tuning Guide）
+SMEM_PER_SM = 228 * 1024            # 228 KiB / SM
+SMEM_PER_BLOCK_DEFAULT = 48 * 1024  # 48 KiB 静态默认上限
+SMEM_PER_BLOCK_OPTIN = 227 * 1024   # 227 KiB 单 block opt-in 上限
+SMEM_RESERVED_PER_BLOCK = 1024      # CUDA 为每个 block 保留 1 KiB 共享内存
+MAX_WARPS_PER_SM = 64               # Hopper: 64 warps / SM (2048 threads)
+MAX_BLOCKS_PER_SM = 32              # Hopper: 32 blocks / SM
+REGS_PER_SM = 65536                 # 64K × 32-bit 寄存器 / SM (256 KB)
+MAX_REGS_PER_THREAD = 255           # 每线程寄存器硬上限
+REG_GRANULARITY_PER_THREAD = 8      # 256 regs/warp = 8 regs/thread
 
 
 @dataclass
 class GEMMRegisterAnalysis:
-    """GEMM 线程分块与寄存器使用分析。"""
-    # H100 规格（其他 GPU 可配置）
-    sm_count: int = 132  # H100
-    regs_per_sm: int = 256 * 1024 // 4  # 256 KB / 4 字节 = 65536 个寄存器元素
-    max_warps_per_sm: int = MAX_WARPS_PER_SM  # Hopper: 64 warps per SM
+    """GEMM 线程分块与 SM 多块驻留占用率分析（默认 Hopper H100）。"""
+    sm_count: int = 132
+    regs_per_sm: int = REGS_PER_SM
+    max_warps_per_sm: int = MAX_WARPS_PER_SM
+    max_blocks_per_sm: int = MAX_BLOCKS_PER_SM
     max_threads_per_block: int = 1024
+    smem_per_sm: int = SMEM_PER_SM
+    smem_per_block_optin: int = SMEM_PER_BLOCK_OPTIN
 
     @staticmethod
     def regs_per_thread_for_tile(thread_m: int, thread_n: int, dtype_bytes: int = 4) -> int:
-        """线程块（thread tile）中的累加器寄存器数。
-        假设每个累加器 FP32 = 4 字节，BF16 = 2 字节（但按 FP32 对齐）。
+        """估算线程分块 TM×TN 的每线程 32-bit 寄存器用量。
 
         包含：
-        - thread_m × thread_n 个累加器（C 矩阵）
-        - thread_m × block_k 个寄存器用于 A 元素缓存（估计）
-        - thread_n × block_k 个寄存器用于 B 元素缓存（估计）
+          - FP32 累加器：TM × TN 个 32-bit 寄存器（1 个 FP32 = 1 个寄存器）
+          - A/B 寄存器操作数双缓冲：ceil(2 × (TM + TN) × dtype_bytes / 4)
+          - 循环、地址与指针开销：24 个寄存器（典型 ptxas 估算）
         """
-        # 累加器：thread_m * thread_n * 4 字节 / 4 = thread_m * thread_n 元素
         accumulators = thread_m * thread_n
+        operand_regs = math.ceil(2 * (thread_m + thread_n) * dtype_bytes / 4)
+        overhead = 24
+        return accumulators + operand_regs + overhead
 
-        # A/B 缓存（近似：存几个元素在寄存器中）
-        a_cache = thread_m * 2  # 每次读 2 个 A 元素
-        b_cache = thread_n * 2  # 每次读 2 个 B 元素
+    def occupancy_from_resources(
+        self,
+        block_size: int,
+        regs_per_thread: int,
+        smem_per_block: int = 0,
+    ) -> dict:
+        """按给定每线程寄存器数与每块共享内存计算 SM 驻留块数和占用率。"""
+        if block_size <= 0 or block_size > self.max_threads_per_block:
+            raise ValueError(f'block_size={block_size} 超出 [1, {self.max_threads_per_block}]')
 
-        total = (accumulators + a_cache + b_cache) * (dtype_bytes // 2)  # 按字节换算
-        return total
+        warps_per_block = math.ceil(block_size / 32)
+        blocks_by_threads = self.max_warps_per_sm // warps_per_block
 
-    def occupancy_analysis(self, block_size: int, thread_m: int, thread_n: int,
-                          block_k: int = 8, dtype_bytes: int = 4) -> Tuple[int, int, float, str]:
-        """计算给定配置下的占用率和性能指标。
+        spilled = regs_per_thread > MAX_REGS_PER_THREAD
+        effective_regs = min(regs_per_thread, MAX_REGS_PER_THREAD)
+        # 寄存器按 8 个/线程（256 个/warp）向上取整
+        regs_rounded = math.ceil(effective_regs / REG_GRANULARITY_PER_THREAD) * REG_GRANULARITY_PER_THREAD
+        regs_per_block = regs_rounded * warps_per_block * 32
+        blocks_by_regs = self.regs_per_sm // regs_per_block if regs_per_block > 0 else self.max_blocks_per_sm
 
-        返回：（每个block驻留warp数，每个SM驻留warp数，占用率%，描述）
+        if smem_per_block > self.smem_per_block_optin:
+            blocks_by_smem = 0
+        else:
+            smem_actual = smem_per_block + SMEM_RESERVED_PER_BLOCK
+            blocks_by_smem = self.smem_per_sm // smem_actual
+
+        resident_blocks = min(
+            self.max_blocks_per_sm,
+            blocks_by_threads,
+            blocks_by_regs,
+            blocks_by_smem,
+        )
+        active_warps = resident_blocks * warps_per_block
+        occupancy_pct = (active_warps / self.max_warps_per_sm) * 100.0
+
+        return {
+            'block_size': block_size,
+            'warps_per_block': warps_per_block,
+            'regs_per_thread': regs_per_thread,
+            'regs_rounded': regs_rounded,
+            'spilled': spilled,
+            'blocks_by_threads': blocks_by_threads,
+            'blocks_by_regs': blocks_by_regs,
+            'blocks_by_smem': blocks_by_smem,
+            'resident_blocks': resident_blocks,
+            'active_warps': active_warps,
+            'occupancy_pct': occupancy_pct,
+        }
+
+    def occupancy_analysis(
+        self,
+        block_size: int,
+        thread_m: int,
+        thread_n: int,
+        block_k: int = 8,
+        dtype_bytes: int = 4,
+        smem_per_block: int = 0,
+    ) -> Tuple[int, int, float, str]:
+        """计算给定线程分块下的 SM 驻留块数、活跃 warp 数与占用率。
+
+        返回：（每 SM 驻留块数，每 SM 活跃 warp 数，占用率 %，描述）
         """
-        # 每个线程的寄存器数
-        regs_per_thread = self.regs_per_thread_for_tile(thread_m, thread_n, dtype_bytes)
-
-        # 寄存器向上对齐到 32 的倍数（GPU 的量子化）
-        regs_per_thread_rounded = ((regs_per_thread + 31) // 32) * 32
-
-        # 一个 warp（32 线程）的总寄存器数
-        regs_per_warp = regs_per_thread_rounded * 32
-
-        # SM 里能驻留多少个 warp（受寄存器限制）
-        warps_per_sm_reg = self.regs_per_sm // regs_per_warp if regs_per_warp > 0 else 32
-        warps_per_sm = min(warps_per_sm_reg, self.max_warps_per_sm)
-
-        # Block 能装多少个 warp
-        warps_per_block = (block_size + 31) // 32
-
-        # Block 驻留多少个 warp（受 SM 驻留限制）
-        block_warps = min(warps_per_block, warps_per_sm)
-
-        # 占用率 = block_warps / max_warps_per_sm
-        occupancy_pct = (block_warps / self.max_warps_per_sm) * 100
-
-        desc = (f'线程分块 {thread_m}x{thread_n}，寄存器 {regs_per_thread}→{regs_per_thread_rounded}，'
-                f'warps {block_warps}/{self.max_warps_per_sm}，占用率 {occupancy_pct:.1f}%')
-
-        return block_warps, warps_per_sm, occupancy_pct, desc
+        regs = self.regs_per_thread_for_tile(thread_m, thread_n, dtype_bytes)
+        res = self.occupancy_from_resources(block_size, regs, smem_per_block)
+        spill_tag = ' [寄存器溢出!]' if res['spilled'] else ''
+        desc = (f'TM×TN={thread_m}×{thread_n}，regs {regs}→{res["regs_rounded"]}，'
+                f'{res["resident_blocks"]} blocks/SM，{res["active_warps"]}/{self.max_warps_per_sm} warps，'
+                f'占用率 {res["occupancy_pct"]:.1f}%{spill_tag}')
+        return res['resident_blocks'], res['active_warps'], res['occupancy_pct'], desc
 
     def compute_capability_impact(self, block_size: int, thread_m: int, thread_n: int) -> str:
-        """评估占用率对计算能力的影响。
-
-        GEMM 中低占用率不一定导致性能差，因为有指令级并行补偿。
-        """
+        """评估占用率与寄存器溢出对 GEMM 的影响。"""
+        regs = self.regs_per_thread_for_tile(thread_m, thread_n)
+        if regs > MAX_REGS_PER_THREAD:
+            return '寄存器溢出到 local mem（应缩小分块）'
         _, _, occ, _ = self.occupancy_analysis(block_size, thread_m, thread_n)
-
         if occ >= 75:
-            return '高占用率，充分隐藏延迟'
+            return '高占用率，TLP 充足'
         elif occ >= 50:
-            return '中等占用率，指令级并行补偿'
+            return '中等占用率，ILP + TLP 均衡'
         elif occ >= 25:
-            return '低占用率，GEMM 中正常（累加器占用大量寄存器）'
+            return '低占用率，GEMM 常态（靠 ILP + 双缓冲）'
         else:
-            return '极低占用率，性能可能受影响'
+            return '极低占用率，需高 ILP 与多级流水'
 
 
 def cmd_analyze(args):
-    """子命令：占用率分析。"""
+    """子命令：H100 多块驻留占用率分析（每块 256 线程 = 8 warp）。"""
     analyzer = GEMMRegisterAnalysis()
+    block_size = 256
 
-    print(f'{"GEMM 占用率分析":25} GPU: H100 SXM')
-    print(f'{"":25} SM: {analyzer.sm_count}，寄存器/SM: {analyzer.regs_per_sm/1024:.0f} K，最大 warp/SM: {analyzer.max_warps_per_sm}')
-    print('-' * 120)
-    print(f'{"线程分块":15} {"Block":>8} {"每线程寄存器":>15} {"块内Warp":>10} {"占用率":>10} {"评估":>25}')
-    print('-' * 120)
+    print(f'GEMM 占用率分析 | GPU: H100 SXM (SM={analyzer.sm_count}, 寄存器/SM=64K, 最大 warp/SM={analyzer.max_warps_per_sm})')
+    print('-' * 108)
+    print(f'{"TM×TN":<8} {"Block":>6} {"估算Regs":>9} {"对齐Regs":>9} {"块/SM":>7} {"活跃Warp":>9} {"占用率":>8}  {"评估"}')
+    print('-' * 108)
 
-    # 扫描不同线程分块大小
-    block_size = 256  # 16×16 = 256 threads（典型配置）
-
-    for tm in [1, 2, 4, 8]:
-        for tn in [1, 2, 4, 8]:
-            tile_threads = tm * tn
-            if tile_threads > 256:
-                continue
-
-            warps, warps_sm, occ, desc = analyzer.occupancy_analysis(block_size, tm, tn)
-            impact = analyzer.compute_capability_impact(block_size, tm, tn)
-
-            regs_per_thread = analyzer.regs_per_thread_for_tile(tm, tn)
-            print(f'{tm}x{tn:6}       {block_size:8}  {regs_per_thread:15}  {warps:10}  {occ:9.1f}%  {impact:>25}')
+    for tm, tn in [(1, 1), (2, 2), (4, 4), (4, 8), (8, 4), (8, 8), (8, 16), (16, 16)]:
+        regs = analyzer.regs_per_thread_for_tile(tm, tn)
+        res = analyzer.occupancy_from_resources(block_size, regs)
+        impact = analyzer.compute_capability_impact(block_size, tm, tn)
+        print(f'{f"{tm}×{tn}":<8} {block_size:6d} {regs:9d} {res["regs_rounded"]:9d} '
+              f'{res["resident_blocks"]:7d} {res["active_warps"]:9d} {res["occupancy_pct"]:7.1f}%  {impact}')
 
 
 def cmd_sweep(args):
-    """子命令：扫描参数空间找最优配置。"""
+    """子命令：扫描参数空间（不以占用率 >= 50% 作为硬过滤，同时给出不溢出且复用最高的配置）。"""
     analyzer = GEMMRegisterAnalysis()
 
-    print(f'{"参数空间扫描":25} 目标：高性能且占用率 >= 50%')
-    print('-' * 130)
-    print(f'{"线程分块":15} {"Block":>8} {"浮点数":>12} {"寄存器":>12} {"占用率":>10} {"可行性":>15}')
-    print('-' * 130)
+    print('参数空间扫描（block_size ∈ {128, 256, 512}，筛选无寄存器溢出的合法配置）')
+    print('-' * 98)
+    print(f'{"TM×TN":<8} {"Block":>6} {"累加器":>8} {"估算Regs":>9} {"块/SM":>7} {"活跃Warp":>9} {"占用率":>8} {"无溢出":>8}')
+    print('-' * 98)
 
-    best_config = None
-    best_score = 0
+    best_balanced = None
+    best_balanced_score = -1.0
+    best_high_ilp = None
+    best_high_ilp_fmas = -1
 
     for block_size in [128, 256, 512]:
-        for tm in [1, 2, 4, 8, 16]:
-            for tn in [1, 2, 4, 8, 16]:
-                if tm * tn > 256 or tm * tn > block_size // 4:
-                    continue
+        for tm, tn in [(1, 1), (2, 2), (4, 4), (8, 8)]:
+            regs = analyzer.regs_per_thread_for_tile(tm, tn)
+            res = analyzer.occupancy_from_resources(block_size, regs)
+            ok = not res['spilled'] and res['resident_blocks'] >= 1
+            print(f'{f"{tm}×{tn}":<8} {block_size:6d} {tm*tn:8d} {regs:9d} '
+                  f'{res["resident_blocks"]:7d} {res["active_warps"]:9d} {res["occupancy_pct"]:7.1f}% '
+                  f'{"✓" if ok else "✗":>8}')
 
-                warps, _, occ, _ = analyzer.occupancy_analysis(block_size, tm, tn)
-                regs_per_thread = analyzer.regs_per_thread_for_tile(tm, tn)
-
-                # 评分：高占用率 + 大数据复用（tm*tn）
-                score = occ * (1 + tm * tn / 100)
-
-                feasible = '✓' if occ >= 50 else '✗'
-
-                if (tm, tn) in [(1, 1), (2, 2), (4, 4), (8, 8)]:
-                    print(f'{tm}x{tn:6}       {block_size:8}  {tm*tn:12}  {regs_per_thread:12}  {occ:9.1f}%  {feasible:>15}')
-
-                if occ >= 50 and score > best_score:
-                    best_score = score
-                    best_config = (block_size, tm, tn, occ)
+            if ok:
+                if res['occupancy_pct'] >= 50.0:
+                    score = res['occupancy_pct'] * (tm * tn)
+                    if score > best_balanced_score:
+                        best_balanced_score = score
+                        best_balanced = (block_size, tm, tn, res['occupancy_pct'])
+                if tm * tn > best_high_ilp_fmas:
+                    best_high_ilp_fmas = tm * tn
+                    best_high_ilp = (block_size, tm, tn, res['occupancy_pct'])
 
     print('\n推荐配置：')
-    if best_config:
-        block_size, tm, tn, occ = best_config
-        print(f'  Block size: {block_size}，线程分块: {tm}x{tn}，占用率: {occ:.1f}%')
+    if best_balanced:
+        bs, tm, tn, occ = best_balanced
+        print(f'  均衡型（占用率 >= 50%）：Block={bs}，TM×TN={tm}×{tn}，占用率={occ:.1f}%')
+    if best_high_ilp:
+        bs, tm, tn, occ = best_high_ilp
+        print(f'  高 ILP 型（GEMM 常用）：Block={bs}，TM×TN={tm}×{tn}，占用率={occ:.1f}%（需配双缓冲流水）')
 
 
 def cmd_shared_memory(args):
-    """子命令：共享内存与寄存器的权衡。"""
-    print(f'{"共享内存与寄存器权衡":25} H100: {SMEM_PER_SM/1024:.0f} KB 共享内存 / SM')
-    print(f'{"单block限制":25} 默认: {SMEM_PER_BLOCK_DEFAULT/1024:.0f} KB，opt-in: {SMEM_PER_BLOCK_OPTIN/1024:.0f} KB')
-    print('-' * 120)
-    print(f'{"Block 分块":15} {"单缓冲 KB":>15} {"双缓冲 KB":>15} {"寄存器 K":>12} {"可行（opt-in）":>20}')
-    print('-' * 120)
+    """子命令：共享内存（单/双/三级缓冲）与 H100 上限权衡。"""
+    print(f'共享内存与缓冲级数权衡 | H100: {SMEM_PER_SM//1024} KiB/SM，'
+          f'静态默认 {SMEM_PER_BLOCK_DEFAULT//1024} KiB，动态 opt-in 最大 {SMEM_PER_BLOCK_OPTIN//1024} KiB')
+    print('-' * 98)
+    print(f'{"分块 BM×BN×BK":<18} {"单缓冲 KiB":>11} {"两级 KiB":>10} {"三级 KiB":>10} {"两级默认48K":>12} {"两级opt-in":>11}')
+    print('-' * 98)
 
-    # 典型的 GEMM 共享内存使用
     configs = [
-        (64, 64, 8, '小分块'),
-        (128, 128, 8, '中分块'),
-        (256, 128, 8, '大分块 M'),
-        (128, 256, 16, '大分块 N'),
-        (128, 256, 32, '超大分块'),
+        (64, 64, 8),
+        (128, 128, 8),
+        (256, 128, 8),
+        (128, 128, 16),
+        (128, 256, 16),
+        (128, 256, 32),
     ]
 
-    for block_m, block_n, block_k, label in configs:
-        # 共享内存用于 A 和 B 的双缓冲
+    for bm, bn, bk in configs:
         dtype_bytes = 4  # FP32
-        shmem_a = block_m * block_k * dtype_bytes
-        shmem_b = block_k * block_n * dtype_bytes
-        shmem_single = shmem_a + shmem_b
-
-        # 加上双缓冲的额外开销
-        shmem_double_buffer = shmem_single * 2
-
-        # 寄存器用于累加器（估计）
-        regs_accum = block_m * block_n * dtype_bytes
-
-        # 检查可行性：单个block使用opt-in限制
-        feasible = '✓' if shmem_double_buffer <= SMEM_PER_BLOCK_OPTIN else '✗'
-        print(f'{label:15} {shmem_single/1024:15.1f}  {shmem_double_buffer/1024:15.1f}  {regs_accum/1024:12.1f}  {feasible:>20}')
+        single = (bm + bn) * bk * dtype_bytes
+        double = single * 2
+        triple = single * 3
+        fits_def = '✓' if double <= SMEM_PER_BLOCK_DEFAULT else '需 opt-in'
+        fits_opt = '✓' if double <= SMEM_PER_BLOCK_OPTIN else '✗'
+        label = f'{bm}×{bn}×{bk}'
+        print(f'{label:<18} {single/1024:11.1f} {double/1024:10.1f} {triple/1024:10.1f} {fits_def:>12} {fits_opt:>11}')
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     subparsers = parser.add_subparsers(dest='cmd', help='子命令')
 
-    # analyze 子命令
-    p_analyze = subparsers.add_parser('analyze', help='占用率分析')
-    p_analyze.set_defaults(func=cmd_analyze)
-
-    # sweep 子命令
-    p_sweep = subparsers.add_parser('sweep', help='参数空间扫描')
-    p_sweep.set_defaults(func=cmd_sweep)
-
-    # shared-memory 子命令
-    p_shmem = subparsers.add_parser('shared-memory', help='共享内存与寄存器权衡')
-    p_shmem.set_defaults(func=cmd_shared_memory)
+    subparsers.add_parser('analyze', help='多块驻留占用率分析').set_defaults(func=cmd_analyze)
+    subparsers.add_parser('sweep', help='参数空间扫描').set_defaults(func=cmd_sweep)
+    subparsers.add_parser('shared-memory', help='共享内存与缓冲级数权衡').set_defaults(func=cmd_shared_memory)
 
     args = parser.parse_args()
     if hasattr(args, 'func'):

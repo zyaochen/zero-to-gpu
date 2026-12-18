@@ -6,23 +6,23 @@
 
 **使用方式**：第 1 到 3 章看负载形态、会话间隔和缓存过期的代价。第 4 到 7 章讲推理系统怎样留住会话的 KV：留还是丢、会话原语、路由、分层存储。第 8、9 章讲框架和引擎交界处的两件事：上下文压缩和工具调用的约束解码。第 10 章给清单和自测。
 
-**代码**：本篇没有配套代码，文中算例由主编按公开数据核算，第 10 章给出可以自己写的练习。
+**代码**：配套目录 [`31-agent-serving/`](../31-agent-serving/) 包含 `sim_agent_serving.py`（会话 KV 规模与整段重算耗时、保留/丢弃分界线、5 分钟 vs 1 小时缓存 TTL 成本回放、PCIe 回载加速比、路由键分片与 70% 上下文压缩账本）和 `test_gpu31.py`（纯 Python 3.9+ 标准库，CPU 直接运行），在线运行见 [Colab 入口](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/31-agent-serving.ipynb)。
 
-<b>🧭 主线位置</b>：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 T = T_compute + W_mem + W_host + W_comm + W_idle。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 怎样决定显存和并发，GPU-28（[GPU-28｜LLM｜推理成本经济学：$ per token 与集群单卡经济](./28-cost.md)）算缓存命中省多少钱，GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）比较两个推理引擎的缓存与调度，GPU-30（[GPU-30｜LLM｜线性注意力与 KDA：KV 消失之后的 serving](./30-linear-attention.md)）看模型侧怎样让 KV 变少。本篇把视角从单个请求换到一个会话：KV 能不能跨过步与步之间的等待留下来，决定了每一步付的是新增那一小段的 T_compute，还是整段重算。GPU-32（[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)）接着看新一代硬件和推理框架。
+**🧭 主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 怎样决定显存和并发，GPU-28（[GPU-28｜LLM｜推理成本经济学：$ per token 与集群单卡经济](./28-cost.md)）算缓存命中省多少钱，GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）比较两个推理引擎的缓存与调度，GPU-30（[GPU-30｜LLM｜线性注意力与 KDA：KV 消失之后的 serving](./30-linear-attention.md)）看模型侧怎样让 KV 变少。本篇把视角从单个请求换到一个会话：KV 能不能跨过步与步之间的等待留下来，决定了每一步付的是新增那一小段的 $`T_{\text{compute}}`$，还是整段重算。GPU-32（[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)）接着看新一代硬件和推理框架。
 
 ## 导读 · 先给结论
 
-- <b>每步输入远大于输出。</b>一个生产会话在第 261 步输出 151 个 token，要处理 166,721 个 token 的上下文，按 Llama 3 70B 算 KV 约 54.6 GB（第 1 章）。[[1]](https://arxiv.org/html/2608.15127)[[2]](https://arxiv.org/pdf/2407.21783)
-- <b>会话大部分时间在等。</b>中位数会话只有 20% 的时间在执行，间隔多数在 1 到 10 分钟（第 2 章）。[[1]](https://arxiv.org/html/2608.15127)
-- <b>缓存过期很贵。</b>缓存寿命 5 分钟时，59.4% 的会话被逐出过，逐出导致的重写占总成本的 31.5%（第 3 章）。[[1]](https://arxiv.org/html/2608.15127)[[3]](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)
-- <b>留还是丢按会话定。</b>主编的算例里，重算约 15.2 秒、KV 占整机显存 8.5%，分界线约 3 分钟（第 4 章）。[[4]](https://arxiv.org/abs/2511.02230)[[5]](https://arxiv.org/abs/2507.07400)
-- <b>引擎已有会话原语。</b>SGLang 支持 session_id 和按会话排序的逐出，但会话引用只是软保护（第 5 章）。[[6]](https://docs.sglang.io/docs/advanced_features/session_radix_cache)[[7]](https://docs.sglang.io/docs/advanced_features/radix_eviction_policy)
-- <b>路由和分层存储要配套。</b>请求要回到有缓存的机器；KV 搬回显存比重算快约 142 倍（第 6、7 章）。[[8]](https://platform.openai.com/docs/guides/prompt-caching)[[9]](https://docs.sglang.io/docs/advanced_features/dp_dpa_router_guide)[[10]](https://docs.sglang.io/advanced_features/hicache_design.html)
-- <b>压缩和约束解码在框架与引擎的交界处。</b>99% 的压缩把上下文缩短 70% 以上；工具参数 schema 只在 strict 时强制（第 8、9 章）。[[1]](https://arxiv.org/html/2608.15127)[[11]](https://docs.vllm.ai/en/latest/features/tool_calling.html)
+- **每步输入远大于输出**。一个生产会话在第 261 步输出 151 个 token，要处理 166,721 个 token 的上下文（输入输出比 1,104.1×），按 Llama 3 70B 算 KV 约 54.6 GB（第 1 章）。[[1]](https://arxiv.org/html/2608.15127)[[2]](https://arxiv.org/pdf/2407.21783)
+- **会话大部分时间在等**。中位数会话只有 20% 的时间在执行，间隔多数在 1 到 10 分钟（第 2 章）。[[1]](https://arxiv.org/html/2608.15127)
+- **缓存过期很贵**。缓存寿命 5 分钟时，59.4% 的会话被逐出过，逐出导致的重写占总成本的 31.5%（第 3 章）。[[1]](https://arxiv.org/html/2608.15127)[[3]](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)
+- **留还是丢按会话定**。8× H100 上重算 166,721 token 约 15.15 秒、KV 占整机显存 8.5%，保留/丢弃分界线约 178 秒（3.0 分钟）（第 4 章）。[[4]](https://arxiv.org/abs/2511.02230)[[5]](https://arxiv.org/abs/2507.07400)
+- **引擎已有会话原语**。SGLang 支持 `session_id` 和按会话排序的逐出，但会话引用只是软保护（第 5 章）。[[6]](https://docs.sglang.io/docs/advanced_features/session_radix_cache)[[7]](https://docs.sglang.io/docs/advanced_features/radix_eviction_policy)
+- **路由和分层存储要配套**。请求要回到有缓存的机器；KV 经 PCIe Gen5 搬回显存比重算快 142 倍（第 6、7 章）。[[8]](https://platform.openai.com/docs/guides/prompt-caching)[[9]](https://docs.sglang.io/docs/advanced_features/dp_dpa_router_guide)[[10]](https://docs.sglang.io/advanced_features/hicache_design.html)
+- **压缩和约束解码在框架与引擎的交界处**。99% 的压缩把上下文缩短 70% 以上；工具参数 schema 只在 `strict: true` 时强制（第 8、9 章）。[[1]](https://arxiv.org/html/2608.15127)[[11]](https://docs.vllm.ai/en/latest/features/tool_calling.html)
 
 ![Agent 会话的 KV 要跨过步与步之间的等待留下来](assets/31-agent-serving/fig-01.svg)
 
-<b>📎 与系列其他文档的分工</b>：GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 和分页。GPU-26（[GPU-26｜系统｜CXL：一致性互连与 KV offload 工程化](./26-cxl.md)）讲用 CXL 扩展内存、把 KV 卸载出去的工程化。GPU-28（[GPU-28｜LLM｜推理成本经济学：$ per token 与集群单卡经济](./28-cost.md)）讲推理成本。GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）讲 SGLang 和 vLLM 的前缀缓存、路由和结构化输出的机制。GPU-30（[GPU-30｜LLM｜线性注意力与 KDA：KV 消失之后的 serving](./30-linear-attention.md)）讲混合线性注意力模型的状态检查点。本篇只讲 Agent 会话给推理系统带来的变化，Agent 框架本身的设计和模型能力评估不展开。
+**📎 与系列其他文档的分工**：GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 和分页。GPU-26（[GPU-26｜系统｜CXL：一致性互连与 KV offload 工程化](./26-cxl.md)）讲用 CXL 扩展内存、把 KV 卸载出去的工程化。GPU-28（[GPU-28｜LLM｜推理成本经济学：$ per token 与集群单卡经济](./28-cost.md)）讲推理成本。GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）讲 SGLang 和 vLLM 的前缀缓存、路由和结构化输出的机制。GPU-30（[GPU-30｜LLM｜线性注意力与 KDA：KV 消失之后的 serving](./30-linear-attention.md)）讲混合线性注意力模型的状态检查点。本篇只讲 Agent 会话给推理系统带来的变化，Agent 框架本身的设计和模型能力评估不展开。
 
 ## 第 1 章 · Agent 负载长什么样：上下文越滚越长，每步只输出很少
 
@@ -44,19 +44,7 @@ MLCommons 在 2026 年 7 月给 MLPerf Inference 加了 Agentic 测试。它把�
 
 文章列了这种负载改变推理问题的四个方面：上下文沿着轨迹增长，prefill 和 KV 压力随时间上升；KV 复用成了关键优化[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)；输出长度差别很大，从很短的工具调用到很长的推理；轮次之间有依赖，吞吐衡量的是闭环进度，不再是独立请求的速率。指标也随之改成两个轴：纵轴是整个系统每秒输出的 token 数[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)，横轴是端到端交互性，算法是所有轮次的输出 token 之和除以所有轮次端到端时间之和[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)。前者看系统总共干了多少活，后者看单个 Agent 推进得多快。
 
-放进时间账：单请求时代，prefill 的 T_compute 每个请求付一次。Agent 每一步都要把越来越长的上下文送进去，如果前缀命中缓存，只算新增的那一小段；没命中，就要把整段重算一遍。所以 Agent 负载的账，很大一部分取决于 KV 能不能在步与步之间留住。
-
-按五步闭环看 Agent 负载：
-
-- **定天花板**：按会话的最大上下文算出每个会话的 KV，看一张卡、一台机器能同时留住几个会话。
-- **测实际**：按会话记录每一步的输入长度、命中长度和输出长度，不只看单个请求。
-- **定位等待**：区分模型推理、工具执行和会话空闲各占多少时间（第 2 章）。
-- **消除或隐藏**：让前缀稳定可复用，后面几章逐项展开。
-- **复测**：用轨迹级指标（交互性和系统吞吐）复测，不只看单请求的 TTFT。
-
-一个常见的误区是拿聊天负载的压测结果给 Agent 服务定容量。现象是压测时 TTFT 和吞吐都达标，上线后长会话的响应越来越慢。原因是聊天压测的输入短、轮次独立，测不到上下文累积和步间缓存复用。改法是用真实轨迹回放压测，按会话统计命中率和每步的 prefill 长度。
-
-> 🔑 **本章要点**：Agent 会话的上下文逐步累积，AgentSysBench 的一个生产会话在第 261 步输出 151 个 token、要处理 166,721 个 token 的上下文，换成 Llama 3 70B 的 KV 约 54.6 GB。MLPerf Agentic 用轨迹定义负载，用系统吞吐和端到端交互性两个轴衡量。这一章是五步闭环的“定天花板”：先按会话算 KV 和 prefill 的规模。
+放进时间账：单请求时代，prefill 的 $`T_{\text{compute}}`$ 每个请求付一次；Agent 每一步都要把越来越长的上下文送进去，如果前缀命中缓存，只算新增的那一小段，没命中就要把整段重算一遍。因此绝不能拿普通聊天负载的压测结果给 Agent 服务定容量——聊天请求输入短、轮次独立，测不出上下文滚雪球和步间缓存逐出，必须用真实多轮轨迹回放压测，按会话统计命中率和每步 prefill 长度。
 
 ## 第 2 章 · 会话大部分时间在等：活跃时间的中位数只有两成
 
@@ -76,19 +64,7 @@ AgentSysBench 统计了 35,037 个生产编程 Agent 会话，把模型和工具
 
 Continuum 的论文描述了同一个问题：为了提高利用率，现有引擎在有新请求排队时会逐出已完成请求的 KV[[4]](https://arxiv.org/abs/2511.02230)。Agent 的工具调用会在两次模型调用之间插入停顿，引擎看到的是“上一个请求结束了”，KV 就成了优先回收的对象。Autellix 从调度角度补充了一点：Agent 程序在推理引擎里累计的等待时间很长，主要来自单个请求和程序两个层面的队头阻塞[[15]](https://arxiv.org/abs/2502.13965)；它把程序当作一等公民调度，在相同延迟下程序吞吐提高 4-15x[[15]](https://arxiv.org/abs/2502.13965)。
 
-放进时间账：会话等待期间，GPU 不为它计算，但它的 KV 占着显存。KV 留着，别的请求能用的批就小，摊到每个 token 上的权重读取变多；KV 丢了，下一步回来要整段重算，T_compute 和 TTFT 一起上涨。第 3、4 章分别从价格和自建集群两个角度算这笔账。
-
-按五步闭环看会话等待：
-
-- **定天花板**：按会话统计活跃时间占比和间隔分布，算出同时“活着”的会话有多少。
-- **测实际**：记录每次间隔结束时前缀是否还在缓存里。
-- **定位等待**：TTFT 偏高的请求，看是否正好跟在一段长间隔之后。
-- **消除或隐藏**：让框架把“等待”和“结束”分开告诉推理层，按预期恢复时间决定 KV 去留。
-- **复测**：长间隔之后的首 token 延迟是否下降。
-
-一个常见的误区是用请求完成后多久没有新请求来判断会话已经结束。现象是工具执行一两分钟后回来的请求频繁冷启动，TTFT 时高时低。原因是推理层看不到会话，只能按请求的空闲时间回收 KV，而 Agent 的正常间隔就在分钟级。改法是在请求里带上会话标识，会话真正结束时显式关闭（第 5 章）。
-
-> 🔑 **本章要点**：35,037 个生产会话里，中位数会话只有 20% 的时间在执行，间隔多数在 1 到 10 分钟。通用引擎把每次工具交互当作请求结束，InferCept 测得重算占前向时间的 37-40%。这一章是五步闭环的“定位等待”：先分清会话是在等，还是真的结束了。
+放进时间账：会话等待期间，GPU 不为它计算，但它的 KV 占着显存。KV 留着会压小其他请求的批大小，KV 丢了则下一步回来要付整段重算的 $`T_{\text{compute}}`$。如果引擎只能用「请求结束后多久无新请求」来猜测会话是否结束，分钟级的正常工具停顿就会频繁触发冷启动；根本解法是在请求里带上显式会话标识并在会话结束时通知引擎（第 5 章）。第 3、4 章先分别从 API 计费和自建集群两个角度把这笔账算清。
 
 ## 第 3 章 · 缓存过期的代价：被逐出的前缀占了三成成本
 
@@ -108,21 +84,28 @@ AgentSysBench 所研究的部署里，前缀缓存条目的寿命固定为 5 分
 
 Anthropic 的文档说，缓存默认寿命 5 分钟[[3]](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)，每次被使用都会免费刷新[[3]](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)；嫌 5 分钟太短，可以选 1 小时的寿命[[3]](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)。计价是：5 分钟寿命的缓存写入按基础输入价的 1.25 倍[[3]](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)，1 小时寿命的写入按 2 倍[[3]](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)，缓存读取按 0.1 倍[[3]](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)。OpenAI 的文档说，默认的内存缓存通常在 5 到 10 分钟不活跃后失效，最长一小时[[8]](https://platform.openai.com/docs/guides/prompt-caching)；部分模型可以选更长的保留，最长 24 小时[[8]](https://platform.openai.com/docs/guides/prompt-caching)。
 
-延长寿命划不划算，可以这样估：同一段前缀，选 1 小时寿命每写一次多付 0.75 倍基础价；每避免一次逐出，就省下一次 1.25 倍的重新写入、换成 0.1 倍的读取，净省 1.15 倍。0.75 ÷ 1.15 ≈ 0.65，所以平均每段前缀只要有超过 0.65 次本会被逐出的长间隔，1 小时寿命就回本。这是主编按上面的计价推的，没有算刷新和新增输入的细节。对第 2 章那种多数间隔在 1 到 10 分钟的负载，这个条件很容易满足。
+延长寿命划不划算，可以直接列收支方程：设基础输入单价为 $`p_{\text{in}}`$，1 小时寿命相对 5 分钟寿命多付 $`\Delta c_{\text{wr}} = (2.00 - 1.25)\,p_{\text{in}} = 0.75\,p_{\text{in}}`$，每避免一次逐出则把 $`1.25\,p_{\text{in}}`$ 的重新写入降为 $`0.10\,p_{\text{in}}`$ 的读取，净省 $`1.15\,p_{\text{in}}`$，回本门槛为：
 
-放进时间账：缓存命中省掉的是被命中那段前缀的 prefill T_compute，TTFT 只剩新增输入的那一小段；逐出后整段重算，TTFT 和成本都按全长计。缓存寿命和会话间隔对不上，账面上看是钱，落到延迟上就是每次长间隔之后的一次冷启动。
+$$
+n_{\text{avoid}}^* = \frac{2.00 - 1.25}{1.25 - 0.10} = \frac{0.75}{1.15} \approx 0.65
+$$
 
-按五步闭环看缓存寿命：
+也就是平均每段前缀只要避免超过 0.65 次逐出，1 小时寿命就回本。运行 `31-agent-serving/sim_agent_serving.py` 第二段，直接对比 5 分钟 TTL 与 1 小时 TTL 在多轮轨迹回放下的总成本与逐出重写占比：
 
-- **定天花板**：按第 1 章的会话规模，算出命中和逐出两种情况下每步的成本与 TTFT。
-- **测实际**：从用量明细里统计缓存写入中有多少是逐出后的重新写入。
-- **定位等待**：把重新写入和会话间隔对齐，看是否集中在超过缓存寿命的间隔之后。
-- **消除或隐藏**：间隔常超过寿命的负载，选更长的缓存寿命；自建服务调整逐出策略（第 4、5 章）。
-- **复测**：重新写入的占比和长间隔后的 TTFT 是否下降。
+```bash
+cd 31-agent-serving
+python3 sim_agent_serving.py --ctx 166721 --out 151 --mfu 0.5
+```
 
-一个常见的误区是只看缓存命中率。现象是命中率看起来不低，账单里缓存写入却一直偏高。原因是命中率按 token 平均，会话内连续几步的命中把长间隔后的整段重写掩盖掉了。改法是单独统计逐出导致的重新写入，按会话间隔分桶看。
+```text
+=== 2. Prompt Cache Eviction Economics & TTL Replay ===
+Step 261 (Opus 4.6 pricing)  : hit $0.087 vs evicted $1.05 (12.0x)
+1h TTL break-even            : 0.65 avoided evictions per prefix
+Replay 5-min TTL (1.25x wr)  : 91.0% sessions evicted, rewrite share 42.7%, total $271.20
+Replay 1-hr  TTL (2.00x wr)  :  0.0% sessions evicted, rewrite share  0.0%, total $208.20
+```
 
-> 🔑 **本章要点**：缓存寿命 5 分钟、会话间隔 1 到 10 分钟，AgentSysBench 里 59.4% 的会话被逐出过，逐出导致的重写占总成本的 31.5%。按 Anthropic 的计价，1 小时寿命多付 0.75 倍写入，避免一次逐出净省 1.15 倍，平均超过 0.65 次逐出就回本。这一章是五步闭环的“测实际”：把逐出导致的重写单独量出来。
+在分钟级停顿的轨迹回放里，1 小时 TTL 虽然首次写入贵 0.75×，却把逐出重写占比从 42.7% 清零、总账单反而便宜了 23%。放进时间账：缓存寿命和会话间隔对不上，账面上看是钱，落到延迟上就是每次长间隔之后的一次冷启动。排查线上成本时不能只看按 token 平均的总缓存命中率——会话内连续几步的高命中会把长间隔后的整段重写掩盖掉，必须把「逐出导致的重新写入」按会话间隔分桶单独统计。
 
 ## 第 4 章 · 留还是丢：拿重算时间和占住的显存来比
 
@@ -132,7 +115,25 @@ Anthropic 的文档说，缓存默认寿命 5 分钟[[3]](https://docs.anthropic
 
 还用第 1 章那段 166,721 个 token 的上下文，模型取 Llama 3 70B（约 70.6B 参数），部署在一台 8 卡 H100 上。H100 的 BF16 稀疏算力是 1,979 teraFLOPS[[12]](https://www.nvidia.com/en-us/data-center/h100/)，稠密按一半算是 989.5 TFLOPS，MFU 取 0.5（主编的假设）。整段重算的计算量约 60 PFLOP（线性层加因果注意力，见代码），8 卡约需 15.2 秒。这也是这个会话回来时的 TTFT。
 
-留着的代价是显存。这段 KV 约 54.6 GB，8 卡共 640 GB 显存（每卡 80 GB[[12]](https://www.nvidia.com/en-us/data-center/h100/)），占整机的 8.5%。如果显存是限制并发的那个资源，留一秒就相当于占用整机 8.5% 的容量一秒；重算则要整机算 15.2 秒。两者相等的停顿时长约 178 秒，也就是 3 分钟左右：预期间隔短于它，留着更划算；长于它，逐出再重算更划算。这条线恰好落在 AgentSysBench 观察到的 1 到 10 分钟间隔里[[1]](https://arxiv.org/html/2608.15127)，说明固定的回收时间对这类负载很难选对，要看每个会话预期多久回来。这个算例忽略了排队、重算期间对其他请求的干扰，也没有算卸载到主机内存这条路（第 7 章），是主编的推断。
+留着的代价是显存。设该会话的 KV 占整机 HBM 总容量的比例为 $`\rho_{\text{KV}} = M_{\text{KV}} / M_{\text{HBM}}`$，整段重算的整机耗时为 $`t_{\text{recomp}}`$，则两者占用「整机资源·秒」相等的保留/丢弃分界停顿时长为：
+
+$$
+t_{\text{break-even}} = \frac{t_{\text{recomp}}}{\rho_{\text{KV}}} = \frac{t_{\text{recomp}} \cdot M_{\text{HBM}}}{M_{\text{KV}}}
+$$
+
+`sim_agent_serving.py` 第一段同时输出了 Llama-3-8B 与 Llama-3-70B 在不同上下文长度下的 KV 占比、重算时间、分界线与 PCIe Gen5 回载加速比：
+
+```text
+=== 1. Agent Session KV, Recompute vs Keep Break-Even & PCIe Reload (8x H100, MFU=0.50) ===
+Input/Output ratio @ step 261 : 166721/151 = 1104.1x
+Model @ Context               KV(GB)   %HBM  Recomp(s)  BreakEven  Reload(s)  Speedup
+Llama-3-8B @ 166721             21.9   3.4%       2.52  74s (1.2m)     0.043      59x
+Llama-3-70B @ 32768             10.7   1.7%       1.52  91s (1.5m)     0.021      73x
+Llama-3-70B @ 65536             21.5   3.4%       3.76 112s (1.9m)     0.042      90x
+Llama-3-70B @ 166721            54.6   8.5%      15.15 178s (3.0m)     0.107     142x
+```
+
+对于 70B @ 166,721 token，这段 KV 约 54.6 GB，占 8× H100（640 GB[[12]](https://www.nvidia.com/en-us/data-center/h100/)）的 8.5%，重算需 15.15 秒，两者相等的停顿时长约 178 秒（3.0 分钟）：预期间隔短于它留着更划算，长于它逐出更划算。而 8B 同长度的分界线只有 74 秒，70B 在 32K 时只有 91 秒——这条线既正好切在 1 到 10 分钟的常见停顿里[[1]](https://arxiv.org/html/2608.15127)，又随模型大小和上下文长度剧烈移动，所以不能设成一个全局开关，而要按会话长度和预期间隔分别决策。
 
 ![留还是丢：停顿短于约 3 分钟就留着更划算](assets/31-agent-serving/fig-05.svg)
 
@@ -140,21 +141,9 @@ Anthropic 的文档说，缓存默认寿命 5 分钟[[3]](https://docs.anthropic
 
 AgentSysBench 的建议是，固定寿命的逐出应该让位给按复用收益决定的保留、卸载和预取[[1]](https://arxiv.org/html/2608.15127)。几篇论文各自做了一部分。Continuum 对会产生工具调用的请求，把 KV 钉在显存里一段时间，时长由重新加载的代价和逐出后可能增加的排队延迟决定[[4]](https://arxiv.org/abs/2511.02230)，时间到了自动逐出，避免极端情况下占住不放；在真实 Agent 负载上，平均任务完成时间改善了 8x 以上[[4]](https://arxiv.org/abs/2511.02230)。
 
-KVFlow 针对多 Agent 工作流：LRU 看不到以后谁会被调用，常常在复用之前不久把 KV 丢掉[[5]](https://arxiv.org/abs/2507.07400)。它把工作流抽象成步骤图，给每个 Agent 一个“还有几步轮到它”的值[[5]](https://arxiv.org/abs/2507.07400)，按这个值决定逐出顺序，并提前把下一步要用的 KV 从 CPU 预取回来。和带分层 radix 缓存的 SGLang 相比，单个大提示词工作流最多快 1.83 倍[[5]](https://arxiv.org/abs/2507.07400)，多工作流并发时最多快 2.19 倍[[5]](https://arxiv.org/abs/2507.07400)。
+KVFlow 针对多 Agent 工作流：LRU 看不到以后谁会被调用，常常在复用之前不久把 KV 丢掉[[5]](https://arxiv.org/abs/2507.07400)。它把工作流抽象成步骤图，给每个 Agent 一个「还有几步轮到它」的值[[5]](https://arxiv.org/abs/2507.07400)，按这个值决定逐出顺序，并提前把下一步要用的 KV 从 CPU 预取回来。和带分层 radix 缓存的 SGLang 相比，单个大提示词工作流最多快 1.83 倍[[5]](https://arxiv.org/abs/2507.07400)，多工作流并发时最多快 2.19 倍[[5]](https://arxiv.org/abs/2507.07400)。
 
-放进时间账：留着，等待期间的 KV 占住显存，压小别的请求的批，表现为整体的 W_mem 上升；丢掉，回来时付一次整段 prefill 的 T_compute，还可能在队列里等。分界线由重算时间和显存占比决定，模型越大、上下文越长，重算越贵，分界线越往后移。
-
-按五步闭环看留还是丢：
-
-- **定天花板**：按自己的模型和硬件，算出典型会话的重算时间和 KV 占比，得出分界线。
-- **测实际**：统计会话间隔的分布，看多少间隔落在分界线两侧。
-- **定位等待**：长间隔后的 TTFT 和高峰时的排队，哪个更伤。
-- **消除或隐藏**：给工具调用中的会话设保留时长，按工作流顺序预取。
-- **复测**：任务完成时间和整体吞吐一起看。
-
-一个常见的误区是把留还是丢当成一个全局开关。现象是全留时高峰期并发掉得厉害，全丢时长会话的 TTFT 抖到十几秒。原因是不同会话的上下文长度和间隔差得很远，分界线因会话而异。改法是按会话的上下文长度和预期间隔逐个决定，至少按长度分档设置保留时长。
-
-> 🔑 **本章要点**：主编的算例里，70B 模型在 8 卡 H100 上重算 166,721 个 token 约 15.2 秒，这段 KV 占整机显存 8.5%，两者相等的停顿约 3 分钟，正落在 1 到 10 分钟的常见间隔里。Continuum 按重载代价和排队延迟设保留时长，KVFlow 按工作流顺序逐出和预取。这一章是五步闭环的“消除或隐藏”：按会话决定 KV 去留。
+放进时间账：留着会让等待期间的 KV 压小其他请求的批大小、抬高整体 $`W_{\text{mem}}`$；丢掉则要在回来时付一次整段 prefill 的 $`T_{\text{compute}}`$。分界线 $`t_{\text{break-even}}`$ 随模型规模和上下文长度单调右移，越大越长越值得留。
 
 ## 第 5 章 · 引擎里的会话原语：会话标识和按会话排序的逐出
 
@@ -178,19 +167,7 @@ SGLang 的 radix 缓存还提供了多种逐出策略，默认的 lru 适合大�
 
 tlru 来自论文《Tail-Optimized Caching for LLM Inference》，它对 LRU 只做了两行的修改[[18]](https://arxiv.org/abs/2510.15152)，在 WildChat 真实对话数据上，P90 和 P95 尾部 TTFT 分别最多降低 27.5% 和 23.9%[[18]](https://arxiv.org/abs/2510.15152)，200 毫秒 SLO 的违约最多减少 38.9%[[18]](https://arxiv.org/abs/2510.15152)。
 
-放进时间账：会话原语本身不省计算，它改变的是显存紧张时先丢谁。把即将回来的会话排到后面，省下的是第 4 章那次 15.2 秒的重算；排序规则选得好，省下的就是尾部 TTFT。
-
-按五步闭环看会话原语：
-
-- **定天花板**：确认引擎版本是否支持会话标识和所需的逐出策略。
-- **测实际**：开启前后分别统计被活跃会话引用的 KV 被逐出的次数。
-- **定位等待**：尾部 TTFT 是否集中在被逐出过的会话上。
-- **消除或隐藏**：每个请求带 session_id，会话结束时显式关闭；多轮负载试 tlru。
-- **复测**：P90、P95 TTFT 和命中率一起看。
-
-一个常见的误区是以为带了 session_id 就能保证 KV 不丢。现象是高峰期仍有会话回来时冷启动。原因是会话引用只是软保护，显存不够时被引用的 KV 也会被逐出。改法是把会话原语和容量规划一起做：按第 4 章算出要留住的会话数，显存不够时配合第 7 章的分层存储。
-
-> 🔑 **本章要点**：vLLM 的前缀缓存按内容哈希命中，不区分会话。SGLang 已经提供会话感知缓存：每个请求带 session_id，结束时调用 /close_session，逐出时先走无引用的 KV，但会话引用只是软保护。tlru 只改两行，尾部 TTFT 最多降 27.5%。这一章是五步闭环的“消除或隐藏”：让引擎知道哪些 KV 属于还会回来的会话。
+放进时间账：会话原语本身不省计算，它改变的是显存紧张时先丢谁。把即将回来的会话排到后面，省下的是第 4 章那次 15.15 秒的重算；排序规则选得好，省下的就是尾部 TTFT。但要注意，带了 `session_id` 并不是把显存钉死——它只是软保护，高峰期无引用 KV 回收完仍不够时，活跃会话的 KV 照样会被逐出，因此必须配合第 4 章的容量规划和第 7 章的分层卸载一起用。
 
 ## 第 6 章 · 路由：同一会话要回到有缓存的那台机器
 
@@ -210,19 +187,7 @@ SGLang 的路由器 sgl-router 按实时负载、KV 前缀匹配或会话亲和�
 
 DualMap 的论文专门讨论这对矛盾：把同前缀请求放在一起的缓存亲和，常常和把请求均匀铺开的负载均衡冲突[[19]](https://arxiv.org/abs/2602.06502)。它的做法是用两个独立的哈希函数为每个请求映射出两台候选机器[[19]](https://arxiv.org/abs/2602.06502)，按当前状态选更好的一台；TTFT 超过 SLO 时，从亲和优先切换到负载优先[[19]](https://arxiv.org/abs/2602.06502)。在相同的 TTFT SLO 约束下，有效请求容量最多提高 2.25 倍[[19]](https://arxiv.org/abs/2602.06502)。
 
-放进时间账：路由打偏一次，代价是第 4 章那样的一次整段重算，落在 T_compute 和 TTFT 上；死守亲和不切走，热点机器排队，代价落在 W_idle 上。路由器要在两者之间按负载切换。
-
-按五步闭环看路由：
-
-- **定天花板**：算出路由打偏一次的重算时间，作为切走的门槛。
-- **测实际**：统计同一会话的连续请求落在同一台机器上的比例。
-- **定位等待**：冷启动多的会话，看是路由打偏还是缓存被逐出。
-- **消除或隐藏**：按会话标识做亲和，热点时按负载切走；API 用户按会话设缓存键。
-- **复测**：命中率和各机器负载的离散程度一起看。
-
-一个常见的误区是在网关层用轮询或最少连接分发 Agent 请求。现象是每台机器的前缀缓存都不小，命中率却很低。原因是同一个会话的请求被均匀撒到不同机器上，每台都只看到会话的一部分。改法是让路由层感知前缀或会话，用 cache_aware 这类策略，或者至少按会话标识做一致性映射。
-
-> 🔑 **本章要点**：缓存在单台机器上，请求要回到持有缓存的机器才能复用；OpenAI 建议每个缓存键每分钟约 15 个请求。SGLang 的 cache_aware 路由选前缀最长的 worker，没有合适的就回退到 power_of_two；DualMap 用两个哈希候选，超 SLO 时转向负载优先，容量最多提高 2.25 倍。这一章是五步闭环的“定位等待”：分清冷启动是路由打偏还是缓存被逐出。
+放进时间账：路由打偏一次，代价是第 4 章那样的一次整段重算，落在 $`T_{\text{compute}}`$ 和 TTFT 上；死守亲和不切走，热点机器排队，代价落在 $`W_{\text{idle}}`$ 上。在网关层直接用普通轮询或最少连接分发 Agent 请求，会把同一会话均匀打散到各台机器，让缓存形同虚设；路由层必须感知前缀或按 `session_id` 做一致性映射，并在热点超过阈值时按负载切走。
 
 ## 第 7 章 · 显存装不下就往下放：主机内存和远端 KV 池
 
@@ -242,19 +207,7 @@ Mooncake 是 Kimi 的推理平台，它把 GPU 集群里没用满的 CPU、DRAM 
 
 Agent 还有一类状态和 KV 不同：沙箱和终端。AgentSysBench 的一个原型在模型规划期间把空闲的沙箱卸载出去，平均和峰值内存分别降了 4.6 倍和 2.1 倍[[1]](https://arxiv.org/html/2608.15127)，延迟增加在 0.5% 以内[[1]](https://arxiv.org/html/2608.15127)。这说明“等待状态”的思路对 KV 以外的会话状态同样适用。
 
-放进时间账：卸载把重算的 T_compute 换成搬运的 W_mem 和 W_comm。搬运能和计算按层重叠，就能大部分藏起来；藏不住时，它也比整段重算短得多。
-
-按五步闭环看分层存储：
-
-- **定天花板**：按主机内存和网络带宽，算出典型会话 KV 搬回显存的时间，和重算比。
-- **测实际**：统计长间隔后的请求有多少从下层命中、搬运花了多久。
-- **定位等待**：搬运时间是否和计算重叠，有没有卡在主机内存带宽上。
-- **消除或隐藏**：开启按层预取；按预期恢复时间提前把 KV 搬回来。
-- **复测**：长间隔后的 TTFT 接近热命中，显存里同时活跃的会话数上升。
-
-一个常见的误区是开了 KV 卸载就以为不会再冷启动。现象是长间隔后的 TTFT 降了一些，但还是比热命中高很多。原因是搬运没有和计算重叠，或者 KV 已经被下层也逐出了，退回整段重算。改法是确认预取和按层重叠已开启，并按会话数和上下文长度给下层留够容量。
-
-> 🔑 **本章要点**：按主编的估算，54.6 GB 的 KV 从主机内存搬回 8 张 H100 约 0.107 秒，重算约 15.2 秒，差约 142 倍。HiCache 把显存、主机内存和分布式存储分成三级并按层重叠加载，Mooncake 和 LMCache 把 KV 池扩到显存之外。这一章是五步闭环的“消除或隐藏”：把等待中的会话的 KV 往下放，回来时按层搬回。
+放进时间账：卸载把重算的 $`T_{\text{compute}}`$ 换成搬运的 $`W_{\text{mem}}`$ 和 $`W_{\text{comm}}`$。从第 4 章模拟表可见，70B @ 166,721 token 的回载只需 0.107 秒（比重算快 142 倍），8B 同长度也快 59 倍。上线后若发现长间隔 TTFT 降幅不如预期，优先核查两件事：按层异步预取是否真正与计算重叠，以及 L2 主机内存容量是否够大、没有在下层就被提前逐出。
 
 ## 第 8 章 · 压缩上下文：省下的 prefill 要拿一次长解码去换
 
@@ -274,19 +227,15 @@ Anthropic 的文档说，提示词缓存覆盖的是完整前缀，顺序依次�
 
 vLLM 的工具调用文档也提醒，请求里指定了工具时，即使不让模型调用工具，默认也会把工具定义放进提示词[[11]](https://docs.vllm.ai/en/latest/features/tool_calling.html)。工具说明是第 1 章那 99.7% 系统消息的主要来源之一，保持工具定义稳定、按固定顺序排在前面，是让它们一直命中缓存的前提。AgentSysBench 的建议更进一步：工具接口应该面向 Agent 设计[[1]](https://arxiv.org/html/2608.15127)，用稳定的 schema 标识、限定大小的结构化返回和可按需取回的句柄，代替每一轮重新注入完整 schema 和原始输出。
 
-放进时间账：压缩用一次长解码（T_compute 和 W_mem 都按解码算）换后面每一步更短的 prefill 和更小的 KV。会话越长、压缩之后剩下的步数越多，越划算；压缩时机选得不好，会在用户正等着的时候插进一段两三分钟的停顿。
+`sim_agent_serving.py` 第三段也把第 6 章的路由键分片和本章的 70% 上下文压缩账本集中打印出来：
 
-按五步闭环看上下文压缩：
+```text
+=== 3. Routing Key Sharding & Context Compaction ===
+OpenAI prompt_cache_key rule : 600 req/min -> 40 keys (15 req/min/key)
+70% compaction (step 261)    : 166,721 -> 50,016 tok, KV 54.6 -> 16.4 GB (156s / 5K out = 31.2 ms/out tok)
+```
 
-- **定天花板**：按会话长度和压缩比，算出压缩后每步省下的 prefill 和 KV。
-- **测实际**：统计压缩次数、每次的输入输出 token 和延迟。
-- **定位等待**：用户感知的长停顿里，有多少是压缩造成的。
-- **消除或隐藏**：工具定义和系统提示词保持稳定、排在最前；压缩尽量放在会话本来就在等待的时候。
-- **复测**：压缩后的前缀命中率和每步 prefill 长度。
-
-一个常见的误区是在每一轮动态生成工具列表或在系统提示词里放时间戳。现象是会话内的缓存命中率很低，第 1 章那种系统消息每一步都在重算。原因是前缀从最前面就变了，后面全部失效。改法是把变化的内容放到消息末尾，工具定义和系统提示词保持逐字不变。
-
-> 🔑 **本章要点**：AgentSysBench 里 99% 的压缩把上下文缩短 70% 以上，代价是每次平均读 176K、写 5K 个 token，平均延迟 156 秒。缓存前缀按工具、系统、消息的顺序排，工具定义和系统提示词要保持稳定。这一章是五步闭环的“定天花板”：先算清压缩换来的 prefill 和 KV，再决定什么时候压。
+放进时间账：压缩用一次长解码（$`T_{\text{compute}}`$ 和 $`W_{\text{mem}}`$ 都按解码算）换后面每一步更短的 prefill 和更小的 KV（从 54.6 GB 压到 16.4 GB）。会话越长、压缩之后剩下的步数越多越划算，最好把压缩安排在会话本来就在等待的窗口里触发；同时切忌在工具定义或系统提示词里塞入时间戳或每轮变化的字段，否则前缀从最开头就失效，99.7% 的系统消息每步都在白白重算。
 
 ## 第 9 章 · 工具调用要能解析：约束解码放在哪一层
 
@@ -306,19 +255,7 @@ vLLM 的 tool_choice 支持指定函数、auto、required 和 none 几种取值[
 
 推理模型会先输出一段思考，再输出工具调用。如果从第一个 token 就施加约束，思考段也会被逼成 JSON。SGLang 为此提供了在推理段内关闭语法约束的功能[[24]](https://docs.sglang.io/docs/advanced_features/structured_outputs_for_reasoning_models)，用 --reasoning-parser 指定思考结束的标记[[24]](https://docs.sglang.io/docs/advanced_features/structured_outputs_for_reasoning_models)，结束之后才开始约束。部署推理模型做 Agent 时，这个开关要和约束一起配。
 
-放进时间账：一次解析失败，代价是又一次带长上下文的调用。按第 3 章的标价，前缀命中时一次约 0.087 美元，被逐出时约 1.05 美元，延迟上还要再等一次 TTFT 和解码。约束解码的每 token 开销很小，它省下的是这些重试。
-
-按五步闭环看工具调用的合法性：
-
-- **定天花板**：列出每个工具的参数 schema，确认哪些必须严格符合。
-- **测实际**：统计工具调用的解析失败率和由此引起的重试次数。
-- **定位等待**：失败集中在哪些工具、哪种 tool_choice、哪个模型。
-- **消除或隐藏**：关键工具设 strict，推理模型配 --reasoning-parser，提示词里写明格式。
-- **复测**：解析失败率和每任务的调用次数。
-
-一个常见的误区是以为 auto 模式下引擎会自动按 schema 约束参数。现象是大部分调用正常，偶尔出现缺字段或类型不对的参数，框架只好重试。原因是没有设 strict 的工具只受宽泛的语法约束，参数 schema 没有被强制。改法是给参数必须准确的工具设 strict: true，并在压测里单独统计解析失败。
-
-> 🔑 **本章要点**：vLLM 只在工具设了 strict: true 时强制参数 schema，auto 模式下调用可选，部分模型不保证产生调用。XGrammar 把每 token 的约束开销降到很小，SGLang 默认用它，推理模型要用 --reasoning-parser 让思考段不受约束。这一章是五步闭环的“复测”：用解析失败率和每任务调用次数验收。
+放进时间账：一次解析失败，代价是又一次带长上下文的调用——按第 3 章的标价，前缀命中时约 0.087 美元、被逐出时约 1.05 美元，延迟上还要再等一次完整 TTFT 和解码。不要以为 `auto` 模式下引擎会自动按参数 schema 强约束：未标 `strict: true` 的工具只受宽泛语法约束，上线前必须给关键工具显式打开 `strict: true`、给推理模型配好 `--reasoning-parser`，并在压测里单独监控解析失败与重试次数。
 
 ## 第 10 章 · 上线前核对清单与自测
 
@@ -341,12 +278,19 @@ vLLM 的 tool_choice 支持指定函数、auto、required 和 none 几种取值[
 
 ### 练习
 
-本篇没有配套代码。下面几个练习可以用几十行 Python 完成：
+会话 KV 规模、保留/丢弃分界线、TTL 成本回放与 PCIe 回载加速比均可在 [`31-agent-serving/`](../31-agent-serving/) 的纯 CPU 环境下运行（或点击章末 Colab 链接）：
 
-- **会话 KV 计算器**：输入模型的层数、KV 头数、头维度和上下文长度，输出每个会话的 KV，再算一台 8 卡机器能留住多少个这样的会话。
-- **分界线**：按第 4 章的方法，对 8B 和 70B 两个模型、几种上下文长度，算出留和丢的分界停顿时长，画成曲线。
-- **轨迹回放**：构造一组会话，每步追加若干 token，间隔从一个分布里抽样；模拟固定寿命逐出，统计重新写入的 token 占比。
-- **缓存寿命账**：用第 3 章的计价倍数，对不同的间隔分布比较 5 分钟和 1 小时寿命的总成本。
+```bash
+cd 31-agent-serving
+python3 test_gpu31.py -v
+python3 sim_agent_serving.py
+python3 sim_agent_serving.py --ctx 166721 --out 151 --mfu 0.5
+```
+
+- **MFU 对分界线的影响**：把 `--mfu` 分别改为 `0.3` 和 `0.7` 运行 `sim_agent_serving.py`，观察 Llama-3-70B 在 166,721 token 下的重算时间与保留/丢弃分界线如何反向移动。
+- **更长轨迹的 KV 瓶颈**：将 `--ctx` 设为 `262144`、`--out` 设为 `200`，检查单个 70B 会话的 KV 占整机 8× H100 的百分比以及整段重算是否突破半分钟。
+- **API 缓存寿命策略**：读 `sim_agent_serving.py` 里的 TTL 回放函数，把会话停顿分布改为「90% 在 2 分钟内、10% 在 8 分钟」，重跑比较 5 分钟 TTL 与 1 小时 TTL 的总账单，验证 0.65 次逐出的回本门槛。
+- **前缀稳定性核查**：抽取一次真实编程 Agent 任务的连续 10 轮请求 JSON，逐字符比对第 1 轮与第 10 轮的工具定义和系统提示词，定位任何意外导致前缀失效的动态字段。
 
 ### 自测题
 
@@ -413,4 +357,4 @@ vLLM 的 tool_choice 支持指定函数、auto、required 和 none 几种取值[
 
 ---
 
-上一章：[GPU-30｜LLM｜线性注意力与 KDA：KV 消失之后的 serving](./30-linear-attention.md) · [目录](./README.md) · 下一章：[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)
+[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/31-agent-serving.ipynb) · 上一章：[GPU-30｜LLM｜线性注意力与 KDA：KV 消失之后的 serving](./30-linear-attention.md) · [目录](./README.md) · 下一章：[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)

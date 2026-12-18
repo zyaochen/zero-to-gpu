@@ -1,69 +1,118 @@
 #!/usr/bin/env bash
 #
-# GPU-17 RDMA Network: Cross-machine bandwidth measurement with perftest
+# GPU-17 RDMA Network: Cross-machine RDMA WRITE bandwidth measurement with perftest (ib_write_bw)
 #
-# Prerequisites: OFED 5.x+ with perftest, two machines with RoCE/IB NICs
-# Output: bandwidth comparison between two-machine and single-machine NVLink
+# Prerequisites: OFED / rdma-core with linux-rdma/perftest (ib_write_bw), two machines with RoCEv2/IB NICs.
+# Reference: https://github.com/linux-rdma/perftest
 #
-# Usage on server (listening):
-#   $ ./gpu_perftest_bw.sh server 192.168.1.100
+# Usage on server (receiver):
+#   $ ./gpu_perftest_bw.sh server [message_size_bytes|all] [duration_sec]
 #
-# Usage on client (sending):
-#   $ ./gpu_perftest_bw.sh client 192.168.1.100 1024
+# Usage on client (sender):
+#   $ ./gpu_perftest_bw.sh client <server_ip> [message_size_bytes|all] [duration_sec]
 #
-# [1] NVIDIA RDMA Aware Programming v1.7: https://docs.nvidia.com/networking/display/rdmaawareprogrammingv17
-# [2] Meta RoCE SIGCOMM 2024: engineering.fb.com/2024/08/05/data-center-engineering/roce-network-distributed-ai-training-at-scale/
+# Optional environment overrides:
+#   RDMA_DEV=mlx5_0   IB/RoCE HCA device name (passed to -d)
+#   RDMA_PORT=1       HCA port number (passed to -i)
+#   GID_INDEX=3       RoCEv2 GID index from show_gids.sh (passed to -x)
+#   CUDA_DEV=0        If set, enable GPUDirect RDMA via --use_cuda=<id>
+#   DRY_RUN=1         Print the exact ib_write_bw command without executing it
 #
-# Constants audited: 2026-11-04
-#   - 400 Gbps RoCE: 50 GB/s theoretical
-#   - H100 NVLink: 450 GB/s single direction
-#   - perftest package required (install: apt-get install perftest)
-#
-# Note: This script has not been tested on real hardware. Expected values from literature [1] [2].
+# Note: This script has not been executed on live RDMA hardware in this repo.
 
 set -Eeuo pipefail
 
-SERVER_IP="${2:-127.0.0.1}"
-MESSAGE_SIZE="${3:-1024}"  # Bytes
-DURATION="${4:-10}"         # Seconds
+MODE="${1:-}"
+RDMA_DEV="${RDMA_DEV:-mlx5_0}"
+RDMA_PORT="${RDMA_PORT:-1}"
+GID_INDEX="${GID_INDEX:-3}"
+CUDA_DEV="${CUDA_DEV:-}"
+DRY_RUN="${DRY_RUN:-0}"
 
 function show_usage() {
-    echo "Usage: $0 {server|client} [server_ip] [message_size_bytes] [duration_sec]"
-    echo ""
-    echo "  server     - Start as perftest server (receiver)"
-    echo "  client     - Start as perftest client (sender)"
-    echo "  server_ip  - Server IP address (default: 127.0.0.1)"
-    echo "  message_size_bytes - Default 1024 bytes"
-    echo "  duration_sec - Test duration in seconds (default: 10)"
+    cat <<EOF
+Usage:
+  $0 server [message_size_bytes|all] [duration_sec]
+  $0 client <server_ip> [message_size_bytes|all] [duration_sec]
+
+Arguments:
+  server               Start ib_write_bw in listening mode
+  client               Connect to <server_ip> and run ib_write_bw
+  message_size_bytes   Payload size in bytes (default: 1048576 = 1 MiB) or "all" for -a sweep
+  duration_sec         Test duration in seconds (default: 10, passed to -D)
+
+Environment overrides:
+  RDMA_DEV=mlx5_0  RDMA_PORT=1  GID_INDEX=3  CUDA_DEV=<gpu_id>  DRY_RUN=1
+EOF
     exit 1
 }
 
 function check_perftest() {
-    if ! command -v ib_send_bw &> /dev/null; then
-        echo "ERROR: perftest not found. Install with: apt-get install perftest"
+    if [[ "$DRY_RUN" != "1" ]] && ! command -v ib_write_bw &> /dev/null; then
+        echo "ERROR: ib_write_bw (perftest) not found. Install with: apt-get install perftest" >&2
         exit 1
     fi
 }
 
-function run_server() {
-    echo "Starting perftest server on $SERVER_IP, waiting for client..."
-    ib_send_bw -a GID_BASED -x 3 -n 5000 -d mlx5_0:1 -c RC -t UD --report_gbits --gid-index 3
+function build_cmd() {
+    local msg_size="$1"
+    local duration="$2"
+    local target_ip="${3:-}"
+
+    CMD=(
+        ib_write_bw
+        -d "$RDMA_DEV"
+        -i "$RDMA_PORT"
+        -x "$GID_INDEX"
+        -c RC
+        -D "$duration"
+        --report_gbits
+    )
+
+    if [[ "$msg_size" == "all" ]]; then
+        CMD+=(-a)
+    else
+        CMD+=(-s "$msg_size")
+    fi
+
+    if [[ -n "$CUDA_DEV" ]]; then
+        CMD+=(--use_cuda="$CUDA_DEV")
+    fi
+
+    if [[ -n "$target_ip" ]]; then
+        CMD+=("$target_ip")
+    fi
 }
 
-function run_client() {
-    echo "Starting perftest client to $SERVER_IP, msg_size=$MESSAGE_SIZE bytes, duration=${DURATION}s"
-    ib_send_bw -a GID_BASED -x 3 -n 5000 -d mlx5_0:1 -c RC -t UD "$SERVER_IP" \
-        --report_gbits --gid-index 3
+function run_cmd() {
+    if [[ "$DRY_RUN" == "1" ]]; then
+        printf '[dry-run] %s\n' "${CMD[*]}"
+    else
+        "${CMD[@]}"
+    fi
 }
 
-case "${1:-}" in
+case "$MODE" in
     server)
+        MESSAGE_SIZE="${2:-1048576}"
+        DURATION="${3:-10}"
         check_perftest
-        run_server
+        build_cmd "$MESSAGE_SIZE" "$DURATION"
+        echo "Starting ib_write_bw server (dev=$RDMA_DEV port=$RDMA_PORT gid=$GID_INDEX size=$MESSAGE_SIZE duration=${DURATION}s)..."
+        run_cmd
         ;;
     client)
+        SERVER_IP="${2:-}"
+        if [[ -z "$SERVER_IP" ]]; then
+            echo "ERROR: client mode requires <server_ip>" >&2
+            show_usage
+        fi
+        MESSAGE_SIZE="${3:-1048576}"
+        DURATION="${4:-10}"
         check_perftest
-        run_client
+        build_cmd "$MESSAGE_SIZE" "$DURATION" "$SERVER_IP"
+        echo "Starting ib_write_bw client to $SERVER_IP (dev=$RDMA_DEV port=$RDMA_PORT gid=$GID_INDEX size=$MESSAGE_SIZE duration=${DURATION}s)..."
+        run_cmd
         ;;
     *)
         show_usage

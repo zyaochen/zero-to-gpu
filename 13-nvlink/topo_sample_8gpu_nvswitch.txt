@@ -1,12 +1,20 @@
-# topo -m 样例：8 卡 H100 HGX，四颗 NVSwitch 全互联
-# 来源：典型 HGX 配置，NVSwitch 接所有 GPU
+# 样例 nvidia-smi topo -m（8 卡 H100 HGX，4 颗第 3 代 NVSwitch 全互联）
+# 真实 nvidia-smi topo -m 符号格式：GPU 两两之间全为 NV18
+	GPU0	GPU1	GPU2	GPU3	GPU4	GPU5	GPU6	GPU7	CPU Affinity	NUMA Affinity
+GPU0	X	NV18	NV18	NV18	NV18	NV18	NV18	NV18	0-55	0
+GPU1	NV18	X	NV18	NV18	NV18	NV18	NV18	NV18	0-55	0
+GPU2	NV18	NV18	X	NV18	NV18	NV18	NV18	NV18	0-55	0
+GPU3	NV18	NV18	NV18	X	NV18	NV18	NV18	NV18	0-55	0
+GPU4	NV18	NV18	NV18	NV18	X	NV18	NV18	NV18	56-111	1
+GPU5	NV18	NV18	NV18	NV18	NV18	X	NV18	NV18	56-111	1
+GPU6	NV18	NV18	NV18	NV18	NV18	NV18	X	NV18	56-111	1
+GPU7	NV18	NV18	NV18	NV18	NV18	NV18	NV18	X	56-111	1
 
-GPU 0   GPU 1   GPU 2   GPU 3   GPU 4   GPU 5   GPU 6   GPU 7
-X       1       1       1       1       1       1       1
-1       X       1       1       1       1       1       1
-1       1       X       1       1       1       1       1
-1       1       1       X       1       1       1       1
-1       1       1       1       X       1       1       1
-1       1       1       1       1       X       1       1
-1       1       1       1       1       1       X       1
-1       1       1       1       1       1       1       X
+Legend:
+  X    = Self
+  SYS  = Connection traversing PCIe as well as the SMP interconnect between NUMA nodes (e.g., QPI/UPI)
+  NODE = Connection traversing PCIe as well as the interconnect between PCIe Host Bridges within a NUMA node
+  PHB  = Connection traversing PCIe as well as a PCIe Host Bridge (typically the CPU)
+  PXB  = Connection traversing multiple PCIe bridges (without traversing the PCIe Host Bridge)
+  PIX  = Connection traversing at most a single PCIe bridge
+  NV#  = Connection traversing a bonded set of # NVLinks

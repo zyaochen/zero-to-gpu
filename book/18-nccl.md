@@ -1,362 +1,325 @@
 # GPU-18｜集群｜NCCL：算法、协议与挂死排查
 
-> 🎯 **这篇文档解决什么问题**：同样的网络和 GPU，一次 all-reduce 的耗时取决于 NCCL 选了什么算法、什么协议、走哪条通道，以及通信能不能藏进计算。本篇按 NCCL 文档、NCCL 分析论文、NVIDIA 关于双二叉树的博客、PyTorch DDP 论文和 Llama 3 论文，讲清这几层选择各自的代价，怎样用 alpha-beta 模型定上限，怎样排查挂死，以及环境变量该怎样改。
+> **这篇文档解决什么问题**：同样的 GPU 与 RDMA 网络，一次 AllReduce 的耗时可能相差好几倍——背后起决定作用的是 NCCL 在算法、协议与传输三层上的选择，以及上层框架能否把梯度通信藏进反向计算。本篇基于 NCCL 官方文档、ETH/NVIDIA 的 NCCL 深度分析论文、双二叉树技术博客、PyTorch DDP 论文与 Llama 3 工程报告，拆解三层选择的代价、alpha-beta 性能上限、分桶重叠原理、挂死排障工具链，以及安全修改环境变量的顺序。
 
-**使用方式**：第 1、2 章讲三层选择和上限模型。第 3 到 5 章讲算法和协议。第 6 章讲重叠，第 7 章讲规模。第 8 章讲挂死排查，第 9 章讲环境变量，第 10 章给清单和自测。
+**使用方式**：第 1、2 章建立三层选择框架与 alpha-beta 上限模型；第 3 至 5 章依次剖析 Ring/Tree、Simple/LL/LL128 协议以及交换机网内规约（NVLS/CollNet）；第 6 章讲 DDP 分桶重叠；第 7 章看千卡以上规模的延迟拐点；第 8 章处理挂死与超时排障；第 9 章给出调参原则；第 10 章汇总核对清单、配套代码练习与自测题。
 
-**代码**：zero-to-gpu/18-nccl/ 下的 sim_collective.py、sim_overlap.py、test_collective.py 只需 Python 标准库。README 的期望输出和协议效率写错了，sim_overlap.py 的重叠模型有误，第 10 章逐条说明。
+**代码**：配套模拟器位于 [../18-nccl/](../18-nccl/)，包含 `sim_collective.py`（Ring/Tree 与 Simple/LL/LL128 的 alpha-beta 建模）、`sim_overlap.py`（受物理上下界约束的分桶重叠模型）与 `test_collective.py`（9 组单元测试），仅需 Python 3.9+ 标准库即可在 CPU 上直接运行。
 
-<b>🧭 主线位置</b>：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 T = T_compute + W_mem + W_host + W_comm + W_idle。GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）和 GPU-17（[GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md)）分别给出了机内和跨机的链路。本篇处理 W_comm 里由通信库决定的部分，以及怎样把它藏进计算。作业在集群里怎样调度，交给 GPU-19（[GPU-19｜集群｜Kubernetes 上的 GPU：设备插件与拓扑感知调度](./19-k8s.md)）。
+**主线位置**：[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md) 建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md) 与 [GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md) 分别确定了机内与跨机的物理带宽上限。本篇聚焦 $`W_{\text{comm}}`$ 中由集合通信库决定的部分，以及如何通过重叠将其从关键路径抹除。集群调度器如何把作业的 Pod 放到拓扑正确的位置，交给 [GPU-19｜集群｜Kubernetes 上的 GPU：设备插件与拓扑感知调度](./19-k8s.md)。
 
 ## 导读 · 先给结论
 
-- <b>NCCL 做三层选择。</b>算法定路线，协议定每跳的同步，传输定物理通道（第 1 章）。[[1]](https://arxiv.org/pdf/2507.04786)[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)
-- <b>busbw 的上限是链路单向带宽。</b>8 卡 H100 是 450 GB/s；1 MB 时延迟占主导（第 2 章）。[[3]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)[[4]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
-- <b>环的延迟线性增长。</b>双二叉树做到满带宽和对数延迟，24k 卡时延迟最多改善 180 倍（第 3 章）。[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)
-- <b>协议是带宽和延迟的交换。</b>LL 用一半带宽换低延迟，LL128 约 95% 但要 128 字节原子写（第 4 章）。[[1]](https://arxiv.org/pdf/2507.04786)
-- <b>交换机能做规约。</b>NVLS 在 NVSwitch 里、CollNet 在网络交换机里，默认设置下不可用时不报错（第 5 章）。[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)[[1]](https://arxiv.org/pdf/2507.04786)
-- <b>通信要藏进反向。</b>DDP 默认 25 MiB 一个桶，按参数逆序（第 6 章）。[[6]](https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html)[[7]](https://arxiv.org/pdf/2006.15704)
-- <b>挂死先找落后的 rank。</b>默认 10 分钟超时，用 Flight Recorder 和 NCCL RAS 查（第 8 章）。[[8]](https://docs.pytorch.org/docs/main/distributed.html)[[9]](https://docs.pytorch.org/tutorials/unstable/flight_recorder_tutorial.html)[[10]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html)
+- **NCCL 对每次集合通信做三层选择**：算法决定数据路线和步数，协议决定每一跳的同步代价与有效带宽，传输决定底层物理通道（第 1 章）。[[1]](https://arxiv.org/pdf/2507.04786)[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)
+- **busbw 的物理上限是链路单向带宽**：8 卡 H100 机内为 450 GB/s（对应 algbw 上限约 257 GB/s）；1 MB 小消息下启动延迟占大头，busbw 仅能跑出两成多（第 2 章）。[[3]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)[[4]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
+- **Ring 带宽最满，但延迟随卡数线性膨胀**：双二叉树用两棵互补的树兼顾满带宽与对数延迟，在 24k 卡 Summit 上延迟最多改善 180 倍（第 3 章）。[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)
+- **三种协议本质是用带宽换延迟**：Simple 靠栅栏同步吃满带宽，LL 仅用 25%–50% 带宽换取最低延迟，LL128 约达 95% 带宽但强依赖平台 128 字节原子写（第 4 章）。[[1]](https://arxiv.org/pdf/2507.04786)
+- **网内规约把加法卸载给交换机**：NVLS 跑在 NVSwitch 上、CollNet 跑在 SHARP 网络交换机上；默认配置下若条件不满足（如同卡多 rank），NVLS 会被静默关闭（第 5 章）。[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)[[1]](https://arxiv.org/pdf/2507.04786)
+- **分桶重叠把通信藏进反向传播**：DDP 默认按参数逆序每 25 MiB 切一桶，160 ms 反向 + 80 ms 通信切 8 桶可将步时间从 240 ms 压到 170 ms（第 6 章）。[[6]](https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html)[[7]](https://arxiv.org/pdf/2006.15704)
+- **挂死排查的核心是揪出落后的 rank**：PyTorch NCCL 默认 10 分钟超时崩溃，别靠调大 timeout 掩盖，应直接用 Flight Recorder 与 NCCL RAS 定位停在第 $`N-1`$ 步的进程（第 8 章）。[[8]](https://docs.pytorch.org/docs/main/distributed.html)[[9]](https://docs.pytorch.org/tutorials/unstable/flight_recorder_tutorial.html)[[10]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html)
 
 ![一次 all-reduce：三层选择定耗时，重叠定暴露多少](assets/18-nccl/fig-01.svg)
 
-<b>📎 与系列其他文档的分工</b>：GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）讲 NVLink、NVSwitch 和 nccl-tests 的读法。GPU-17（[GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md)）讲 RDMA 网络、PXN 和网卡配置。GPU-20（[GPU-20｜集群｜可靠性与可观测：故障、静默错误与 checkpoint](./20-reliability.md)）讲故障、静默错误和 checkpoint。GPU-21（[GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)）讲并行切分，它决定哪些通信留在机内。
+**与系列其他文档的分工**：[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md) 拆解了 NVSwitch 拓扑与 `nccl-tests` 基础；[GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md) 讲清了 RDMA、PXN 与主机侧网卡配置；节点硬件静默错与故障自愈见 [GPU-20｜集群｜可靠性与可观测：故障、静默错误与 checkpoint](./20-reliability.md)；各类并行切分如何把大流量锁在机内见 [GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)。
 
 ## 第 1 章 · NCCL 在一次集合通信里做了哪些选择
 
-GPU-13 讲了机内互连，GPU-17 讲了跨机网络。训练框架调用一次 all-reduce，NCCL 要在这些硬件上决定数据怎样走：用哪种算法、哪种协议、经过哪条通道。本章先把这些选择分成三层，后面各章逐层展开，最后讲挂死排查和调参。
+当 PyTorch 或 Megatron 发起一次 `all_reduce` 时，底层物理硬件（NVLink 与 RDMA 网卡）只是舞台，真正排兵布阵的是 NCCL。每次调用背后，NCCL 都在三个正交维度上做出组合决策：
 
-### 三层选择
-
-| 层 | 选项 | 决定什么 |
+| 层级 | 可选项 | 决定什么 |
 |---|---|---|
-| 算法 | Ring、Tree、CollNet、NVLS、NVLSTree、PAT | 数据按什么路线在卡之间流动，走几步 |
-| 协议 | Simple、LL、LL128 | 每一跳怎样同步，带宽打几折，延迟多少 |
-| 传输 | P2P、SHM、NVLS、NET、COLLNET | 数据经 NVLink、PCIe、共享内存还是网卡 |
+| 算法（Algorithm） | `Ring`、`Tree`、`CollNet`、`NVLS`、`NVLSTree`、`PAT` | 数据在卡间的拓扑路线与通信总步数 |
+| 协议（Protocol） | `Simple`、`LL`、`LL128` | 每一跳如何通知对端数据就绪，带宽打几折、延迟多低 |
+| 传输（Transport） | `P2P`、`SHM`、`NVLS`、`NET`、`COLLNET` | 底层走 NVLink、PCIe、主机共享内存还是网卡 |
 
-算法的可选项随版本增加：Ring 和 Tree 从 2.5 起就有，CollnetChain 和 CollnetDirect 从 2.14 起，NVLS 从 2.17 起，NVLSTree 从 2.18 起，PAT 从 2.23 起[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。传输层按物理通道分：机内的 P2P、共享内存和 NVLS，跨机的 NET（InfiniBand、RoCE 或 TCP 套接字），以及 COLLNET[[1]](https://arxiv.org/pdf/2507.04786)。协议在运行时选择，依据是用户设置（NCCL_PROTO）、所用算法和内部的性能模型[[1]](https://arxiv.org/pdf/2507.04786)。
+这套武器库随 NCCL 版本持续扩张：`Ring` 与 `Tree` 自 2.5 引入，`CollnetChain`/`CollnetDirect` 始于 2.14，`NVLS` 始于 2.17，`NVLSTree` 始于 2.18，`PAT` 则在 2.23 加入[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。传输层严格对应物理通道——机内走 `P2P`、`SHM` 或 `NVLS`，跨机走 `NET`（InfiniBand、RoCE 或回退 TCP Socket）以及 `COLLNET`[[1]](https://arxiv.org/pdf/2507.04786)。协议则在运行时由用户环境变量（`NCCL_PROTO`）、选定算法与 NCCL 内部代价模型共同敲定[[1]](https://arxiv.org/pdf/2507.04786)。
 
 ![NCCL 的三层选择：算法、协议、传输](assets/18-nccl/fig-02.svg)
 
-### 选择错了会怎样
-
-同一次 all-reduce，算法和协议选得不合适，通信时间可能差好几倍：小消息用带宽型的组合，延迟占满；大消息用延迟型的协议，带宽打折；规模大了还用环，步数随卡数线性增长。NCCL 的默认选择在大多数情况下合理，但要知道它选了什么、为什么，排障时才知道该怀疑哪一层。时间账上，这些都计入 W_comm。
-
-按五步闭环看一次集合通信：
-
-- **定天花板**：链路带宽和 busbw 的上限（第 2 章）。
-- **测实际**：nccl-tests 按消息大小扫一遍，看 busbw 曲线。
-- **定位等待**：小消息看延迟，大消息看带宽；对照 NCCL 选的算法和协议（第 3 到 5 章）。
-- **消除或隐藏**：和反向计算重叠（第 6 章），必要时调参（第 9 章）。
-- **复测**：同样的 nccl-tests 和训练步时间。
-
-一个常见的误区是一遇到通信慢就设置 NCCL_ALGO 和 NCCL_PROTO。现象是某个消息大小变快了，别的消息大小或别的规模反而变慢。原因是这两个变量会覆盖 NCCL 按拓扑和消息大小做的选择，而一次训练里消息大小各不相同。改法是先用日志看清 NCCL 的选择和 nccl-tests 的曲线，确认问题出在哪一层再改（第 9 章）。
-
-> 🔑 **本章要点**：NCCL 对每次集合通信做三层选择：算法决定路线和步数，协议决定每一跳的同步方式和带宽折扣，传输决定走哪条物理通道。默认选择大多合理，排障时要先知道它选了什么。这一章是五步闭环的“定天花板”：先分清通信时间由哪几层决定。
+三层只要配错一层，同样的硬件就能跑出数倍差距：小消息误用重同步协议会被每跳延迟吞没，大消息误用低延迟协议会被标志位吃掉一半带宽，千卡集群强锁 Ring 会被线性步数拖死。也正因如此，遇到通信变慢时最忌讳一上来就盲目硬编码 `NCCL_ALGO` 或 `NCCL_PROTO`——一次训练里既有几十 KB 的标量/norm 同步，也有数百 MB 的梯度桶规约，全局锁死某组参数往往治好了这一段、拖垮了另一段。正确姿势永远是先看清 NCCL 默认选了什么、再对照物理上限找出偏离发生在哪一层。
 
 ## 第 2 章 · 用 alpha-beta 模型定天花板
 
-判断一次 all-reduce 快不快，要有一个上限作对照。最常用的是 alpha-beta 模型：每一步花一个固定的启动延迟 alpha，再加上数据量除以带宽。本章用它推出环形 all-reduce 的时间和带宽上限，并说明 nccl-tests 的 busbw 为什么能直接和链路带宽比。
+评估一次集合通信快不快，必须先有一条物理天花板曲线作参照。分布式通信最经典的标尺是 **alpha-beta 模型**：每走一跳都要付出一笔固定的启动与同步延迟 $`\alpha`$，再叠加上按字节数除以有效带宽 $`B_{\text{eff}}`$ 算出的传输时间。
 
-### 环形 all-reduce 的时间
+### 环形 AllReduce 的时间与 busbw 上限
 
-n 张卡的环形 all-reduce 先做 reduce-scatter 再做 all-gather，NCCL 的实现每一轮分成 2k−1 步[[1]](https://arxiv.org/pdf/2507.04786)，k 是卡数。按 alpha-beta 模型近似，每张卡收发 2(n−1) 次、每次 S/n 的数据，总时间 T = 2(n−1)(α + S/(nB))。消息越小，α 项占比越大；消息越大，越接近带宽项 2(n−1)S/(nB)。
+在 $`n`$ 张卡的环形 AllReduce 中，算法分为 reduce-scatter 与 all-gather 两阶段（NCCL 实现层面每一轮拆成 $`2k-1`$ 步，$`k`$ 为卡数[[1]](https://arxiv.org/pdf/2507.04786)）。按标准 alpha-beta 近似，每张卡共完成 $`2(n-1)`$ 跳，每跳收发 $`S/n`$ 字节的数据，总耗时为：
 
-nccl-tests 定义了两个带宽：algbw 是消息大小除以时间，busbw = algbw × 2(n−1)/n[[3]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。乘上这个因子之后，busbw 应该反映硬件瓶颈的速度[[3]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)，可以直接和单条链路的单向带宽比。H100 的 NVLink 总带宽 900 GB/s[[4]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)，每方向 450 GB/s；8 卡环的 2(n−1) 是 14，algbw 的上限是 450 × 8 / 14 ≈ 257 GB/s，busbw 的上限就是 450 GB/s。
+$$T_{\text{ring}} = 2(n - 1)\left(\alpha + \frac{S}{n \cdot B_{\text{eff}}}\right)$$
+
+根据 `nccl-tests` 官方性能文档，工具汇报两个核心指标[[3]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)：
+
+$$\text{algbw} = \frac{S}{T}, \qquad \text{busbw} = \text{algbw} \times \frac{2(n - 1)}{n}$$
+
+乘上修正系数 $`2(n-1)/n`$ 之后，$`\text{busbw}`$ 抵消了卡数造成的算法总流量倍数，物理意义上**直接对应单条硬件链路的单向有效带宽上限**[[3]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。理解这个因子的直观方式是跟踪一张卡的真实收发字节：在 reduce-scatter 阶段，每张卡发送 $`n-1`$ 块、每块 $`S/n`$ 字节；在 all-gather 阶段，每张卡再把规约好的结果继续接力发送 $`n-1`$ 块，合起来每张卡的单向总发送字节恰好是 $`\frac{2(n-1)}{n} S`$。当卡数 $`n`$ 趋于无穷大时，该系数渐近趋近于 2，说明无论环扩大到多少张卡，大消息的带宽耗时都只趋近于单卡传输两倍消息体量的时间，不会随卡数发散。以 8 卡 H100 为例，NVLink4 双向总带宽 900 GB/s[[4]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)，即单向 **450 GB/s**；此时 $`2(n-1)/n = 14/8 = 1.75`$，因此 `busbw` 的绝对上限就是 **450 GB/s**，而 `algbw` 的上限约为 $`450 \times 8 / 14 \approx 257.1\text{ GB/s}`$。任何时候 `busbw` 都不可能凭空超过物理链路带宽（除非启用了 NVLS 等交换机内规约卸载）。
+
+进一步将时间公式改写为有效总线带宽的显式表达，就能一眼看清从延迟受限向带宽受限过渡的拐点：
+
+$$\text{busbw}(S) = \frac{B_{\text{eff}}}{1 + \frac{n \cdot \alpha \cdot B_{\text{eff}}}{S}}$$
+
+当消息大小 $`S = n \cdot \alpha \cdot B_{\text{eff}}`$（半峰值消息尺寸）时，有效带宽恰好达到硬件上限的一半。卡数 $`n`$ 越大、链路带宽 $`B_{\text{eff}}`$ 越高、每跳延迟 $`\alpha`$ 越大，需要越大的消息体量才能把管道喂饱。这正是为什么在 450 GB/s 的高速机内 NVLink 上，1 MB 消息远未达到半峰值，而在 50 GB/s 的跨机网卡上，同样的 1 MB 消息却已经跑出了超过七成的链路利用率。
 
 ![8 卡环形 all-reduce：1 MB 时 busbw 只有链路的 22.6%](assets/18-nccl/fig-03.svg)
 
-### 仓库模型的结果
+### 小消息看延迟，大消息看带宽
 
-仓库的 sim_collective.py 按这个模型计算，加上协议的带宽折扣和每步延迟（第 4 章）。8 卡、1 MB、链路 450 GB/s、Simple 协议时，时间 0.018 ms，algbw 58.00 GB/s，busbw 101.51 GB/s，只有链路带宽的 22.6%：1 MB 分成 8 块，每块 128 KB，每一步的延迟占了大头。同样的设置在跨机链路 50 GB/s 上，busbw 36.19 GB/s，是链路的 72.4%，带宽小了，延迟的占比反而低。消息扫到 1 GB、LL128 协议时，环的 algbw 是 240.65 GB/s，换算成 busbw 约 421 GB/s，约为 450 的 93.6%，接近 LL128 的带宽折扣。
+千万不要拿着 1 MB 的 `busbw` 去怀疑 NVLink 硬件坏了。在配套模拟器 [../18-nccl/sim_collective.py](../18-nccl/sim_collective.py) 中，对比 8 卡、1 MB 消息、450 GB/s NVLink 下各种算法与协议组合：
 
-模型的价值在于给出形状：小消息看 α，大消息看 B，中间有一段过渡。真实的 α、B 和折扣要用 nccl-tests 在自己的机器上测。
+```bash
+$ python3 sim_collective.py compare --num-ranks 8 --msg-bytes 1048576 --link-bw 450
+Collective comparison at 1024 KB, 8 ranks
+ Algorithm   Protocol    Time (ms)   Algbw (GB/s)   Busbw (GB/s)
+----------------------------------------------------------------
+      ring     Simple       0.0181          58.00         101.51
+      ring         LL       0.0106          98.68         172.69
+      ring      LL128       0.0122          86.14         150.74
+      tree     Simple       0.0107          98.36         172.13
+      tree         LL       0.0104         101.02         176.79
+      tree      LL128       0.0083         125.97         220.45
+```
 
-按五步闭环用 alpha-beta 模型：
-
-- **定天花板**：busbw 的上限是链路单向带宽。
-- **测实际**：nccl-tests 从小到大扫消息大小。
-- **定位等待**：小消息远离上限是延迟问题，大消息远离上限是带宽或协议问题。
-- **消除或隐藏**：小消息合并，大消息检查链路和协议。
-- **复测**：同样的扫描。
-
-一个常见的误区是拿 1 MB 的 busbw 判断链路好坏。现象是 8 卡 NVLink 机器上 1 MB all-reduce 的 busbw 只有一百多 GB/s，被当成 NVLink 有问题。原因是 1 MB 在 8 卡上每块只有 128 KB，延迟占主导，模型算出来也只有 22.6%。改法是看大消息的 busbw 判断带宽，小消息只看延迟。
-
-> 🔑 **本章要点**：环形 all-reduce 的时间按 2(n−1)(α + S/(nB)) 估算；busbw = algbw × 2(n−1)/n，上限是链路单向带宽，8 卡 H100 是 450 GB/s，algbw 上限约 257 GB/s。1 MB 时延迟占主导，busbw 只有链路的两成多，判断带宽要看大消息。这一章是五步闭环的“定天花板”：给每个消息大小一个上限。
+8 卡 Ring + Simple 跑 1 MB 消息时，数据切成 8 份每块仅 128 KB，走完 14 跳耗时 `0.0181 ms`，算出的 `busbw` 只有 **101.51 GB/s**（链路峰值的 **22.6%**）——链路本身完全没毛病，单纯是因为每跳固定延迟 $`\alpha`$ 压倒了微不足道的传输时间。反过来，把同一条命令切到跨机 50 GB/s 链路（`--link-bw 50`），链路变窄后传输项占比上升，`busbw` 反而占到 50 GB/s 的 72.4%（36.19 GB/s）。等到消息放大到 1 GB（LL128 协议），8 卡 NVLink Ring 的 `algbw` 攀升至 240.65 GB/s，`busbw` 约 421 GB/s（450 GB/s 的 93.6%），精准贴近 LL128 的协议带宽天花板。因此看 `nccl-tests` 曲线必须分两段读：左端小消息验延迟，右端大消息验链路带宽。
 
 ## 第 3 章 · Ring 与 Tree：步数和带宽的取舍
 
-环形算法让每张卡只和两个邻居通信，带宽用得最满，但步数随卡数线性增长。树形算法把步数降到对数级，代价是每一步的数据量和链路利用方式不同。本章说明两者各在什么条件下占优，以及 NCCL 的双二叉树怎样补上树的带宽。
+Ring 算法把每张卡的两条收发通道同时塞满，在大消息带宽利用率上做到最优，却有一个躲不开的软肋：通信步数 $`2(n-1)`$ 随卡数 $`n`$ 线性增长。NVIDIA 在发布 NCCL 2.4 时直言，线性延迟让纯 Ring 难以扩展到几百张卡以上[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)。
 
-### 环的延迟线性增长
+### 双二叉树怎样同时拿走满带宽与对数延迟
 
-NCCL 2.4 发布时的技术博客写道，环的缺点是延迟随 GPU 数线性增长，这让它难以扩展到几百张卡以上[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)。在此之前，大规模训练常用分层的二维环降低延迟[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)。NCCL 2.4 引入了双二叉树，它同时提供满带宽和对数级的延迟，比二维环的延迟还低[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)。
+早年大规模集群曾尝试用分层二维环（2D Ring）压低步数，但延迟仍不够低；而普通单二叉树虽然把步数压到了对数级 $`2\lceil \log_2 n \rceil`$，却因为超过一半的叶子节点在向上规约时只发不收、链路闲置了一半，带宽直接腰斩。
 
-双二叉树用两棵树同时工作：任何节点都不会在两棵树里同时是内部节点，最多只有一个节点在两棵树里都是叶子[[1]](https://arxiv.org/pdf/2507.04786)。一棵树里叶子节点只发不收、链路闲着，另一棵树正好用上，于是两棵树合起来能用满带宽。博客给出的测试在 Summit 超级计算机上做到 24,576 张卡[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)，树相对环的延迟改善随规模增大，在 24k 卡时最多达到 180 倍[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)。
+NCCL 2.4 给出的经典解法是**双二叉树（Double Binary Trees）**[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)：同时构造两棵结构互补的二叉树，让数据拆成两半并行在两棵树里流转，满足两条精妙的拓扑不变量——**没有任何节点在两棵树中同时充当内部节点，且至多只有一个节点在两棵树中同时是叶子**[[1]](https://arxiv.org/pdf/2507.04786)。于是，在一棵树里闲着的那一半链路，恰好在另一棵树里满载干活，合起来既保住了满带宽，又保留了对数级延迟。在 Summit 超算 24,576 张 GPU 的实测中，双二叉树相比 Ring 的延迟优势随卡数一路扩大，最高达到 **180 倍**[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)。
 
 ![8 卡模型：1 MB 时 Tree 快，10 MB 起 Ring 快](assets/18-nccl/fig-04.svg)
 
-### 8 卡上的分界
+### 交界点随规模右移
 
-仓库的 sim_collective.py 在 8 卡、450 GB/s、LL128 协议下比较两者：
+用 `sim_collective.py` 在 8 卡、450 GB/s NVLink、LL128 协议下扫描消息尺寸，可以清楚看到 Ring 与 Tree 的交界点：
 
-| 消息大小 | Ring algbw GB/s | Tree algbw GB/s | 快的一方 |
+| 消息大小 | Ring `algbw`（GB/s） | Tree `algbw`（GB/s） | 胜出算法 |
 |---|---|---|---|
 | 1 MB | 86.14 | 125.97 | Tree |
 | 10 MB | 204.32 | 197.61 | Ring |
 | 100 MB | 236.81 | 209.52 | Ring |
 | 1 GB | 240.65 | 210.80 | Ring |
 
-1 MB 时树更快，因为步数少、延迟占主导；10 MB 以上环更快，因为它的带宽项更小。卡数越多，环的步数越多，分界点会向更大的消息移动。这是模型结果，真实的分界要看 NCCL 的选择和 nccl-tests 的曲线。
-
-按五步闭环比较 Ring 与 Tree：
-
-- **定天花板**：环的带宽上限，树的延迟上限。
-- **测实际**：nccl-tests 在目标卡数上扫消息大小。
-- **定位等待**：用 NCCL_DEBUG_SUBSYS=TUNING 看每个大小选了哪种算法（第 9 章）。
-- **消除或隐藏**：一般交给 NCCL 选；确认选错时再限定算法。
-- **复测**：在全规模上测，小规模的分界点不能外推。
-
-一个常见的误区是在 8 卡上测出环最快，就在千卡作业里强制用环。现象是千卡作业里小消息的 all-reduce 特别慢。原因是环的步数随卡数线性增长，8 卡时 14 步，千卡时步数和延迟都多出两个数量级。改法是不在小规模上固定算法，让 NCCL 按规模选，或在目标规模上重新测。
-
-> 🔑 **本章要点**：环的带宽最满，但延迟随卡数线性增长；双二叉树用两棵互补的树做到满带宽和对数延迟，Summit 上 24k 卡时延迟最多改善 180 倍。模型里 8 卡的分界在 1 MB 到 10 MB 之间，规模越大分界越往大消息移。这一章是五步闭环的“定位等待”：看延迟和带宽哪个占主导。
+在 8 卡尺度上，交界点落在 1 MB 到 10 MB 之间：1 MB 时 Tree 靠步数少反超，10 MB 以上 Ring 凭借更紧致的带宽项领跑。一旦卡数从 8 张涨到几百上千张，Ring 的 $`2(n-1)\alpha`$ 线性暴涨，交界点会大幅向右（更大消息）漂移。千万别在单机 8 卡上测出 Ring 最快，就顺手把 `NCCL_ALGO=Ring` 写进千卡作业脚本——小规模的交界点绝不能外推到大规模，交由 NCCL 按规模自动切换（或在目标卡数上用 `nccl-tests` 实测复核）才是稳妥做法。
 
 ## 第 4 章 · 协议：Simple、LL、LL128 的取舍
 
-算法决定数据走哪条路，协议决定每一跳怎样告诉对方“数据到了”。用内存栅栏同步开销大但不占数据带宽，把标志和数据打包在一起同步快但浪费一部分带宽。本章对比 NCCL 的三种协议，并说明 LL128 为什么有硬件前提。
+算法排定了路线图，协议则负责回答每一跳最底层的问题：发送端把一块数据写进接收端缓冲区后，怎样通知接收端"数据已经完整落盘，可以读了"？不同通知手段在延迟与有效载荷占比之间划出了三档选择。
 
-### 三种协议
+### 三种协议的硬核账本
 
-| 协议 | 同步方式 | 带宽利用率 | 每跳延迟（论文实测量级） |
+根据 ETH 与 NVIDIA 研究者合著的 NCCL 深度剖析论文[[1]](https://arxiv.org/pdf/2507.04786)，三种协议的同步机制与实测量级如下：
+
+| 协议 | 同步机制 | 有效带宽占比 | 每跳延迟（论文实测量级） |
 |---|---|---|---|
-| Simple | 内存栅栏，开销大 | 接近峰值 | 约 6 微秒 |
-| LL | 4 字节数据 + 4 字节标志，8 字节原子写 | 峰值的 25% 到 50% | 约 1 微秒 |
-| LL128 | 120 字节数据 + 8 字节标志 | 约 95% | 约 2 微秒 |
+| `Simple` | 数据与标志分离，靠显式内存栅栏（Memory Fence）保序 | 接近 100% 链路峰值 | 约 6 µs |
+| `LL`（Low Latency） | 每 8 字节原子写打包 **4 B 数据 + 4 B 标志** | 峰值的 25%–50%（模型取 50%） | 约 1 µs |
+| `LL128` | 每 128 字节原子写打包 **120 B 数据 + 8 B 标志** | 约 95%（精确载荷比 $`120/128 = 93.75\%`$） | 约 2 µs |
 
-表中数据来自 ETH 和 NVIDIA 研究者合写的 NCCL 分析论文[[1]](https://arxiv.org/pdf/2507.04786)。LL 每次传输是 4 字节数据加 4 字节标志，用一次 8 字节原子写一起发出[[1]](https://arxiv.org/pdf/2507.04786)，接收方看到标志就知道数据有效，不需要栅栏，所以延迟最低，但一半的带宽给了标志。LL128 以 128 字节为单位，其中 120 字节是数据、8 字节是标志，可以用到约 95% 的峰值带宽[[1]](https://arxiv.org/pdf/2507.04786)。Simple 用内存栅栏同步[[1]](https://arxiv.org/pdf/2507.04786)，开销大，适合大块数据。通常小消息选 LL 或 LL128 降低延迟，大消息选 Simple 追求吞吐[[1]](https://arxiv.org/pdf/2507.04786)。
+三者的权衡一目了然：`Simple` 不在数据流里夹带标志位，整条链路几乎 100% 传有效载荷，但每次同步都要过沉重的内存栅栏，适合大消息吞吐；`LL` 把 4 字节数据和 4 字节标志焊在一次 8 字节原子写里，接收端轮询到标志变了就知道数据齐了，省掉栅栏、把延迟压到微秒级，代价是至少一半带宽全用来传标志位；`LL128` 则是二者的精妙折中——将原子写粒度放大到 128 字节，只花 8 字节当标志、保留 120 字节纯数据，拿回约 95% 峰值带宽的同时，把延迟压在约 2 µs[[1]](https://arxiv.org/pdf/2507.04786)。在 `sim_collective.py` 的对照实验里，8 卡 1 MB 时 `LL` 的 `busbw`（172.69 GB/s）大幅领先 `Simple`（101.51 GB/s），而当消息增大到 256 MB 时，`LL` 的耗时拉长至 `Simple` 的 1.99 倍，50% 的带宽税立刻现出原形。
 
 ![三种协议：用带宽换延迟](assets/18-nccl/fig-05.svg)
 
-### LL128 的硬件前提
+### 强开 LL128 的静默损坏风险
 
-LL128 依赖 128 字节的原子写，这些写入不能被内存系统或互连拆开或重排[[1]](https://arxiv.org/pdf/2507.04786)。在不能保证这一点的系统上，例如受 PCIe 限制的平台，NCCL 会禁用 LL128 以免数据损坏[[1]](https://arxiv.org/pdf/2507.04786)。NCCL 文档也提醒，不建议用户设置 NCCL_PROTO，除非怀疑某个协议有缺陷要把它关掉；在不支持 LL128 的平台上强行打开它可能导致数据损坏[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
+`LL128` 如此诱人，为什么 NCCL 不在所有机器上都默认用它？因为它的正确性建立在一条严格的硬件前提之上：**整条内存与互联路径必须保证 128 字节原子写不会被拆包或乱序重排**[[1]](https://arxiv.org/pdf/2507.04786)。在部分 PCIe 主板或跨 CPU Socket 路径无法满足这一保证的平台上，NCCL 会主动禁用 `LL128`[[1]](https://arxiv.org/pdf/2507.04786)。
 
-仓库的 sim_collective.py 按 LL 50%、LL128 120/128 的带宽折扣建模，代码注释写得对；README 却写成 Simple 约 50%、LL 和 LL128 约 95%，和代码、论文都不一致（第 10 章）。按代码的模型，8 卡 1 MB 时 LL 的 busbw 是 172.69 GB/s，Simple 是 101.51 GB/s；测试里 256 MB 时 LL 的耗时是 Simple 的 1.99 倍，体现了 LL 的带宽折扣。
-
-按五步闭环看协议：
-
-- **定天花板**：各协议的带宽折扣和每跳延迟。
-- **测实际**：nccl-tests 的曲线，配合 TUNING 日志看每段选了哪种协议。
-- **定位等待**：大消息用了 LL，或者平台上 LL128 被禁用。
-- **消除或隐藏**：一般交给 NCCL；只在确认协议有缺陷时用 NCCL_PROTO 排除它。
-- **复测**：核对数值正确性，再看性能。
-
-一个常见的误区是为了提速在所有机器上设置 NCCL_PROTO=LL128。现象是部分机器上训练损失出现异常，或结果在不同机器间不一致。原因是这些机器的平台不保证 128 字节原子写，NCCL 原本会禁用 LL128。改法是去掉这个设置，让 NCCL 按平台能力选择。
-
-> 🔑 **本章要点**：Simple 用栅栏同步，带宽接近峰值、每跳约 6 微秒；LL 把 4 字节标志和数据打包，延迟约 1 微秒但只用 25% 到 50% 的带宽；LL128 用 120/128 的打包做到约 95%，但需要 128 字节原子写，平台不支持时 NCCL 会禁用它。这一章是五步闭环的“定位等待”：看每一跳的同步方式付出了什么。
+NCCL 官方文档对此给出了极严厉的警告：除非怀疑某个协议存在 Bug 需要将其排除，否则不建议手动设置 `NCCL_PROTO`；在不支持 `LL128` 的硬件上强行设 `NCCL_PROTO=LL128`，不会立刻报错退出，而是会导致**静默数据损坏**——表现为莫名其妙的训练 loss 震荡或不同节点算出的梯度不一致[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。从底层机理看，当 PCIe 根复合体或主板桥芯片把一次 128 字节写拆分成两条 64 字节事务并发生乱序到达时，接收端轮询线程可能先看到了后 64 字节里更新后的 8 字节标志位，误以为整块 128 字节数据全部落盘，于是立刻把前 64 字节里的陈旧垃圾数据拿去做了浮点规约加法。这种硬件级撕裂既不触发 ECC 也不触发 Xid，极难复现，因此工程上只允许用 `NCCL_PROTO=^LL128` 做排障降级，绝不能反过来在异构集群里强制锁死 `LL128`。
 
 ## 第 5 章 · NVLS、CollNet 与 PAT：把规约交给交换机
 
-环和树都由 GPU 自己做规约，数据要在卡之间来回搬。如果交换机能在转发时直接做加法，数据量和步数都能减少。NCCL 有两类这样的算法：在 NVSwitch 里规约的 NVLS，在网络交换机里规约的 CollNet。本章说明它们的前提、默认行为和局限。
+无论是 Ring 还是 Tree，数据规约（加法）都发生在 GPU 的 SM 里，每份数据不得不在 GPU 之间来回接力。如果把加法逻辑直接塞进交换机芯片——所有卡同时把数据发给交换机，交换机在转发瞬间算完总和再一次组播广播回所有卡——通信流量与跳数就能直接减半。这就是**网内计算**（In-Network Reduction / SHARP）的思路。
 
-### 交换机里做规约
+### 两层交换机卸载与新算法
 
-| 算法 | 起始版本 | 做法 | 硬件前提 |
+| 算法 | 起始版本 | 核心机制 | 硬件前提 |
 |---|---|---|---|
-| CollnetChain、CollnetDirect | 2.14 | 规约卸载给支持 SHARP 的网络交换机；Chain 沿链规约再沿链广播 | 网络交换机支持 SHARP |
-| NVLS | 2.17 | 机内规约卸载给 NVSwitch；跨机继续经 CollNet | 第三代 NVSwitch，Hopper 及以后 |
-| NVLSTree | 2.18 | 机内用 NVLink SHARP，跨机用树 | 同上 |
-| PAT | 2.23 | Parallel Aggregated Trees | 无特殊硬件 |
+| `CollnetChain` / `CollnetDirect` | 2.14 | 将规约卸载给支持 SHARP 的网络交换机；Chain 沿链规约再沿链广播 | 网络交换机支持 NVIDIA SHARP |
+| `NVLS` | 2.17 | 机内规约卸载给 NVSwitch，跨机经 CollNet 走 SHARP 网络交换机 | 第三代 NVSwitch（NVLink4），Hopper 及以上 GPU |
+| `NVLSTree` | 2.18 | 机内用 NVLink SHARP 规约，跨机用树形算法扩散 | 同上 |
+| `PAT` | 2.23 | Parallel Aggregated Trees（并行聚合树） | 无特殊交换机硬件要求 |
 
-NVLS 和 CollNet 主要用来加速 AllReduce，NVLS 也支持 ReduceScatter 和 AllGather[[1]](https://arxiv.org/pdf/2507.04786)。CollNet 借助 NVIDIA SHARP 把规约或部分集合计算卸载给网络交换机，减少数据搬运和延迟[[1]](https://arxiv.org/pdf/2507.04786)；CollNet Chain 把 GPU 排成一条链，沿链规约再沿链广播[[1]](https://arxiv.org/pdf/2507.04786)。NVLS 和 NVLS Tree 都用 NVLink SHARP 做机内规约，跨机时 NVLS 继续经 CollNet 和支持 SHARP 的交换机，NVLS Tree 用树形扩散[[1]](https://arxiv.org/pdf/2507.04786)。PAT 是 2.23 引入的算法[[1]](https://arxiv.org/pdf/2507.04786)。表中的起始版本来自 NCCL_ALGO 的说明[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
+`NVLS` 与 `CollNet` 主要用于加速 `AllReduce`，其中 `NVLS` 还支持 `ReduceScatter` 与 `AllGather`[[1]](https://arxiv.org/pdf/2507.04786)（各算法版本下界见 `NCCL_ALGO` 文档[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)）。在 Hopper 架构上，第三代 NVSwitch 引入硬件组播与网内规约（NVLink SHARP），NVIDIA 公布的实测收益最高可达 **2 倍吞吐提升**，并显著压低中小消息的集合通信延迟[[4]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
 
 ![NVLS 与 CollNet：把规约交给交换机](assets/18-nccl/fig-06.svg)
 
-### NVLS 的前提和默认行为
+### 为什么 H100 上 NVLS 会悄悄失效
 
-NVLink SHARP 要求第三代 NVSwitch（NVLink4）和 Hopper 及以后的 GPU，它让 ncclAllReduce 这样的集合通信卸载到 NVSwitch 上完成[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。Hopper 一代的 NVSwitch 用组播和网内规约加速集合通信[[4]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)，NVIDIA 给出的收益是最多 2 倍吞吐，并显著降低小块集合通信的延迟[[4]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
-
-NCCL_NVLS_ENABLE 的默认值是 2：系统不支持时不报错，但资源分配失败时报错[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。默认值下还有一个容易忽略的行为：同一张卡上有多个 rank 时，NVLS 会被静默关闭[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。所以在 H100 机器上看到 all-reduce 没有达到预期，要先用日志确认 NVLS 是否真的启用。按论文的支持表，NVLS 只支持 Simple 协议[[1]](https://arxiv.org/pdf/2507.04786)。
-
-按五步闭环使用 NVLS 和 CollNet：
-
-- **定天花板**：交换机规约能省掉的数据搬运。
-- **测实际**：nccl-tests 分别在 NVLS 开和关时测。
-- **定位等待**：日志里有没有选中 NVLS 或 CollNet，没选中的原因。
-- **消除或隐藏**：满足硬件和配置前提，避免同卡多 rank。
-- **复测**：看 busbw 和小消息延迟两头。
-
-一个常见的误区是认为 H100 机器自动用上了 NVLS。现象是升级驱动和 NCCL 后，all-reduce 性能没有变化。原因是 Fabric Manager 没配好、资源不足，或作业在同一张卡上起了多个 rank，NVLS 在默认设置下被静默关闭。改法是用 NCCL_DEBUG=INFO 看初始化日志里 NVLS 的状态，再检查 Fabric Manager 和每张卡上的 rank 数（GPU-13）。
-
-> 🔑 **本章要点**：NVLS 在 NVSwitch 里规约，CollNet 在支持 SHARP 的网络交换机里规约，主要加速 AllReduce；Hopper 的 NVSwitch 组播加规约最多带来 2 倍吞吐。NVLS 需要第三代 NVSwitch，默认设置下不可用时不报错，同卡多 rank 时会被静默关闭。这一章是五步闭环的“消除或隐藏”：让交换机分担规约。
+很多团队升级到 H100 节点和最新 NCCL 后，以为 NVLS 已经自动跑起来了，实测 `all_reduce_perf` 却停留在老水平。问题往往藏在 `NCCL_NVLS_ENABLE` 的默认策略里：其默认值为 `2`，含义是"系统不支持时不报错，仅当支持但资源分配失败时才报错"[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。更隐蔽的一条规则是：**一旦同一张物理 GPU 上起了多个 rank，NCCL 会在默认设置下静默关闭 NVLS**[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。此外，据分析论文汇总，NVLS 目前仅支持 `Simple` 协议[[1]](https://arxiv.org/pdf/2507.04786)。因此上线 H100 节点时，不要凭空假设 NVLS 已开启，务必打开 `NCCL_DEBUG=INFO` 检查初始化日志里是否真正分配了 NVLS 通道，并同步排查 Fabric Manager 状态与单卡 rank 数（参见 GPU-13）。
 
 ## 第 6 章 · 分桶重叠：把梯度通信藏进反向计算
 
-数据并行每一步都要对全部梯度做 all-reduce。如果等反向全部算完再通信，通信时间就全部暴露在步时间里。DDP 把梯度分成若干个桶，一个桶的梯度算完就开始通信，和后面层的反向计算重叠。本章说明分桶怎样工作、桶的大小怎样取舍，并用一个算例说明能藏住多少。
+前面五章把单次 AllReduce 压到了硬件极限，但在数据并行训练里，比"通信更快"更狠的一招是**让通信从关键路径消失**——趁 GPU 还在算前面层的反向传播时，把已经算完的后面层梯度同步送进网卡做 AllReduce。
 
-### DDP 怎样分桶
+### DDP 逆序分桶与物理边界
 
-DDP 把参数分进多个桶，每个桶的梯度规约可以和反向计算重叠[[6]](https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html)；bucket_cap_mb 控制桶的大小，不指定时默认 25 MiB[[6]](https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html)。分桶的顺序按 model.parameters() 的逆序[[7]](https://arxiv.org/pdf/2006.15704)，因为层通常按前向的调用顺序注册，逆序大致就是反向算出梯度的顺序。DDP 的论文指出桶大小是关键的权衡[[7]](https://arxiv.org/pdf/2006.15704)：桶太小，通信次数多，每次都要付启动延迟（第 2 章）；桶太大，每个桶要等更多梯度才能开始，重叠的机会少。论文报告，配置得当时 DDP 在 256 张卡上接近线性扩展[[7]](https://arxiv.org/pdf/2006.15704)。
+PyTorch DDP（`DistributedDataParallel`）把所有模型参数切分成若干个固定容量上限的**梯度桶（Bucket）**，由 `bucket_cap_mb` 控制，默认值为 **25 MiB**[[6]](https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html)。分桶时特意按 `model.parameters()` 的**逆序**装桶[[7]](https://arxiv.org/pdf/2006.15704)：因为模块通常按前向顺序注册，逆序正好贴合反向传播逐层吐出梯度的先后次序。每当一个桶内全部参数的梯度就绪，DDP 立刻在独立通信流上触发该桶的 AllReduce，与其余层的反向矩阵乘并行推进。
+
+桶大小是一个经典的双边权衡[[7]](https://arxiv.org/pdf/2006.15704)：
+
+- **桶太大**：必须苦等大量层算完才能攒满第一桶、启动第一次通信，开头空闲太长，末尾最后一个桶又太大，露出一条长尾巴。
+- **桶太小**：通信被剁得支离破碎，每个小桶都要单独付一次集合通信启动延迟 $`\alpha`$，甚至落进第 2 章里 `busbw` 只有两成的小消息低效区，步时间反而越调越慢。
+
+在理想资源不争抢的流水线模型下，设反向总计算时间为 $`T_{\text{comp}}`$、梯度总通信时间为 $`T_{\text{comm}}`$、均匀分为 $`B`$ 个桶，总步时间严格受物理上下界约束：
+
+$$T_{\text{total}} = \max(T_{\text{comp}}, T_{\text{comm}}) + \frac{\min(T_{\text{comp}}, T_{\text{comm}})}{B}$$
+
+显然有 $`\max(T_{\text{comp}}, T_{\text{comm}}) \le T_{\text{total}} \le T_{\text{comp}} + T_{\text{comm}}`$——无论切多少个桶，总时间都不可能短于计算与通信二者的较大值。配置得当时，DDP 在 256 张卡上即可做到接近线性扩展[[7]](https://arxiv.org/pdf/2006.15704)。
 
 ![分桶重叠：160 ms 反向 + 80 ms 通信，8 个桶后步时间 170 ms](assets/18-nccl/fig-07.svg)
 
-### 算例：能藏住多少
+### 算例：8 个桶藏住 87.5% 的通信
 
-假设一步的反向计算 160 ms，梯度 all-reduce 一共 80 ms，分成 8 个桶。每个桶对应 20 ms 的反向计算和 10 ms 的通信。第一个桶在第 20 ms 算完，通信到第 30 ms，此时第二个桶还在算；每个桶的通信都能在下一个桶算完之前结束，只有最后一个桶的 10 ms 通信留在反向之后。所以步时间是 170 ms，不重叠是 240 ms，通信的 87.5% 被藏住。这个结论有两个前提：每个桶的通信比每个桶的计算短，通信和计算不争抢资源。通信比计算长时，桶会排队，暴露的时间等于总通信减去能重叠的部分。
+设某模型一步反向计算耗时 `160 ms`（32 层 × 5 ms），梯度 AllReduce 总计 `80 ms`。如果不做重叠，串行总耗时为 `240 ms`。运行配套模拟器 [../18-nccl/sim_overlap.py](../18-nccl/sim_overlap.py) 对比不同桶数下的隐藏比例：
 
-仓库的 sim_overlap.py 在这里有误：它把 --comm-time-ms 当成每个桶的通信时间，8 个桶就成了 640 ms 的通信，同时又把“最佳重叠”算成计算加一个桶的通信，得出 240 ms，比通信本身还短；bucket-sweep 和 example 两个子命令的总时间固定不变，加速比却随桶数增长。第 10 章列为练习。
+```bash
+$ python3 sim_overlap.py example
+Example: DDP training with gradient bucketing (GPU-18 Chapter 6)
+(32 layers × 5.0 ms = 160.0 ms backward compute, 80.0 ms total all-reduce)
 
-按五步闭环做重叠：
+Scenario           Total (ms)   Exposed (ms)   Comm hidden %    Speedup
+------------------------------------------------------------------------
+Buckets=1               240.0           80.0            0.0%      1.00x
+Buckets=4               180.0           20.0           75.0%      1.33x
+Buckets=8               170.0           10.0           87.5%      1.41x
+Buckets=16              165.0            5.0           93.8%      1.45x
+Buckets=32              162.5            2.5           96.9%      1.48x
+```
 
-- **定天花板**：步时间的下限是反向计算加最后一个桶的通信。
-- **测实际**：nsys 时间线上看通信核和计算核是否并行（GPU-14）。
-- **定位等待**：通信集中在反向结束后，说明桶太大或顺序不对。
-- **消除或隐藏**：调 bucket_cap_mb，确认参数注册顺序和反向顺序一致。
-- **复测**：步时间和时间线一起看。
+切 8 个桶时，每桶对应 20 ms 计算与 10 ms 通信：第 1 桶在第 20 ms 算完立刻通信、第 30 ms 结束，完全藏在第 2 桶的计算窗口内；一路推进下去，只有最后一个桶的 **10 ms** 暴露在反向结束之后，总步时间从 240 ms 降至 **170 ms**，**87.5%** 的通信被隐藏，带来 **1.41x** 加速。
 
-一个常见的误区是把桶调得越小越好。现象是桶从 25 MiB 调到很小后，步时间反而变长。原因是每个桶都要付一次集合通信的启动延迟，桶太多时延迟累加，消息又小到落在 busbw 很低的区间。改法是在几个桶大小上实测步时间，取最优，并观察时间线。
-
-> 🔑 **本章要点**：DDP 按参数逆序分桶，默认 25 MiB，一个桶的梯度算完就开始 all-reduce。算例里 160 ms 反向、80 ms 通信、8 个桶，步时间从 240 ms 降到 170 ms，通信藏住 87.5%。桶太小付延迟，太大少重叠，要实测。这一章是五步闭环的“消除或隐藏”：把通信藏进计算。
+生产模型里让分桶重叠失效的常见原因通常有三个：第一，模型在 `forward` 中动态跳过某些子模块，或层注册顺序与实际执行顺序倒置，导致第一批算完的梯度散落在靠后的桶里，前几个桶迟迟凑不齐、整个反向前半段完全没有通信发出（PyTorch DDP 会在首轮迭代后尝试按实际梯度就绪顺序重建桶来缓解）；第二，把 `bucket_cap_mb` 调得过小（例如 1–2 MiB），虽然理论上尾巴变短，但每个小桶落入第 2 章的延迟主导区，累加的启动开销反超省下的尾巴时间；第三，反向计算与通信争抢同一批 SM 或显存带宽，导致两者并行时各自拉长。因此调优分桶必须打开 `nsys` 时间线（GPU-14），亲眼确认第一个 `ncclKernel_AllReduce` 是否紧跟最后几层反向结束就立刻起跑，且最后一个通信核超出反向尾部的暴露时间足够窄。
 
 ## 第 7 章 · 规模变大以后：延迟成为主角
 
-8 卡时，一次 all-reduce 的步数不多，带宽是主要矛盾。卡数增加到几百、几千，环的步数线性增长，跨机网络的延迟也变大，小消息的集合通信被延迟主导。本章说明规模对集合通信的影响，以及公开的大规模训练怎样应对。
+单机 8 卡跑通之后，很多团队会按固定带宽做除法去估算千卡训练的通信耗时，结果扩规模后步时间大幅超出预期。根本原因在于**规模扩大把矛盾从带宽项彻底扭转成了延迟项与控制开销**。
 
-### 环在大规模上的问题
-
-环的延迟随卡数线性增长，NVIDIA 的博客指出这让它难以扩展到几百张卡以上[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)。在固定消息大小下，卡数越多，每张卡分到的块越小，延迟项的占比越大。仓库的测试在 1 MB、链路 50 GB/s、每步延迟 1 微秒的设置下给出 2、4、8、16 卡的环 algbw 分别是 45.6、28.0、20.7、15.1 GB/s。真实的跨机延迟更高：Llama 3 论文提到，最外层的流水并行和数据并行要经过多跳网络，延迟可达数十微秒[[11]](https://arxiv.org/pdf/2407.21783)。
-
-应对的办法有三类。第一类是换算法：分层的二维环[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)，以及对数延迟的双二叉树（第 3 章）。第二类是减少跨机的通信量：把通信量大的并行维度放在机内（GPU-21），跨机只留数据并行和流水并行。第三类是改通信库本身。
+当消息总大小 $`S`$ 固定而卡数 $`n`$ 增加时，Ring 算法下每张卡切到的块大小 $`S/n`$ 越来越细，步数 $`2(n-1)`$ 却一路线性攀升。在 `test_collective.py` 的规模测试中（固定 1 MB、跨机 50 GB/s、每跳 1 µs），2、4、8、16 卡的 Ring `algbw` 依次从 45.6 GB/s 跌落到 28.0、20.7、15.1 GB/s。真实万卡集群的物理跨机延迟远不止 1 µs——Llama 3 论文记录，最外层的流水并行（PP）与数据并行（DP）跨越交换机多跳后，单跳网络延迟可达**数十微秒**[[11]](https://arxiv.org/pdf/2407.21783)。
 
 ![固定 1 MB：卡数越多，环的 algbw 越低](assets/18-nccl/fig-08.svg)
 
-### Llama 3 的做法
+跨过数百卡门槛后，单纯调几个 NCCL 环境变量已经救不了场，必须从三层同时发力：
 
-Llama 3 的集合通信库叫 NCCLX，是 NCCL 的一个分支[[11]](https://arxiv.org/pdf/2407.21783)。论文指出，原版 NCCL 在 FSDP 的 all-gather、reduce-scatter 和流水并行的点对点通信中，需要把数据分块、分阶段拷贝，带来大量小的控制消息、额外的内存拷贝和额外的 GPU 周期。他们按网络延迟调整了分块和数据传输的方式[[11]](https://arxiv.org/pdf/2407.21783)，并让小的控制消息以更高的优先级在网络中传输[[11]](https://arxiv.org/pdf/2407.21783)，避免在深缓冲的核心交换机里被队头阻塞。
-
-这说明规模变大以后，集合通信的瓶颈从链路带宽转向延迟和控制开销，而这些和网络（GPU-17）、并行切分（GPU-21）、通信库的实现都相关，单靠调 NCCL 的环境变量解决不了。
-
-按五步闭环看大规模通信：
-
-- **定天花板**：跨机带宽和跨机延迟，后者在大集群里可达数十微秒。
-- **测实际**：在目标规模上跑 nccl-tests，重点看中小消息。
-- **定位等待**：延迟主导还是带宽主导；控制消息有没有被阻塞。
-- **消除或隐藏**：换算法、调并行切分、和计算重叠。
-- **复测**：每次扩规模都重新测。
-
-一个常见的误区是按小规模的 nccl-tests 结果推算大规模的通信时间。现象是从几十卡扩到上千卡，通信时间的增长远超按带宽算的预期。原因是步数和跨机延迟都随规模增长，小规模测试里看不到。改法是在目标规模或接近的规模上测，并把延迟项单独列出来估算。
-
-> 🔑 **本章要点**：规模变大后，环的步数线性增长，大集群的跨机延迟可达数十微秒，中小消息的集合通信被延迟主导。应对办法是换算法、把大通信量的并行维度留在机内、改进通信库；Llama 3 的 NCCLX 按网络延迟调了分块，并给控制消息更高优先级。这一章是五步闭环的“定位等待”：分清延迟和带宽。
+1. **算法换轨**：从线性步数的 Ring 切向对数步数的双二叉树、二维分层环或网内规约[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)。
+2. **并行拓扑对齐**：把通信频率最高的张量并行压在单机 8 卡 NVLink 内，只把粒度粗、可重叠的 DP 与 PP 放到跨机网络上（详见 GPU-21）。
+3. **通信库深度定制**：Meta 在 Llama 3 训练中维护了自己的 NCCL 分支 **NCCLX**[[11]](https://arxiv.org/pdf/2407.21783)。论文指出，原版 NCCL 在 FSDP 的 all-gather/reduce-scatter 以及 PP 点对点传输中，分块与多阶段拷贝会产生大量细小控制报文、额外显存拷贝和 SM 周期消耗；NCCLX 针对真实多跳网络延迟重写了分块与传输流水线，并在网络 QoS 层为**小控制消息赋予更高优先级**，彻底避免关键握手报文在深缓冲核心交换机里被大象流队头阻塞[[11]](https://arxiv.org/pdf/2407.21783)。
 
 ## 第 8 章 · 挂死排查：从超时日志找到卡住的 rank
 
-集合通信要求所有 rank 都参与。只要有一个 rank 没有调用、调用顺序不同、或者进程挂了，其他 rank 就会一直等。表面上看是整个作业卡住，最后以超时崩溃收场。本章说明超时机制，以及按症状选用的排查工具。
+分布式集合通信是一场全员到齐才发车的接力赛。只要上千个 rank 里有一个没进调用、进调用的顺序跟别人反了、或者底层某张网卡掉线卡死，其余全部 rank 就会在同步点死等，直到触发 watchdog 超时整作业崩溃。
 
-### 超时之后发生什么
+### 超时机制与按症状选工具
 
-PyTorch 进程组的 timeout 对 NCCL 默认是 10 分钟，对其他后端是 30 分钟[[8]](https://docs.pytorch.org/docs/main/distributed.html)。超过这个时间，集合通信会被异步中止，进程随之崩溃[[8]](https://docs.pytorch.org/docs/main/distributed.html)；这样做是因为 CUDA 执行是异步的，出错之后继续运行用户代码已不安全。NCCL 本身提供 ncclCommGetAsyncError 和 ncclCommAbort 两个接口，让应用检测并处理通信错误[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)。在 Llama 3 训练的中断统计里，NCCL watchdog 超时有 7 次，占 1.7%，原因归为未知[[11]](https://arxiv.org/pdf/2407.21783)，说明超时往往只是表象，根因要另外查。
+PyTorch 分布式进程组对 NCCL 后端的默认超时时间是 **10 分钟**（其他后端 30 分钟）[[8]](https://docs.pytorch.org/docs/main/distributed.html)。一旦越线，watchdog 会触发异步中止并拉垮进程（底层对应 NCCL 的 `ncclCommGetAsyncError` 与 `ncclCommAbort`[[5]](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/)），因为异步 CUDA 流出错后继续跑用户代码会污染状态。在 Llama 3 的大规模训练故障统计中，NCCL watchdog 超时出现 7 次（占总中断的 1.7%），归因标记为"未知"[[11]](https://arxiv.org/pdf/2407.21783)——这说明超时本身永远只是症状，绝不是根因。
+
+遇到超时切忌盲目调大 timeout：如果是代码分支不一致漏调了一次 `all_reduce`，把超时从 10 分钟拉到 2 小时只会白烧几百张卡的空转机时。正确做法是保持合理超时，按卡死发生的阶段选用对应探针：
+
+| 症状阶段 | 首选工具 | 核查焦点 |
+|---|---|---|
+| 初始化卡住 | `NCCL_DEBUG=INFO` + `NCCL_DEBUG_SUBSYS=INIT,BOOTSTRAP,NET` | Bootstrap 建连、选中的网卡、各 rank 握手是否齐备[[12]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/logging.html) |
+| 运行中活锁/卡死 | **NCCL RAS**（2.24+，本机默认监听 `28028` 端口，`ncclras` 客户端查询） | 作业运行期实时揪出无响应进程与异常通信组[[10]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html) |
+| 超时崩溃后验尸 | **PyTorch Flight Recorder**（环形缓冲 + 超时自动转储 + `fr_trace.py` 汇总） | 对比全员最后完成与正在等待的集合通信序号，定位停在 $`N-1`$ 步的罪魁 rank[[9]](https://docs.pytorch.org/tutorials/unstable/flight_recorder_tutorial.html) |
+| 传输层报错 | `NCCL_DEBUG_SUBSYS=NET` | 网卡选择、建链握手、RDMA/Socket 报错详情 |
 
 ![挂死排查：按症状选工具，找到落后的那个 rank](assets/18-nccl/fig-09.svg)
 
-### 按症状选工具
+开启 PyTorch Flight Recorder 几乎零开销，强烈建议列为生产训练作业的默认模板：
 
-| 症状 | 先用什么 | 看什么 |
-|---|---|---|
-| 初始化卡住 | NCCL_DEBUG=INFO，NCCL_DEBUG_SUBSYS=INIT,BOOTSTRAP,NET | bootstrap 连接、网卡选择、rank 同步 |
-| 运行中卡住 | NCCL RAS：ncclras 客户端 | 哪些进程无响应 |
-| 超时崩溃 | PyTorch Flight Recorder：TORCH_NCCL_TRACE_BUFFER_SIZE、TORCH_NCCL_DUMP_ON_TIMEOUT | 各 rank 最后完成和卡住的集合通信 |
-| 网络错误 | NCCL_DEBUG_SUBSYS=NET | 选中的网卡、建连消息、传输层报错 |
+```bash
+# 1. 生产作业默认开启 Flight Recorder（每 rank 环形缓冲默认 2000 条记录，超时自动 dump）
+export TORCH_NCCL_TRACE_BUFFER_SIZE=2000
+export TORCH_NCCL_DUMP_ON_TIMEOUT=1
+export TORCH_NCCL_DEBUG_INFO_TEMP_FILE=/var/log/nccl_trace/dump_
 
-初始化阶段卡住，NCCL 文档建议打开 INFO 日志并只看 INIT、BOOTSTRAP 和 NET 子系统，检查 bootstrap 连接、网卡选择和 rank 同步[[12]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/logging.html)。运行中卡住，NCCL 从 2.24 起提供 RAS 子系统，可以在作业运行时查询健康状态[[10]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html)，帮助找出无响应的进程等异常[[10]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html)；它在本机监听 28028 端口[[10]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html)，用 ncclras 客户端连接即可查询当前作业状态[[10]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html)。
+# 2. 作业超时崩溃后，汇总所有 rank 的转储文件，直接列出落后的 rank 与卡住的调用栈
+python3 -m torch.distributed.flight_recorder.fr_trace /var/log/nccl_trace/
 
-PyTorch 的 Flight Recorder 在每个 rank 上用环形缓冲记录最近的集合通信。设置 TORCH_NCCL_TRACE_BUFFER_SIZE 为正数就开始记录[[9]](https://docs.pytorch.org/tutorials/unstable/flight_recorder_tutorial.html)，默认值是 2000[[9]](https://docs.pytorch.org/tutorials/unstable/flight_recorder_tutorial.html)；配合 TORCH_NCCL_DUMP_ON_TIMEOUT[[9]](https://docs.pytorch.org/tutorials/unstable/flight_recorder_tutorial.html)，超时时把记录转储到文件，再用 fr_trace.py 汇总分析[[9]](https://docs.pytorch.org/tutorials/unstable/flight_recorder_tutorial.html)。看的是每个 rank 最后完成的是哪一次集合通信、卡在哪一次：大多数 rank 卡在第 N 次而某个 rank 停在第 N−1 次，问题就在这个 rank 上。
+# 3. 若作业尚在挂死中（NCCL 2.24+），直接用 ncclras 探测本机 28028 端口查看卡死状态
+ncclras -p 28028
+```
 
-按五步闭环排查挂死：
+拿到 `fr_trace` 汇总表后，如果绝大多数 rank 都卡在第 $`N`$ 次集合通信，唯独某个 rank 停在第 $`N-1`$ 次（或压根没发起第 $`N`$ 次），立刻就能把它揪出来——接着检查该 rank 的 Python 调用栈（代码条件分支错位）或它所在节点的硬件/网卡健康度（回到 GPU-16、GPU-17 与 GPU-20）。
 
-- **定天花板**：正常时每次集合通信的耗时。
-- **测实际**：超时日志、Flight Recorder 转储、RAS 状态。
-- **定位等待**：哪个 rank 落后，卡在哪一次调用。
-- **消除或隐藏**：修代码里的调用顺序或条件分支，处理硬件和网络故障（GPU-16、GPU-17、GPU-20）。
-- **复测**：在同样的规模上跑到出问题的那一步之后。
-
-一个常见的误区是遇到超时就把 timeout 调大。现象是作业不再崩溃，而是卡住更久，最后还是失败。原因是挂死的根因多数是某个 rank 没有调用或调用顺序不一致，等多久都等不到。改法是保持合理的 timeout，打开 Flight Recorder，超时时拿到各 rank 的调用记录再查。
-
-> 🔑 **本章要点**：NCCL 集合通信在 PyTorch 里默认 10 分钟超时，之后异步中止并崩溃。初始化卡住看 INIT、BOOTSTRAP、NET 日志，运行中卡住用 NCCL RAS 找无响应进程，超时用 Flight Recorder 对比各 rank 最后的调用。这一章是五步闭环的“定位等待”：找出落后的那个 rank。
+按挂死发生的阶段还可以快速区分三类典型故障签名：如果作业连第一步计算都没进、卡在 `init_process_group` 或第一次通信建环，八成是带外控制面网络（OOB Bootstrap）选错了网卡（如误选了 Docker 虚拟网桥或不可达私网口），打开 `NCCL_DEBUG_SUBSYS=INIT,BOOTSTRAP,NET` 并显式用 `NCCL_SOCKET_IFNAME` 绑定管理网卡即可秒解；如果训练稳定跑了几百步后突然在某一次 `all_reduce` 停住、且 Flight Recorder 显示所有 rank 都已经进入第 $`N`$ 次调用却无一返回，则重点转向底层物理通道（某条 IB/RoCE 链路闪断、PFC 死锁或某张 GPU 触发 Xid 74/79 掉线）；如果只有一个 rank 根本没进第 $`N`$ 次调用，则基本可锁定为应用层控制流不对称（例如某张卡的数据集提前读到 EOF、早停条件各卡不一致，或在条件判断里漏包了同步操作）。
 
 ## 第 9 章 · 环境变量：先看清再改
 
-NCCL 有上百个环境变量，大多数时候不需要碰。调参的顺序应该是先看日志、确认 NCCL 选了什么，再用 nccl-tests 定位问题出在哪一层，最后只改和这一层相关的变量。本章列出最常用的几个，并说明怎样看 NCCL 的选择。
+NCCL 暴露了上百个环境变量，互联网上流传着各种"提速万能配方"。直接照抄别人的配置极其危险：环境变量的行为强依赖于集群拓扑、网卡类型和 NCCL 版本，盲目照搬轻则性能倒退，重则报错甚至静默算错。
 
-### 先看 NCCL 选了什么
+调参必须守住两条铁律：**先看清 NCCL 默认选了什么，再一次只改一个变量**。不设置 `NCCL_DEBUG_SUBSYS` 时，`NCCL_DEBUG=INFO` 默认只打印 `INIT,BOOTSTRAP,ENV`[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。做性能诊断时加上 `TUNING`（输出每个消息区间选中的算法、协议、通道数与线程数[[12]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/logging.html)），看拓扑加 `GRAPH`，查跨机网卡加 `NET`：
 
-NCCL_DEBUG_SUBSYS 可以把 INFO 日志按子系统过滤，不设置时只输出 INIT、BOOTSTRAP 和 ENV[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。排查性能时打开 TUNING 子系统，日志会列出选中的算法（Ring、Tree 等）、协议（Simple、LL、LL128）以及通道和线程的配置[[12]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/logging.html)；看拓扑时打开 GRAPH，看网络时打开 NET。先看清这些，再判断默认选择是否合理。
-
-| 变量 | 作用 | 什么时候改 |
+| 环境变量 | 作用 | 谨慎修改边界 |
 |---|---|---|
-| NCCL_DEBUG、NCCL_DEBUG_SUBSYS | 日志级别和子系统；SUBSYS 默认 INIT,BOOTSTRAP,ENV | 任何排查的第一步 |
-| NCCL_ALGO | 限定可用的算法 | 确认 NCCL 选错算法后，按集合操作限定 |
-| NCCL_PROTO | 限定可用的协议 | 只在怀疑某个协议有缺陷时排除它 |
-| NCCL_MIN_NCHANNELS、NCCL_MAX_NCHANNELS | 通道数，上限 64 | 通道太少用不满带宽时 |
-| NCCL_NVLS_ENABLE | 是否使用 NVLink SHARP，默认 2 | 排查 NVLS 是否生效时 |
+| `NCCL_DEBUG` / `NCCL_DEBUG_SUBSYS` | 日志级别与子系统过滤 | 任何性能分析与排障的第一步 |
+| `NCCL_ALGO` | 限定可用算法（2.24+ 支持按集合操作分别指定） | 2.24 起若未含 `Ring` 且无可用备选会**直接失败**而非静默退回 Ring[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html) |
+| `NCCL_PROTO` | 限定可用协议 | 官方不建议设置；仅在怀疑某协议有缺陷时排除它，严禁盲开 `LL128`[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html) |
+| `NCCL_MIN_NCHANNELS` / `NCCL_MAX_NCHANNELS` | 通信通道数（2.25+ 上限 64，此前为 32[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)） | 确认因通道不足喂不饱带宽时按需调整 |
+| `NCCL_NVLS_ENABLE` | 控制 NVLink SHARP（默认 `2`） | 排查 H100 上 NVLS 是否被静默关闭时核查 |
+
+每改动一个环境变量，都必须在**完整消息大小扫描**和**目标节点规模**上重跑 `nccl-tests` 并核对数值正确性，确认有真实收益后再附带原因写入版本控制的作业模板。
 
 ![环境变量：先看 NCCL 选了什么，再一次改一个](assets/18-nccl/fig-10.svg)
 
-### 改的时候注意什么
-
-NCCL_PROTO 的文档明确不建议用户设置，唯一的例外是怀疑某个协议有缺陷、需要把它关掉；在不支持 LL128 的平台上打开它可能导致数据损坏[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。NCCL_ALGO 从 2.24 起支持按集合操作分别指定，并且没有把 ring 列为可用算法、某个操作又没有其他可用算法时，NCCL 不会再隐式退回 ring，而是直接失败[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。通道数的上限是 64，2.25 之前是 32[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
-
-这些变量会改变 NCCL 按拓扑和消息大小做的选择，所以每改一个都要在几个消息大小和目标规模上重新测，并把设置写进作业模板，而不是留在某个人的终端里。
-
-按五步闭环调参：
-
-- **定天花板**：nccl-tests 在默认设置下的曲线。
-- **测实际**：TUNING、GRAPH、NET 日志。
-- **定位等待**：哪个消息区间偏离上限，那里选了什么。
-- **消除或隐藏**：一次只改一个变量。
-- **复测**：全部消息大小和目标规模，并核对数值正确性。
-
-一个常见的误区是从网上复制一组 NCCL 环境变量直接用。现象是在别的集群上有效的设置，到自己的集群上变慢或报错。原因是这些变量依赖拓扑、网卡、NCCL 版本，例如通道上限和 NCCL_ALGO 的语法都随版本变过。改法是从默认设置开始，按日志和 nccl-tests 的结果逐个加。
-
-> 🔑 **本章要点**：调参先看日志：TUNING 子系统列出算法、协议和通道配置。NCCL_PROTO 只用来排除有缺陷的协议；NCCL_ALGO 从 2.24 起不再隐式退回 ring；通道上限 64。一次只改一个变量，在多个消息大小和目标规模上复测。这一章是五步闭环的“复测”：每改一处都回到同样的测量。
-
 ## 第 10 章 · 上线前核对清单与自测
 
-前九章沿着一次集合通信的三层选择处理 W_comm：第 1 章分出算法、协议、传输三层，第 2 章用 alpha-beta 模型定上限，第 3 章比较 Ring 和 Tree，第 4 章比较三种协议，第 5 章讲交换机里的规约，第 6 章讲分桶重叠，第 7 章讲规模变大以后的延迟，第 8 章讲挂死排查，第 9 章讲环境变量。本章把它们压成一张核对清单，再配上代码练习和自测题。
+前九章按三层选择、上限模型、分桶重叠与排障工具链完整梳理了 NCCL 的性能与稳定性边界。上线前逐条核对下表，并用配套模拟器把核心公式跑通。
 
-### 📌 核对清单
+### 核对清单
 
-| 检查项 | 怎样查 | 通过的标志 |
+| 检查项 | 查验手段 | 放行标志 |
 |---|---|---|
-| 有 busbw 基线 | nccl-tests 从小到大扫消息大小（第 2 章） | 大消息 busbw 接近链路单向带宽 |
-| 知道 NCCL 选了什么 | NCCL_DEBUG_SUBSYS=TUNING（第 9 章） | 各消息区间的算法和协议有记录 |
-| 规模对应的算法 | 在目标规模上测（第 3、7 章） | 小消息延迟没有随规模失控 |
-| 协议没有被误设 | 检查 NCCL_PROTO（第 4 章） | 未设置，或只排除了有缺陷的协议 |
-| NVLS 是否生效 | 初始化日志（第 5 章） | H100 机器上 NVLS 已启用 |
-| 通信藏进反向 | nsys 时间线；bucket_cap_mb（第 6 章） | 反向结束后只剩最后一个桶的通信 |
-| 挂死可排查 | Flight Recorder、RAS 已打开（第 8 章） | 超时能拿到各 rank 的调用记录 |
-| 环境变量有据 | 作业模板里逐条注明原因（第 9 章） | 没有来历不明的设置 |
+| `busbw` 全区间基线 | `nccl-tests` 扫全消息大小（第 2 章） | 大消息 `busbw` 贴近链路单向带宽，小消息延迟合理 |
+| 摸清默认选择 | `NCCL_DEBUG=INFO` + `NCCL_DEBUG_SUBSYS=TUNING`（第 9 章） | 各消息区间选中的算法、协议与通道数已归档 |
+| 目标规模延迟验证 | 在生产节点规模上实测中小消息（第 3、7 章） | 延迟未随规模线性失控，未误锁单机 Ring |
+| 协议未被错误硬编码 | 审计作业模板中的 `NCCL_PROTO`（第 4 章） | 保持默认，或仅用于排除已确认有缺陷的协议 |
+| NVLS 真正生效 | 检查 H100 节点初始化日志（第 5 章） | NVLS 通道成功启用，无同卡多 rank 静默回退 |
+| 梯度通信藏进反向 | `nsys` 时间线 + `bucket_cap_mb` 调优（第 6 章） | 反向结束后仅暴露最后一个桶的通信尾巴 |
+| 挂死可一键验尸 | 默认开启 Flight Recorder 与 NCCL RAS（第 8 章） | 超时自动转储各 rank 调用序号，支持实时 `ncclras` 探测 |
+| 环境变量有据可查 | 版本化管理作业模板（第 9 章） | 每条覆盖项均注明收益证据与适用版本 |
 
 ### 代码练习
 
-zero-to-gpu/18-nccl/ 下有 sim_collective.py、sim_overlap.py 和 test_collective.py，只需 Python 标准库。主编在系统自带的 Python 3.9.6 上运行，6 条测试全部通过。有几处问题适合当作找错练习：
+进入 [../18-nccl/](../18-nccl/)，所有模拟器和 9 组单元测试仅需 Python 3.9+ 标准库即可直接运行：
 
-- README 的期望输出写 8 卡 1 MB Simple 的时间 0.022 ms、algbw 47.33、busbw 787.50 GB/s（标为理论最大值）、效率 6.0%；实际运行是 0.018 ms、58.00、101.51 GB/s、22.6%。787.50 是 450 × 14/8，busbw 不会超过链路带宽，这个数没有意义。
-- README 写协议效率 Simple 约 50%、LL 和 LL128 约 95%；代码按 LL 50%、LL128 120/128 建模，和论文给出的 Simple 接近峰值、LL 25% 到 50%、LL128 约 95% 一致（第 4 章），README 错了。
-- sim_overlap.py 把 --comm-time-ms 当成每个桶的通信时间，timeline 子命令里 8 个桶成了 640 ms 的通信，最佳重叠却只有 240 ms；bucket-sweep 的总时间在 1 到 24 个桶时都是 210 ms，加速比却从 1.00 涨到 6.48；example 的总时间都是 240 ms，加速比涨到 11.33。按第 6 章的算例，160 ms 计算、80 ms 通信、8 个桶时应是 170 ms。
-- test_collective.py 的测试只检查数值落在宽松的区间，例如小消息时打印的“Ring 0.01ms vs Tree 0.01ms”也算通过，不能证明模型正确。
+```bash
+cd 18-nccl
+# 1. 运行全部 9 组单元测试（验证 nccl-tests 公式、Ring/Tree 交界、协议折扣与重叠物理边界）
+python3 test_collective.py
+
+# 2. 对比 8 卡 1 MB 在 NVLink (450 GB/s) 与跨机 400G (50 GB/s) 下的算法与协议
+python3 sim_collective.py compare --num-ranks 8 --msg-bytes 1048576 --link-bw 450
+python3 sim_collective.py ring --num-ranks 8 --msg-bytes 1048576 --link-bw 50
+
+# 3. 扫 1 KB 到 1 GB 消息曲线，观察延迟主导区到带宽主导区的拐点
+python3 sim_collective.py ring --msg-range --num-ranks 8 --protocol LL128 --link-bw 450
+
+# 4. 运行 DDP 分桶重叠算例与桶数扫描（验证 160 ms + 80 ms / 8 桶 = 170 ms）
+python3 sim_overlap.py example
+python3 sim_overlap.py bucket-sweep --num-layers 32
+```
+
+推荐动手做三个扩展验证：
+
+1. **寻找规模拐点**：运行 `sim_collective.py compare --num-ranks N --msg-bytes 10485760 --link-bw 50`，把 `N` 从 `8` 依次拉到 `64`、`256`、`1024`，观察固定 10 MB 消息时 Ring 是在哪一规模被 Tree 反超的。
+2. **验证协议代价翻转**：对比 `--msg-bytes 1048576`（1 MB）与 `--msg-bytes 268435456`（256 MB）下 `Simple`、`LL`、`LL128` 的耗时排名，验证小消息 `LL` 最快、大消息 `LL` 耗时翻倍的物理拐点。
+3. **验证通信主导时的重叠边界**：用 `sim_overlap.py timeline --num-layers 32 --compute-time-ms 2.0 --comm-time-ms 160.0 --num-buckets 8`（计算 64 ms < 通信 160 ms），观察此时总时间如何受限于 $`T_{\text{comm}} + T_{\text{comp}}/B`$，以及为什么光靠调大桶数无法把总时间压到 160 ms 以下。
 
 ### 自测题
 
-1. NCCL 对一次集合通信做哪三层选择？各决定什么？
-2. 8 卡 H100 的 all-reduce，busbw 和 algbw 的上限各是多少？为什么 1 MB 时 busbw 远低于上限？
-3. 为什么环的延迟随卡数线性增长？双二叉树怎样同时做到满带宽和对数延迟？
-4. LL 和 LL128 怎样省掉内存栅栏？各付出什么代价？LL128 为什么有平台限制？
-5. 160 ms 反向、80 ms 通信分 8 个桶，步时间是多少？桶太小会怎样？
-6. 作业在第 N 次 all-reduce 超时，怎样找出是哪个 rank 出了问题？
+1. NCCL 在一次集合通信中做哪三层选择？每一层分别决定什么？
+2. 8 卡 H100 机内 AllReduce 的 `busbw` 与 `algbw` 物理上限各是多少？为什么 1 MB 时 `busbw` 远低于上限？
+3. 为什么纯 Ring 在数百卡以上会遇到瓶颈？双二叉树依靠哪两条结构不变量同时拿到满带宽与对数延迟？
+4. `LL` 与 `LL128` 如何省去内存栅栏？各自付出多少带宽代价？为什么不能在未知平台上强设 `NCCL_PROTO=LL128`？
+5. 反向计算 160 ms、总梯度通信 80 ms、均分 8 桶时，理想步时间是多少？把桶切得极小为何反而可能拖慢训练？
+6. 千卡作业跑着跑着触发 NCCL 10 分钟超时崩溃，为什么不应直接调大 timeout？用 Flight Recorder 如何锁定罪魁 rank？
 
 ### 下一步
 
-通信库理顺之后，作业要在集群里被调度：GPU 怎样暴露给容器，调度器怎样知道卡和网卡的拓扑，把一个作业的 Pod 放在一起。这些交给 GPU-19（[GPU-19｜集群｜Kubernetes 上的 GPU：设备插件与拓扑感知调度](./19-k8s.md)）。
+硬件、RDMA 网络与集合通信库三层全部就绪之后，进入集群编排层：在多租户的 Kubernetes 集群上，GPU 如何经 Device Plugin 与 DRA 安全暴露给容器，调度器如何把一个分布式作业的所有 Pod 按 Gang Scheduling 与网络拓扑严丝合缝地摆进同一个 leaf 或 pod 里。下一篇 [GPU-19｜集群｜Kubernetes 上的 GPU：设备插件与拓扑感知调度](./19-k8s.md) 展开讲解。
 
 ## 参考文献
 

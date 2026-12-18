@@ -1,297 +1,243 @@
 """Comprehensive tests for PyTorch runtime simulators.
-Tests coverage:
-  - 6 launch bubble timing assertions (eager vs graph vs fusion)
-  - 3 published numbers reproduced (PyTorch docs, NVIDIA blogs, papers)
-  - Physics sanity checks (monotonicity, orders of magnitude, resource conservation)
 
-Published numbers reproduced:
-  [1] PyTorch 2 paper (Ansel et al.): CUDA Graph 2-5x speedup for small kernels
-      https://arxiv.org/abs/2403.00286
-  [2] NVIDIA DevBlog: compilation overhead amortized over iterations
+Tests coverage:
+  - Launch bubble timing assertions (eager vs CUDA Graph vs fusion)
+  - torch.compile HBM memory transfer + launch overhead time accounting
+  - Three-stream pipeline fill/drain overhead and SM utilization
+  - Physics sanity checks (monotonicity, bounds, conservation)
+
+Published references:
+  [1] Ansel et al., "PyTorch 2: Faster Machine Learning Through Dynamic Python
+      Bytecode Transformation and Graph Compilation", ASPLOS 2024
+      https://pytorch.org/assets/pytorch2-2.pdf
+  [2] NVIDIA Technical Blog, "Getting Started with CUDA Graphs" (2019)
       https://developer.nvidia.com/blog/cuda-graphs/
-  [3] H100 SXM nominal bandwidth: 3.35 TB/s (80% effective utilization)
+  [3] NVIDIA CUDA C++ Programming Guide, "Asynchronous Concurrent Execution"
+      https://docs.nvidia.com/cuda/cuda-c-programming-guide/
+  [4] NVIDIA H100 Tensor Core GPU Datasheet (3.35 TB/s nominal HBM3 bandwidth)
       https://www.nvidia.com/en-us/data-center/h100/
 
 Run:
   python3 test_runtime.py
+  pytest test_runtime.py
 """
-import sys
+import math
 import os
+import sys
 
-# Add simulators to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sim_launch import eager_timeline, graph_replay_cost, fused_kernel_time
-from sim_compile import TypicalBlock
-from sim_streams import serial_timeline, parallel_timeline
+from sim_compile import TypicalBlock, hbm_transfer_us, block_time_accounting
+from sim_streams import serial_timeline, parallel_timeline, identify_bottleneck
 
 
-class TestResult:
-    def __init__(self):
-        self.passed = 0
-        self.failed = 0
-        self.tests = []
-
-    def assert_true(self, condition, name):
-        if condition:
-            self.passed += 1
-            self.tests.append((name, True, ""))
-        else:
-            self.failed += 1
-            self.tests.append((name, False, "assertion failed"))
-
-    def assert_near(self, actual, expected, tolerance, name):
-        """Assert actual is within tolerance of expected."""
-        if expected == 0:
-            ok = abs(actual) < tolerance
-        else:
-            rel_err = abs(actual - expected) / abs(expected)
-            ok = rel_err < tolerance
-        if ok:
-            self.passed += 1
-            self.tests.append((name, True, ""))
-        else:
-            self.failed += 1
-            self.tests.append((name, False, f"expected ~{expected:.1f}, got {actual:.1f}"))
-
-    def assert_range(self, actual, min_val, max_val, name):
-        """Assert actual is in [min_val, max_val]."""
-        ok = min_val <= actual <= max_val
-        if ok:
-            self.passed += 1
-            self.tests.append((name, True, ""))
-        else:
-            self.failed += 1
-            self.tests.append((name, False, f"expected in [{min_val}, {max_val}], got {actual}"))
-
-    def report(self):
-        print(f"\n{'='*70}")
-        print(f"Test Results: {self.passed} passed, {self.failed} failed")
-        print(f"{'='*70}")
-        for name, ok, msg in self.tests:
-            status = "✓ PASS" if ok else "✗ FAIL"
-            print(f"{status:8} {name:50} {msg}")
-        print(f"{'='*70}\n")
-        return self.failed == 0
-
-
-# ============================================================================
-# Test Suite
-# ============================================================================
-
-def test_eager_launch_bubbles(tr):
-    """Test 1-3: Eager execution launch bubble calculations."""
-    print("\n--- Test Group 1: Eager Launch Bubbles ---")
-
-    # Small kernels with large launch interval → high bubble ratio
+def test_eager_launch_bubbles():
+    """Small kernels with launch_us > kernel_us suffer high launch bubbles."""
     res = eager_timeline(2000, 1, 5)
-    bubble_pct = res['bubble_pct']
-    wall_clock = res['wall_clock']
+    expected_wall = 2000 * 1 + (2000 - 1) * (5 - 1)  # 9996 us
+    assert math.isclose(res['wall_clock'], expected_wall, rel_tol=1e-6)
+    assert math.isclose(res['compute'], 2000.0, rel_tol=1e-6)
+    assert math.isclose(res['bubbles'], 7996.0, rel_tol=1e-6)
+    assert math.isclose(res['bubble_pct'], 7996.0 / 9996.0 * 100, rel_tol=1e-6)
 
-    tr.assert_range(bubble_pct, 70, 85,
-                    "Test 1: 2000×1us kernels @ 5us launch → 70-85% bubbles")
-
-    # Verify wall clock calculation: compute + bubbles
-    expected_wall = 2000 * 1 + (2000 - 1) * (5 - 1)  # 2000 + 1999*4 = 9996
-    tr.assert_near(wall_clock, expected_wall, 0.01,
-                   "Test 2: Wall clock = compute + bubble time")
-
-    # Launch interval hidden behind compute → very low bubble percentage
-    res = eager_timeline(100, 100, 5)  # large kernels, tiny launch interval
-    tr.assert_range(res['bubble_pct'], 0, 10,
-                    "Test 3: Large kernels (100us) minimize bubbles (<10%)")
+    # Large kernels (kernel_us >> launch_us): subsequent launches hidden behind compute
+    res_large = eager_timeline(100, 100, 5)
+    assert math.isclose(res_large['wall_clock'], 100 * 100 + 5, rel_tol=1e-6)
+    assert res_large['bubble_pct'] < 0.1
 
 
-def test_graph_replay_amortization(tr):
-    """Test 4-6: CUDA Graph recording/replay costs (published: 2-5x speedup)."""
-    print("\n--- Test Group 2: CUDA Graph Amortization ---")
+def test_graph_replay_amortization():
+    """CUDA Graph amortizes recording cost across replays (Ansel et al., ASPLOS 2024; NVIDIA 2019)."""
+    res_100 = graph_replay_cost(2000, 1, 5, num_replays=100)
+    expected_record = 9996.0
+    expected_replay = 2001.0
+    expected_total = expected_record + 100 * expected_replay
+    expected_speedup = (101 * expected_record) / expected_total  # ~4.81x
+    assert math.isclose(res_100['record'], expected_record, rel_tol=1e-6)
+    assert math.isclose(res_100['replay_cost'], expected_replay, rel_tol=1e-6)
+    assert math.isclose(res_100['total'], expected_total, rel_tol=1e-6)
+    assert math.isclose(res_100['speedup'], expected_speedup, rel_tol=1e-6)
+    assert 4.7 < res_100['speedup'] < 4.9
 
-    # Reproducing published data: small kernel case
-    # From PyTorch 2 paper: CUDA Graph 2-5x speedup for small kernels [1]
-    res = graph_replay_cost(2000, 1, 5, num_replays=100)
-    speedup = res['speedup']
-
-    # 100 replays of small kernels should see multi-fold speedup
-    tr.assert_range(speedup, 2.0, 6.0,
-                    "Test 4: Graph replay speedup (100 replays) in published range [2, 6]x")
-
-    # Single replay: cumulative cost (record + replay) should be worse than 2x eager
+    # Single replay: total (record + 1 replay) is ~1.2x one eager pass, speedup < 2x
     res_1 = graph_replay_cost(2000, 1, 5, num_replays=1)
-    eager_100 = eager_timeline(2000, 1, 5)['wall_clock']
-    cumulative_1 = res_1['total'] / eager_100  # measured in units of single eager pass
-    tr.assert_range(cumulative_1, 0.99, 1.5,
-                    "Test 5: Single replay speedup < 1.5x (recording cost ~= eager)")
+    assert 1.5 < res_1['speedup'] < 1.8
 
-    # More replays → speedup approaches asymptotic limit
+    # More replays strictly improves amortization toward asymptotic 9996 / 2001 ≈ 4.996x
     res_1k = graph_replay_cost(2000, 1, 5, num_replays=1000)
-    speedup_1k = res_1k['speedup']
-    tr.assert_true(speedup_1k > speedup,
-                   "Test 6: Speedup improves with more replays (1000 > 100)")
+    assert res_1k['speedup'] > res_100['speedup'] > res_1['speedup']
+    assert res_1k['speedup'] < expected_record / expected_replay
 
 
-def test_fusion_overhead_savings(tr):
-    """Test 7-8: Fusion reduces launch count and HBM bytes."""
-    print("\n--- Test Group 3: torch.compile Fusion ---")
-
-    # Typical block: 11 launches, 285 MB → 3 launches, 75 MB
+def test_compile_fusion_hbm_and_time_accounting():
+    """sim_compile.py must include HBM transfer time (bytes / hbm_bw), not 0.0 us."""
     blk = TypicalBlock(batch=128, seq=1024, d=4096, ff=14336)
-    eager_launches = sum(blk.eager_launches().values())
-    compiled_launches = sum(blk.compiled_launches().values())
-    eager_bytes = blk.eager_hbm_bytes() / 1e6
-    compiled_bytes = blk.compiled_hbm_bytes() / 1e6
+    acct = block_time_accounting(blk, hbm_bw_tbs=2.68, launch_interval_us=5.0, guard_us=2.0)
 
-    tr.assert_range(eager_launches, 8, 12,
-                    "Test 7: Typical block eager launches in [8, 12]")
-    tr.assert_range(compiled_launches, 2, 5,
-                    "Test 8: Typical block compiled launches in [2, 5]")
-    tr.assert_range(eager_bytes / compiled_bytes, 2.5, 4.5,
-                    "Test 9: HBM reduction factor in [2.5, 4.5]x")
+    assert acct['eager_launches'] == 8
+    assert acct['compiled_launches'] == 3
+    assert acct['compiled_launches'] < acct['eager_launches']
+
+    # HBM bytes reduction (~2.96x)
+    hbm_ratio = acct['eager_bytes'] / acct['compiled_bytes']
+    assert 2.8 < hbm_ratio < 3.1
+
+    # Memory transfer time MUST be in thousands of us (milliseconds), NOT 0.0 us!
+    # At 2.68 TB/s (80% of H100 3.35 TB/s):
+    #   eager ~17.88 GB / 2.68 TB/s ≈ 6670 us
+    #   compiled ~6.01 GB / 2.68 TB/s ≈ 2244 us
+    expected_eager_mem = (acct['eager_bytes'] / 2.68e12) * 1e6
+    expected_comp_mem = (acct['compiled_bytes'] / 2.68e12) * 1e6
+    assert math.isclose(acct['eager_mem_us'], expected_eager_mem, rel_tol=1e-6)
+    assert math.isclose(acct['compiled_mem_us'], expected_comp_mem, rel_tol=1e-6)
+    assert acct['eager_mem_us'] > 5000.0, f"Eager HBM time missing or wrong unit: {acct['eager_mem_us']}"
+    assert acct['compiled_mem_us'] > 1500.0, f"Compiled HBM time missing or wrong unit: {acct['compiled_mem_us']}"
+
+    # At nominal 3.35 TB/s, ~6013 MB takes ~1.79 ms (1795 us)
+    nominal_us = hbm_transfer_us(acct['compiled_bytes'], hbm_bw_tbs=3.35)
+    assert 1780.0 < nominal_us < 1810.0
+
+    # Guard overhead applies to compiled mode, not eager
+    assert acct['eager_guard_us'] == 0.0
+    assert acct['compiled_guard_us'] == 2.0
+
+    # Total time includes HBM transfer time + launch + guard
+    assert math.isclose(
+        acct['eager_total_us'],
+        acct['eager_mem_us'] + acct['eager_launch_us'],
+        rel_tol=1e-6,
+    )
+    assert math.isclose(
+        acct['compiled_total_us'],
+        acct['compiled_mem_us'] + acct['compiled_launch_us'] + acct['compiled_guard_us'],
+        rel_tol=1e-6,
+    )
+    # Speedup reflects both HBM reduction and launch reduction (~2.96x)
+    assert 2.8 < acct['speedup'] < 3.1
 
 
-def test_multistream_overlap(tr):
-    """Test 10-12: Three-stream pipeline overlap calculations."""
-    print("\n--- Test Group 4: Multi-Stream Overlap ---")
-
-    # Serial: N * (h2d + k + d2h) = 10 * 600 = 6000 us
+def test_multistream_pipeline_fill_and_drain():
+    """Three-stage pipeline must include (stages - 1) * t_stage fill/drain overhead."""
     serial = serial_timeline(200, 200, 200, 10)
-    tr.assert_near(serial['total'], 6000, 0.01,
-                   "Test 10: Serial 10×(200+200+200) = 6000us")
+    assert math.isclose(serial['total'], 6000.0, rel_tol=1e-6)
 
-    # Pipeline: mostly max(h2d, k, d2h) per batch; warmup overhead ~2*max
-    # Balanced case: max=200, so ~(2+8)*200 = 2000 us
+    # 10 batches, 3 balanced stages of 200 us -> (10 + 2) * 200 = 2400 us, speedup = 2.50x
     parallel = parallel_timeline(200, 200, 200, 10)
-    tr.assert_range(parallel['total'], 1500, 2500,
-                    "Test 11: Pipelined 10 batches takes [1500, 2500]us for balanced case")
+    assert math.isclose(parallel['total'], 2400.0, rel_tol=1e-6), \
+        f"Expected 2400 us with fill/drain, got {parallel['total']}"
+    assert math.isclose(parallel['fill_drain_overhead'], 400.0, rel_tol=1e-6)
+    speedup_10 = serial['total'] / parallel['total']
+    assert math.isclose(speedup_10, 2.5, rel_tol=1e-6)
 
-    # Speedup: serial / parallel ≥ 2x for balanced segments
-    speedup = serial['total'] / parallel['total']
-    tr.assert_range(speedup, 2.0, 5.0,
-                    "Test 12: Balanced pipeline speedup in [2, 5]x")
+    # Single batch (N=1): pipelining cannot beat serial
+    p1 = parallel_timeline(100, 200, 150, 1)
+    s1 = serial_timeline(100, 200, 150, 1)
+    assert math.isclose(p1['total'], s1['total'], rel_tol=1e-6)
 
+    # Large batch count (N=100): approaches 3.0x asymptotically, strictly < 3.0x
+    p100 = parallel_timeline(200, 200, 200, 100)
+    s100 = serial_timeline(200, 200, 200, 100)
+    speedup_100 = s100['total'] / p100['total']
+    assert math.isclose(p100['total'], 102 * 200.0, rel_tol=1e-6)
+    assert 2.9 < speedup_100 < 3.0
 
-def test_sm_utilization(tr):
-    """Test 13-14: SM utilization calculations."""
-    print("\n--- Test Group 5: SM Utilization ---")
-
-    # Balanced three-way: compute = max, SM should be ~100% busy
-    parallel = parallel_timeline(100, 200, 100, 100)
-    sm_busy = parallel['sm_busy_pct']
-    tr.assert_range(sm_busy, 80, 100,
-                    "Test 13: Balanced pipeline (K dominant) → 80-100% SM utilization")
-
-    # Copy-dominated: compute << copy, SM should be low
-    parallel = parallel_timeline(500, 50, 500, 100)
-    sm_busy_copy = parallel['sm_busy_pct']
-    tr.assert_range(sm_busy_copy, 0, 20,
-                    "Test 14: Copy-dominated (K much smaller) → <20% SM utilization")
+    # Bottleneck identification handles ties properly
+    assert "Balanced" in identify_bottleneck(200, 200, 200)
+    assert identify_bottleneck(100, 300, 100).startswith("Compute")
+    assert "Tied" in identify_bottleneck(300, 100, 300)
 
 
-def test_physics_monotonicity(tr):
-    """Test 15-18: Physics constraints and monotonicity."""
-    print("\n--- Test Group 6: Physics Sanity Checks ---")
+def test_sm_utilization():
+    """SM utilization reflects compute fraction across full pipelined wall clock."""
+    # Compute-dominant: (100, 200, 100), N=100 -> total = 400 + 99*200 = 20200 us
+    p_comp = parallel_timeline(100, 200, 100, 100)
+    expected_sm = (100 * 200.0) / (400.0 + 99 * 200.0) * 100.0  # 99.01%
+    assert math.isclose(p_comp['sm_busy_pct'], expected_sm, rel_tol=1e-6)
+    assert 98.0 < p_comp['sm_busy_pct'] < 100.0
 
-    # More kernels → more total time (monotonicity)
-    res_100 = eager_timeline(100, 1, 5)
-    res_1000 = eager_timeline(1000, 1, 5)
-    tr.assert_true(res_1000['wall_clock'] > res_100['wall_clock'],
-                   "Test 15: More kernels → more wall clock time")
-
-    # Larger bubble interval → higher bubble percentage (until limited by kernel_us)
-    res_launch_5 = eager_timeline(1000, 1, 5)
-    res_launch_10 = eager_timeline(1000, 1, 10)
-    tr.assert_true(res_launch_10['bubble_pct'] >= res_launch_5['bubble_pct'],
-                   "Test 16: Larger launch interval → ≥ bubble percentage")
-
-    # More replays → better amortization (speedup increases)
-    res_10 = graph_replay_cost(1000, 1, 5, 10)
-    res_100 = graph_replay_cost(1000, 1, 5, 100)
-    tr.assert_true(res_100['speedup'] > res_10['speedup'],
-                   "Test 17: More graph replays → higher speedup")
-
-    # Fusion always reduces or equals launch count
-    blk = TypicalBlock()
-    eager_l = sum(blk.eager_launches().values())
-    compiled_l = sum(blk.compiled_launches().values())
-    tr.assert_true(compiled_l <= eager_l,
-                   "Test 18: Compiled launches ≤ eager launches")
+    # Copy-dominant: (500, 50, 500), N=100 -> total = 1050 + 99*500 = 50550 us
+    p_copy = parallel_timeline(500, 50, 500, 100)
+    expected_copy_sm = (100 * 50.0) / (1050.0 + 99 * 500.0) * 100.0  # 9.89%
+    assert math.isclose(p_copy['sm_busy_pct'], expected_copy_sm, rel_tol=1e-6)
+    assert p_copy['sm_busy_pct'] < 11.0
 
 
-def test_orders_of_magnitude(tr):
-    """Test 19-22: Reasonable order-of-magnitude values."""
-    print("\n--- Test Group 7: Order-of-Magnitude Validation ---")
+def test_physics_monotonicity():
+    """Physical monotonicity and conservation checks across all three simulators."""
+    # More kernels -> strictly more wall-clock time
+    assert eager_timeline(1000, 1, 5)['wall_clock'] > eager_timeline(100, 1, 5)['wall_clock']
 
-    # TypicalBlock with default params computes HBM bytes based on tensor shapes
-    # Compiled typically 75-300 MB; at 2.68 TB/s effective → 30-1000 us
-    blk = TypicalBlock()
-    compiled_bytes = blk.compiled_hbm_bytes()
-    hbm_us = compiled_bytes / (2.68e12) * 1e6
-    tr.assert_range(hbm_us, 20, 3000,
-                    "Test 19: Compiled block HBM transfer time order-of-magnitude check (H100)")
+    # Larger launch interval -> higher bubble percentage
+    assert eager_timeline(1000, 1, 10)['bubble_pct'] > eager_timeline(1000, 1, 5)['bubble_pct']
 
-    # 2000 small kernels with 5us launch: wall clock ≈ 2000 + 7996 = ~10ms
-    res = eager_timeline(2000, 1, 5)
-    tr.assert_range(res['wall_clock'], 8000, 12000,
-                    "Test 20: 2000×1us kernels with 5us launch ≈ [8, 12]ms")
+    # Fused kernel strictly faster than eager for launch-bound chains
+    assert fused_kernel_time(2000, 1) < eager_timeline(2000, 1, 5)['wall_clock']
 
-    # Multi-stream pipeline speedup typically 2-3x for balanced workload
-    parallel = parallel_timeline(200, 200, 200, 100)
-    serial = serial_timeline(200, 200, 200, 100)
-    speedup = serial['total'] / parallel['total']
-    tr.assert_range(speedup, 2.0, 4.0,
-                    "Test 21: Balanced pipeline speedup in [2, 4]x (realistic range)")
+    # Larger batch -> strictly higher HBM transfer time in sim_compile
+    a64 = block_time_accounting(TypicalBlock(batch=64))
+    a256 = block_time_accounting(TypicalBlock(batch=256))
+    assert a256['eager_mem_us'] > a64['eager_mem_us']
+    assert a256['compiled_mem_us'] > a64['compiled_mem_us']
 
-    # Graph recording cost ≈ one eager pass; amortizes in 10-100 iterations
-    res_graph = graph_replay_cost(500, 2, 5, 50)
-    tr.assert_range(res_graph['speedup'], 1.5, 3.0,
-                    "Test 22: Graph 50 replays: speedup [1.5, 3]x (realistic range)")
+    # Higher HBM bandwidth -> strictly lower memory time
+    a_slow = block_time_accounting(TypicalBlock(batch=128), hbm_bw_tbs=2.0)
+    a_fast = block_time_accounting(TypicalBlock(batch=128), hbm_bw_tbs=3.35)
+    assert a_fast['compiled_mem_us'] < a_slow['compiled_mem_us']
+
+    # Pipeline makespan is always bounded: max_seg * N <= parallel <= serial
+    for h2d, comp, d2h, n in [(200, 200, 200, 10), (500, 100, 50, 5), (50, 400, 100, 20)]:
+        s = serial_timeline(h2d, comp, d2h, n)['total']
+        p = parallel_timeline(h2d, comp, d2h, n)['total']
+        assert n * max(h2d, comp, d2h) <= p <= s
 
 
-def test_published_numbers(tr):
-    """Test 23-25: Explicitly reproduce published reference data."""
-    print("\n--- Test Group 8: Published Reference Data ---")
-
-    # [1] PyTorch 2 paper: CUDA Graph speedup scales with kernel count and reuse
-    #     For small kernels (microsecond scale), expect 3-5x
+def test_published_reference_anchors():
+    """Verify anchor calculations against cited public sources."""
+    # [1] Ansel et al., ASPLOS 2024 (PyTorch 2) & [2] NVIDIA CUDA Graphs Blog (2019):
+    #     Eliminating per-kernel launch overhead on small-kernel chains yields multi-fold speedup
     res = graph_replay_cost(2000, 1, 5, num_replays=100)
-    speedup = res['speedup']
-    tr.assert_range(speedup, 3.0, 5.5,
-                    "Test 23: [Ansel et al. 2403.00286] CUDA Graph 2000×1us @ 100 replays: 3-5.5x")
+    assert 3.0 < res['speedup'] < 5.0
 
-    # [2] NVIDIA: Balanced H2D-Compute-D2H overlap typically 2-3x improvement
-    parallel = parallel_timeline(200, 200, 200, 100)
-    serial = serial_timeline(200, 200, 200, 100)
-    speedup_pipeline = serial['total'] / parallel['total']
-    tr.assert_range(speedup_pipeline, 2.0, 3.5,
-                    "Test 24: [NVIDIA Blackwell Guide] Balanced pipeline: 2-3.5x speedup")
+    # [3] CUDA C++ Programming Guide (Asynchronous Concurrent Execution):
+    #     3-stage H2D/Compute/D2H pipeline approaches 3x speedup as batch count grows
+    p = parallel_timeline(200, 200, 200, 100)
+    s = serial_timeline(200, 200, 200, 100)
+    assert 2.9 < s['total'] / p['total'] < 3.0
 
-    # [3] H100 effective bandwidth (80% of 3.35 TB/s nominal) in realistic kernels
-    hbm_bw_nominal = 3.35  # TB/s
-    hbm_bw_effective = hbm_bw_nominal * 0.80
-    # 128 MB at 80% utilization: time = 128e6 / (2.68e12) * 1e6 ≈ 47.76 us
-    transfer_time = 128e6 / (hbm_bw_effective * 1e12) * 1e6
-    tr.assert_range(transfer_time, 35, 60,
-                    "Test 25: [H100 datasheet] 128 MB @ 80% BW utilization: [35, 60]us")
+    # [4] NVIDIA H100 SXM Datasheet: 3.35 TB/s nominal, 80% effective = 2.68 TB/s
+    #     128 MB transfer = 128e6 / 2.68e12 * 1e6 ≈ 47.76 us
+    t_us = hbm_transfer_us(128e6, hbm_bw_tbs=3.35 * 0.80)
+    assert math.isclose(t_us, 128e6 / (2.68e12) * 1e6, rel_tol=1e-6)
+    assert 47.0 < t_us < 48.5
 
 
 def main():
-    print("\n" + "="*70)
+    tests = [
+        test_eager_launch_bubbles,
+        test_graph_replay_amortization,
+        test_compile_fusion_hbm_and_time_accounting,
+        test_multistream_pipeline_fill_and_drain,
+        test_sm_utilization,
+        test_physics_monotonicity,
+        test_published_reference_anchors,
+    ]
+    print("\n" + "=" * 70)
     print("PyTorch Runtime Simulator Test Suite")
-    print("="*70)
-
-    tr = TestResult()
-
-    # Run all test groups
-    test_eager_launch_bubbles(tr)
-    test_graph_replay_amortization(tr)
-    test_fusion_overhead_savings(tr)
-    test_multistream_overlap(tr)
-    test_sm_utilization(tr)
-    test_physics_monotonicity(tr)
-    test_orders_of_magnitude(tr)
-    test_published_numbers(tr)
-
-    # Report results
-    success = tr.report()
-    sys.exit(0 if success else 1)
+    print("=" * 70)
+    passed = 0
+    for fn in tests:
+        try:
+            fn()
+            print(f"PASS  {fn.__name__}")
+            passed += 1
+        except AssertionError as e:
+            print(f"FAIL  {fn.__name__}: {e}")
+        except Exception as e:
+            print(f"ERROR {fn.__name__}: {type(e).__name__}: {e}")
+    print("=" * 70)
+    print(f"Test Results: {passed}/{len(tests)} passed")
+    print("=" * 70 + "\n")
+    sys.exit(0 if passed == len(tests) else 1)
 
 
 if __name__ == '__main__':

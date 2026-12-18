@@ -1,158 +1,167 @@
-"""sim_memory.py 的单元测试。python3 -m pytest test_memory.py 或 python3 test_memory.py"""
+"""sim_memory.py 的单元测试。python3 test_memory.py 或 pytest test_memory.py"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 from sim_memory import (
-    coalesce_sectors, coalesce_utilization, bank_conflicts,
-    transpose_bandwidth_estimate, reduce_bandwidth_estimate,
-    SECTOR_SIZE, SHARED_BANKS, WARP_THREADS
+    G80_THEORETICAL_GBS,
+    HARRIS_REDUCE_STAGES,
+    SECTOR_SIZE,
+    SHARED_BANKS,
+    WARP_THREADS,
+    bank_conflicts,
+    coalesce_sectors,
+    coalesce_utilization,
+    reduce_bandwidth_estimate,
+    transpose_bandwidth_estimate,
 )
-import math
 
 
 def test_coalesce_continuous():
-    """连续读 32 个 float：32*4=128 字节，恰好 4 个 sector。
-
-    来源：NVIDIA CUDA 编程指南，Global Memory Access Pattern。
-    """
-    addresses = [i * 4 for i in range(32)]  # 4 字节/元素
-    sectors = coalesce_sectors(addresses)
-    assert sectors == 4, f'预期 4，得到 {sectors}'
-
-
-def test_coalesce_stride_2():
-    """步长 2：32 个元素 span = 31*8 = 248 字节，需要 ceil(252/32) = 8 个 sector。
-
-    来源：NVIDIA CUDA 编程指南。
-    """
-    addresses = [i * 8 for i in range(32)]  # 步长 2 元素 = 8 字节
-    sectors = coalesce_sectors(addresses)
-    assert sectors == 8, f'预期 8，得到 {sectors}'
-
-
-def test_coalesce_stride_32():
-    """步长 32：每个线程独占一个 sector，共 32 个。
-
-    来源：NVIDIA CUDA 编程指南中关于"stride 32 时完全不合并"的说明。
-    span = 31*128 + 4 = 3976 字节，sector 数 = ceil(3976/32) = 125 个。
-    """
-    addresses = [i * 128 for i in range(32)]  # 步长 32 元素 = 128 字节
-    sectors = coalesce_sectors(addresses)
-    # 实际上步长 32 会导致大量 sector，不是 32 个
-    assert sectors > 100, f'步长大时 sector 数应很多，得到 {sectors}'
-
-
-def test_row_utilization():
-    """按行读矩阵：步长 1，连续 32 个元素。
-
-    有效字节 = 32*4 = 128 B；sector 数 = 4；实际 = 128 B；利用率 = 100%。
-    """
+    """连续对齐读 32 个 float：128 字节，恰好 4 个 sector，利用率 100%。"""
+    addresses = [i * 4 for i in range(32)]
+    assert coalesce_sectors(addresses) == 4
     useful, transferred, util = coalesce_utilization('row', 128, 32, stride=1)
-    assert useful == 128, f'有效字节预期 128，得 {useful}'
-    assert transferred == 128, f'实际字节预期 128，得 {transferred}'
-    assert abs(util - 100.0) < 0.1, f'利用率预期 100%，得 {util:.1f}%'
+    assert useful == 128
+    assert transferred == 128
+    assert abs(util - 100.0) < 1e-6
 
 
-def test_col_utilization_stride_1():
-    """按列读矩阵：步长 1，但地址跨度大。
+def test_coalesce_misaligned_offset():
+    """起点偏离 32B 边界 4 字节：跨 5 个 sector，利用率 128/160 = 80%。"""
+    useful, transferred, util = coalesce_utilization('row', 128, 32, stride=1, offset_bytes=4)
+    assert useful == 128
+    assert transferred == 5 * SECTOR_SIZE
+    assert abs(util - 80.0) < 1e-6
 
-    32 个线程按列读，步长 = n（矩阵宽度）；以 n=32 为例，span = 31*32*4 = 3968 字节。
-    """
+
+def test_coalesce_stride_2_and_aos_stride_4():
+    """步长 2 -> 8 个 sector (50%)；AoS 4-float 结构体 (步长 4) -> 16 个 sector (25%)。"""
+    u2, t2, util2 = coalesce_utilization('row', 128, 32, stride=2)
+    assert t2 // SECTOR_SIZE == 8
+    assert abs(util2 - 50.0) < 1e-6
+
+    u4, t4, util4 = coalesce_utilization('row', 128, 32, stride=4)
+    assert t4 // SECTOR_SIZE == 16
+    assert abs(util4 - 25.0) < 1e-6
+
+
+def test_coalesce_stride_8_and_col():
+    """步长 >= 8 或按列读 (n=32)：32 线程各占 1 个 sector，恰好 32 个 sector，利用率 12.5%。"""
+    for stride in [8, 16, 32]:
+        addresses = [i * stride * 4 for i in range(32)]
+        sectors = coalesce_sectors(addresses)
+        assert sectors == 32, f'步长 {stride} 应为 32 个 sector，得到 {sectors}'
+
     useful, transferred, util = coalesce_utilization('col', 128, 32, stride=1)
-    assert useful == 128, f'有效字节预期 128，得 {useful}'
-    # 按列读时步长大，跨越许多 sector
-    assert transferred > useful, f'实际字节应大于有效字节'
-    assert util < 50, f'列读利用率应较低，得 {util:.1f}%'
+    assert useful == 128
+    assert transferred == 32 * SECTOR_SIZE == 1024
+    assert abs(util - 12.5) < 1e-6
 
 
-def test_bank_no_conflict():
-    """步长 1：gcd(1, 32) = 1，无冲突。"""
-    conflicts = bank_conflicts(stride=1)
-    assert conflicts == 1, f'预期 1，得 {conflicts}'
+def test_coalesce_empty_and_broadcast():
+    """边界：空地址返回 0；所有线程读同一地址（广播）仅占 1 个 sector。"""
+    assert coalesce_sectors([]) == 0
+    assert coalesce_sectors([64] * 32) == 1
 
 
-def test_bank_32_way_conflict():
-    """步长 32：gcd(32, 32) = 32，32 路冲突。
-
-    来源：NVIDIA CUDA 编程指南，Bank Conflict。
-    """
-    conflicts = bank_conflicts(stride=32)
-    assert conflicts == 32, f'预期 32，得 {conflicts}'
-
-
-def test_bank_gcd_16():
-    """步长 16：gcd(16, 32) = 16，16 路冲突。"""
-    conflicts = bank_conflicts(stride=16)
-    assert conflicts == 16, f'预期 16，得 {conflicts}'
-
-
-def test_transpose_naive_vs_swizzle():
-    """优化前后的性能相差应大于 1x。
-
-    Harris 的论文显示，M2050 上从 naive 的 ~18 GB/s 到 xor_swizzle 的 ~99 GB/s。
-    我们验证相对倍数的单调性。
-    """
-    gb_naive, _ = transpose_bandwidth_estimate(256, 256, optimization='naive')
-    gb_swizzle, _ = transpose_bandwidth_estimate(256, 256, optimization='xor_swizzle')
-    assert gb_swizzle > gb_naive, f'swizzle 性能应优于 naive；naive={gb_naive:.2f}, swizzle={gb_swizzle:.2f}'
+def test_bank_conflicts_gcd_rule():
+    """共享内存冲突路数 = gcd(stride, 32)；补一列 tile[32][33] 消冲突；步长 0 广播无冲突。"""
+    expected = {
+        0: 1,
+        1: 1,
+        2: 2,
+        3: 1,
+        4: 4,
+        8: 8,
+        16: 16,
+        32: 32,
+        33: 1,  # tile[32][33] padding
+    }
+    for stride, ways in expected.items():
+        got = bank_conflicts(stride)
+        assert got == ways, f'stride={stride}: 预期 {ways}，得 {got}'
 
 
-def test_transpose_padded_middle():
-    """Shared memory with padding 性能应介于 naive 和 xor_swizzle 之间。
+def test_transpose_harris_m2050_and_k20c():
+    """复现 Harris (2013) M2050 与 K20c 实测：naive < coalesced < no_bank_conflicts < copy。"""
+    bw_naive, t_naive = transpose_bandwidth_estimate(4096, 4096, optimization='naive', gpu='m2050')
+    bw_coal, t_coal = transpose_bandwidth_estimate(4096, 4096, optimization='coalesced', gpu='m2050')
+    bw_nobc, t_nobc = transpose_bandwidth_estimate(4096, 4096, optimization='no_bank_conflicts', gpu='m2050')
+    bw_copy, t_copy = transpose_bandwidth_estimate(4096, 4096, optimization='copy', gpu='m2050')
 
-    来源：Harris 的论文 "Efficient Matrix Transpose in CUDA Without Bank Conflicts"。
-    """
-    gb_naive, _ = transpose_bandwidth_estimate(256, 256, optimization='naive')
-    gb_padded, _ = transpose_bandwidth_estimate(256, 256, optimization='shared_padded')
-    gb_swizzle, _ = transpose_bandwidth_estimate(256, 256, optimization='xor_swizzle')
-    assert gb_naive < gb_padded < gb_swizzle, \
-        f'性能应 naive < padded < swizzle；{gb_naive:.2f} < {gb_padded:.2f} < {gb_swizzle:.2f}'
+    assert bw_naive == 18.8
+    assert bw_coal == 51.3
+    assert bw_nobc == 99.5
+    assert bw_copy == 105.2
+    assert bw_naive < bw_coal < bw_nobc < bw_copy
+    assert t_naive > t_coal > t_nobc > t_copy
+    # 99.5 / 105.2 ≈ 94.6%
+    assert abs(bw_nobc / bw_copy - 0.9458) < 0.002
 
+    # K20c 实测
+    k_naive, _ = transpose_bandwidth_estimate(4096, 4096, optimization='naive', gpu='k20c')
+    k_coal, _ = transpose_bandwidth_estimate(4096, 4096, optimization='coalesced', gpu='k20c')
+    k_nobc, _ = transpose_bandwidth_estimate(4096, 4096, optimization='no_bank_conflicts', gpu='k20c')
+    assert (k_naive, k_coal, k_nobc) == (55.3, 97.6, 144.3)
 
-def test_reduce_stage_monotonicity():
-    """后期的归约阶段（指令主导）应比早期（带宽主导）慢。
-
-    来源：Harris 的论文 "Parallel Reduction"。
-    """
-    gb_s1, _ = reduce_bandwidth_estimate(4194304, 'bf16', 'stage1')
-    gb_s4, _ = reduce_bandwidth_estimate(4194304, 'bf16', 'stage4')
-    assert gb_s1 > gb_s4, f'stage1 应快于 stage4；s1={gb_s1:.2f}, s4={gb_s4:.2f}'
-
-
-def test_reduce_dtype_size():
-    """FP32 的访存量是 BF16 的两倍，所以对带宽的需求更高。
-
-    同样的操作数，FP32 应该因为数据量大而时间更长。
-    """
-    _, time_bf16 = reduce_bandwidth_estimate(4194304, 'bf16', 'stage1')
-    _, time_fp32 = reduce_bandwidth_estimate(4194304, 'fp32', 'stage1')
-    assert time_fp32 > time_bf16, f'FP32 时间应长于 BF16；fp32={time_fp32:.1f}us, bf16={time_bf16:.1f}us'
+    # 总流量 = 2 * M * N * 4 字节（读写合计）
+    expected_t_nobc_us = (2 * 4096 * 4096 * 4) / (99.5 * 1e9) * 1e6
+    assert abs(t_nobc - expected_t_nobc_us) < 1e-6
 
 
-def test_sector_size_constant():
-    """Sector 大小恒为 32 字节（硬件规范）。"""
+def test_transpose_h100_units():
+    """H100 模型估算单位必须为 GB/s（~2850 GB/s 量级），不可错用 TB/s 数值当 GB/s。"""
+    bw_naive, _ = transpose_bandwidth_estimate(4096, 4096, optimization='naive', gpu='h100-sxm')
+    bw_coal, _ = transpose_bandwidth_estimate(4096, 4096, optimization='coalesced', gpu='h100-sxm')
+    bw_nobc, _ = transpose_bandwidth_estimate(4096, 4096, optimization='no_bank_conflicts', gpu='h100-sxm')
+    assert 500 < bw_naive < 600
+    assert 1400 < bw_coal < 1550
+    assert 2800 < bw_nobc < 2950
+    assert bw_naive < bw_coal < bw_nobc
+
+
+def test_reduce_harris_7_stages_monotonic():
+    """Harris (2007) G80 七步归约：带宽严格递增（2.083 -> 62.671 GB/s），耗时严格递减（8.054 -> 0.268 ms）。"""
+    n = 4 * 1024 * 1024  # 4M int32
+    prev_bw = 0.0
+    prev_t = float('inf')
+
+    for key, _, expected_bw in HARRIS_REDUCE_STAGES:
+        bw, time_us = reduce_bandwidth_estimate(n, dtype='fp32', level=key, gpu='g80')
+        assert abs(bw - expected_bw) < 1e-6
+        assert bw > prev_bw, f'{key} 带宽应严格大于前一步：{bw} <= {prev_bw}'
+        assert time_us < prev_t, f'{key} 耗时应严格小于前一步：{time_us} >= {prev_t}'
+        prev_bw = bw
+        prev_t = time_us
+
+    # 验证首尾耗时与累计加速比（4M int32 = 16 MiB）
+    bw1, t1_us = reduce_bandwidth_estimate(n, dtype='fp32', level='stage1', gpu='g80')
+    bw7, t7_us = reduce_bandwidth_estimate(n, dtype='fp32', level='stage7', gpu='g80')
+    assert abs(t1_us / 1000.0 - 8.054) < 0.01
+    assert abs(t7_us / 1000.0 - 0.268) < 0.005
+    assert abs(bw7 / G80_THEORETICAL_GBS - 0.7254) < 0.002
+    assert 29.9 < bw7 / bw1 < 30.2
+
+
+def test_reduce_dtype_size_and_h100_scaling():
+    """FP32 数据量是 BF16 的 2 倍，同带宽下耗时精确为 2 倍；H100 缩放单位为 GB/s。"""
+    bw_bf16, t_bf16 = reduce_bandwidth_estimate(4194304, 'bf16', 'stage7', gpu='h100-sxm')
+    bw_fp32, t_fp32 = reduce_bandwidth_estimate(4194304, 'fp32', 'stage7', gpu='h100-sxm')
+    assert bw_bf16 == bw_fp32
+    assert 2300 < bw_fp32 < 2500  # 3350 * 0.7254 ≈ 2430 GB/s
+    assert abs(t_fp32 / t_bf16 - 2.0) < 1e-6
+
+
+def test_hardware_constants():
+    """硬件常量：sector 32B，共享内存 32 banks，warp 32 线程。"""
     assert SECTOR_SIZE == 32
-
-
-def test_shared_banks_constant():
-    """共享内存 bank 数恒为 32（自 Fermi 及以后）。"""
     assert SHARED_BANKS == 32
-
-
-def test_warp_size_constant():
-    """Warp 大小恒为 32（所有 NVIDIA GPU）。"""
     assert WARP_THREADS == 32
 
 
-def test_coalesce_boundary_aligned():
-    """128 字节对齐的访问（4 个连续 sector），零浪费。"""
-    # 从 0 开始，读 32 个连续 float
-    addresses = [i * 4 for i in range(32)]
-    sectors = coalesce_sectors(addresses)
-    transferred = sectors * SECTOR_SIZE
-    useful = 32 * 4
-    assert transferred == useful, '对齐访问应零浪费'
-
-
 if __name__ == '__main__':
-    import sys
     fails = 0
     for k, v in list(globals().items()):
         if k.startswith('test_'):

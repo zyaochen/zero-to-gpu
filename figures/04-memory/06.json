@@ -1,0 +1,43 @@
+{
+  "type": "milestones",
+  "title": "片外到共享内存三代演进：从寄存器中转到 TMA 硬件搬运",
+  "subtitle": "数据搬运逐步从 CUDA 线程手中剥离，降低寄存器压力并让搬运与计算重叠",
+  "source": "来源：NVIDIA CUDA Programming Guide — Asynchronous Data Copies（CC 7.0–9.0）",
+  "items": [
+    {
+      "when": "Volta（CC 7.0）",
+      "title": "LDG → 寄存器 → STS",
+      "lines": [
+        "数据经寄存器中转，占用寄存器预算",
+        "线程阻塞等加载返回，难与计算重叠"
+      ],
+      "tone": "risk"
+    },
+    {
+      "when": "Ampere（CC 8.0）",
+      "title": "LDGSTS / cp.async",
+      "lines": [
+        "全局直达共享内存，绕过寄存器",
+        "支持 4 / 8 / 16 B，16 B 可绕过 L1",
+        "配合 cuda::pipeline 多级流水藏延迟"
+      ],
+      "tone": "contrast"
+    },
+    {
+      "when": "Hopper（CC 9.0）",
+      "title": "TMA 多维批量搬运",
+      "lines": [
+        "单线程凭 CUtensorMap 发起整块搬运",
+        "硬件接管多维寻址、边界与 swizzle",
+        "支持集群多播，mbarrier 通知完成"
+      ],
+      "tone": "good",
+      "now": true
+    }
+  ],
+  "callout": {
+    "label": "适用边界",
+    "text": "异步拷贝的收益来自省寄存器与搬运/计算重叠；只读一次的逐元素算子没有可重叠计算，不必引入。",
+    "tone": "main"
+  }
+}

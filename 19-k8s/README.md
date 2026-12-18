@@ -2,203 +2,136 @@
 
 [![在 Colab 中打开](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/19-k8s.ipynb)　CPU 练习和单元测试可以直接在 Colab 里跑。
 
-> 已知问题：本目录部分输出与公开资料不符，代码保持原样作为找错练习。逐条说明见 [GPU-19](../book/19-k8s.md) 第 10 章，汇总见 [KNOWN_ISSUES.md](../KNOWN_ISSUES.md)。
-
 ## 说明
 
-GPU-19 章节配套代码：Kubernetes device plugin 资源上报、拓扑感知调度，以及作业排队的模拟。
-
-本目录包含两部分：
-1. **模拟器**（CPU 可运行）：比较 first-fit vs topology-aware 调度策略在碎片、排队时间上的差异
-2. **集群检查脚本**（需要 kubectl）：查看 Kubernetes 集群中的 GPU 资源、设备插件状态和 GPU Operator 组件
+GPU-19 章节配套代码：Kubernetes GPU 集群的多节点装箱/分散调度、机内拓扑（NVSwitch 全互联 vs 双路 PCIe 树）、Gang 调度防死锁模拟，以及真实集群只读检查脚本。
 
 ## 文件清单
 
 | 文件 | 环境 | 功能 | 文档章节 |
 |---|---|---|---|
-| `sim_sched.py` | Python 3.10+ (CPU) | 模拟 8 卡节点的随机作业流调度，对比 first-fit 与拓扑感知两种策略 | 第 2-3 章、第 5 章 |
-| `sim_gang.py` | Python 3.10+ (CPU) | 模拟多 Pod 作业的 gang 调度（全部一起或都不调）vs 顺序调度（增量），验证 gang 避免死锁 | 第 4 章、第 6 章 |
-| `test_sched.py` | Python 3.10+ (CPU) | 单元测试（9 条）：验证调度器指标正确性，包括拓扑感知、gang 调度、碎片化与公开数据的关系 | - |
-| `inspect_k8s_gpu.sh` | bash + kubectl | 查看 Kubernetes 节点 GPU 资源、标签、Device Plugin 状态 | 第 1-2 章 |
+| `sim_sched.py` | Python 3.9+（纯标准库） | 多节点 8 卡集群调度模拟：对比 `bin-pack`（MostAllocated）与 `spread`（LeastAllocated）的真实时间积分碎片率，以及 `nvswitch` 与 `pcie-tree` 拓扑下的局部性 | 第 4、6 章 |
+| `sim_gang.py` | Python 3.9+（纯标准库） | 多节点分布式作业模拟：对比 `gang`（all-or-nothing）与朴素逐 Pod FIFO（`sequential`）的部分占卡死锁 | 第 5 章 |
+| `test_sched.py` | Python 3.9+（纯标准库） | 8 组单元测试（支持 `python3` 与 `pytest`） | 全章 |
+| `inspect_k8s_gpu.sh` | bash + kubectl | 查看节点 `nvidia.com/gpu` capacity/allocatable、真实 GPU Operator/NFD 标签与拓扑标签、GPU Pod 列表 | 第 2–4、8 章 |
 
 ## 运行方式
 
-### 调度模拟（需要 Python）
+### 1. 多节点装箱 vs 分散与碎片模拟（`sim_sched.py`）
 
-#### sim_sched.py: First-fit vs 拓扑感知
-
-比较 first-fit 策略：
 ```bash
-python3 sim_sched.py --strategy first-fit --num-jobs 100 --seed 42
+# 4 × 8 卡 NVSwitch 集群：bin-pack (MostAllocated) vs spread (LeastAllocated)
+python3 sim_sched.py --strategy bin-pack --num-jobs 120 --seed 42
+python3 sim_sched.py --strategy spread --num-jobs 120 --seed 42
+
+# 双路 PCIe 树机型（无 NVSwitch）：first-fit vs topology-aware
+python3 sim_sched.py --strategy first-fit --topology pcie-tree --num-nodes 1 --num-jobs 120 --seed 42
+python3 sim_sched.py --strategy topology-aware --topology pcie-tree --num-nodes 1 --num-jobs 120 --seed 42
 ```
 
-比较拓扑感知策略：
+### 2. Gang 调度 vs 朴素逐 Pod FIFO 死锁模拟（`sim_gang.py`）
+
 ```bash
-python3 sim_sched.py --strategy topology-aware --num-jobs 100 --seed 42
+# Gang 模式（all-or-nothing，零死锁）
+python3 sim_gang.py --mode gang --num-jobs 50 --pods-per-job 2 --gpus-per-pod 4 --seed 42
+
+# 朴素逐 Pod FIFO 模式（部分就位占卡不释放，触发死锁）
+python3 sim_gang.py --mode sequential --num-jobs 50 --pods-per-job 2 --gpus-per-pod 4 --seed 42
 ```
 
-#### sim_gang.py: Gang 调度 vs 顺序调度
+### 3. 单元测试
 
-Gang 模式（全部一起调度或都不调）：
-```bash
-python3 sim_gang.py --mode gang --num-jobs 50 --pods-per-job 2 --gpus-per-pod 2 --seed 42
-```
-
-顺序模式（增量调度，风险死锁）：
-```bash
-python3 sim_gang.py --mode sequential --num-jobs 50 --pods-per-job 2 --gpus-per-pod 2 --seed 42
-```
-
-### 单元测试
-
-验证调度器正确性（所有 9 条测试应 PASS）：
 ```bash
 python3 test_sched.py
+# 或 pytest test_sched.py
 ```
 
-### 集群检查（需要 kubectl 和 Kubernetes 集群）
+### 4. 集群检查（需要配置好 `kubectl` 的 Kubernetes 集群）
 
-查看 GPU 节点资源分配：
 ```bash
 ./inspect_k8s_gpu.sh <node-name>
 ```
 
-示例：
-```bash
-./inspect_k8s_gpu.sh gpu-node-001
-```
+检查的真实 Kubernetes / NVIDIA GPU Operator / NFD 字段与标签包括：
+- 节点资源：`status.capacity["nvidia.com/gpu"]` 与 `status.allocatable["nvidia.com/gpu"]`
+- GPU Feature Discovery / NFD 标签：`nvidia.com/gpu.product`、`nvidia.com/gpu.count`、`nvidia.com/gpu.memory`、`nvidia.com/gpu.family`
+- Kubernetes 拓扑标签：`topology.kubernetes.io/zone`、`topology.kubernetes.io/region`
 
 ## 期望输出
 
-### sim_sched.py 输出示例
+### `sim_sched.py`：4 × 8 卡 NVSwitch 集群（`bin-pack` vs `spread`）
 
-**First-fit 策略（随机装箱）**：
 ```
 ======================================================================
-Scheduling Simulation: first-fit
+Scheduling Simulation: bin-pack (nodes=4×8 GPUs, topo=nvswitch, queue=best-effort-fifo)
 ======================================================================
-Completed jobs:             100
-Fragmentation rate:         68.28%
-Avg queue time (seconds):   106.98
-Total idle GPU hours:       6811.28
-Topology-aware placements:  70.00%
+Completed jobs:                120
+Cluster utilization:           88.08%
+Fragmentation rate (of idle):  29.39%
+Fragmented GPU-seconds:        241.46
+Jobs blocked by fragmentation: 32
+Avg queue time (seconds):      14.55
+Total idle GPU-seconds:        821.58 (0.23 GPU-hours)
+Intra-node local placements:   100.00% (multi-GPU: 100.00%)
+======================================================================
+
+======================================================================
+Scheduling Simulation: spread (nodes=4×8 GPUs, topo=nvswitch, queue=best-effort-fifo)
+======================================================================
+Completed jobs:                120
+Cluster utilization:           79.49%
+Fragmentation rate (of idle):  65.92%
+Fragmented GPU-seconds:        1032.08
+Jobs blocked by fragmentation: 32
+Avg queue time (seconds):      20.89
+Total idle GPU-seconds:        1565.54 (0.43 GPU-hours)
+Intra-node local placements:   100.00% (multi-GPU: 100.00%)
 ======================================================================
 ```
 
-**Topology-aware 策略（优先相邻 GPU）**：
+- 在 DGX H100 的 **NVSwitch 全互联**（`--topology nvswitch`）节点上，任意两卡 1 跳相连，机内局部性恒为 100%；决定排队与碎片的是跨节点装箱策略：`spread` 把小作业撒到 4 台机器上，导致 8 卡作业在集群空余 ≥8 卡时仍排不上，碎片占比从 `29.39%` 升至 `65.92%`（碎片卡秒从 `241.46` 升至 `1032.08`）。
+- 在无 NVSwitch 的**双路 PCIe 树**（`--topology pcie-tree`）节点上，`first-fit` 的多卡局部性为 `33.33%`，`topology-aware` 优先把 2 卡放同一 PCIe Switch、4 卡放同一 NUMA 节点，多卡局部性提升至 `74.67%`。
+
+### `sim_gang.py`：2 × 8 卡集群（`gang` vs `sequential`）
+
 ```
 ======================================================================
-Scheduling Simulation: topology-aware
+Gang Scheduling Simulation: GANG (2 nodes × 8 GPUs = 16 GPUs)
 ======================================================================
-Completed jobs:             100
-Fragmentation rate:         68.28%
-Avg queue time (seconds):   106.98
-Total idle GPU hours:       6811.28
-Topology-aware placements:  71.00%
-======================================================================
-```
-
-碎片率说明：两种策略产生相同的碎片率，因为碎片主要来自小作业独占整卡。不同的是拓扑感知策略能更多地在相邻 GPU 上放置多 GPU 作业，降低通信延迟。
-
-### sim_gang.py 输出示例
-
-**Gang 模式（全部一起调度）**：
-```
-======================================================================
-Gang Scheduling Simulation: GANG
-======================================================================
-Jobs (pods=2, gpus/pod=2):
+Jobs (pods=2, gpus/pod=4):
   Completed:              50
   Deadlocked:             0
   Deadlock rate:          0.00%
-  Avg queue time (sec):   41.35
+  Avg queue time (sec):   99.54
+======================================================================
+
+======================================================================
+Gang Scheduling Simulation: SEQUENTIAL (2 nodes × 8 GPUs = 16 GPUs)
+======================================================================
+Jobs (pods=2, gpus/pod=4):
+  Completed:              2
+  Deadlocked:             48
+  Deadlock rate:          96.00%
+  GPUs held at deadlock:  16 / 16 (4 partial jobs)
+  Avg queue time (sec):   1.21
 ======================================================================
 ```
 
-**Sequential 模式（增量调度）**：
-```
-======================================================================
-Gang Scheduling Simulation: SEQUENTIAL
-======================================================================
-Jobs (pods=2, gpus/pod=2):
-  Completed:              50
-  Deadlocked:             0
-  Deadlock rate:          0.00%
-  Avg queue time (sec):   83.90
-======================================================================
-```
+- `sequential` 模式下，4 个等待中的分布式作业各抢到 1 个 4 卡 Pod（合计占满 16/16 张卡）并互相等待第 2 个 Pod，且无运行中作业能释放资源，触发永久部分占卡死锁。
+- `gang` 模式下，仅当整个 PodGroup 可同时放满才原子绑定，50 个作业全部完成、零死锁。
 
-Gang 模式优势：所有 Pod 一起调度，避免部分 Pod 得不到资源导致的死锁。排队时间约为顺序模式的一半。
-
-### test_sched.py 输出示例
+### `test_sched.py`
 
 ```
-✓ test_first_fit_baseline: PASS
-  Completed: 50, Frag: 71.7%
-✓ test_topology_aware_baseline: PASS
-  Topo-aware placements: 76.0%
-✓ test_reproducibility: PASS
-✓ test_different_strategies_differ: PASS
-  First-fit topo ratio: 71.0%
-  Topo-aware ratio:     71.0%
-✓ test_gang_scheduling_baseline: PASS
-  Completed: 50, Deadlock: 0.0%
-✓ test_sequential_scheduling_baseline: PASS
-  Completed: 50, Deadlock: 0.0%
-✓ test_gang_vs_sequential_queue_time: PASS
-  Gang avg queue: 97.64s
-  Sequential avg queue: 198.24s
-  Gang faster: True
-✓ test_reproducibility_gang: PASS
-✓ test_fragmentation_correlated_with_job_size: PASS
-  Fragmentation rate: 60.9%
-
-✓ All tests passed
+8/8 tests passed
 ```
-
-测试覆盖：
-1. first-fit 与 topology-aware 基准测试
-2. 复现 Gandiva (OSDI 2018) 的 gang 调度优势
-3. 复现 Philly (ATC 2019) 的碎片率与作业大小关系（50-70%）
-4. 复现 Tiresias (NSDI 2019) 的排队时间行为
-
-### inspect_k8s_gpu.sh 输出示例
-
-需要一个配置了 kubectl 的 Kubernetes 集群。输出包括：
-- 节点 GPU 容量与可分配资源
-- GPU 相关的 node label（如 `nvidia.com/gpu-count`）
-- GPU Operator pod 状态
-- Device Plugin 资源报告
-- 当前运行的 GPU pod 列表
-
-## 原理
-
-### First-fit 装箱
-
-最简单的贪心算法：按照 GPU 编号顺序 0-7 扫描，找到第一个空槽就放。
-
-优点：实现简单，无额外开销。
-缺点：碎片多，多 GPU 作业经常被打散到拓扑上不相邻的 GPU，通信延迟高。
-
-### 拓扑感知调度
-
-利用 H100 节点的 NVLink 双环拓扑：每个 GPU 最多连接 2-3 个邻居，通过 BFS 优先选择相邻的可用 GPU 形成连通子图。
-
-优点：多 GPU 作业能落到通信高效的位置，同时保持线性时间复杂度。
-缺点：当碎片严重时，某些 GPU 可能被孤立。
-
-### 排队与碎片
-
-- **碎片率** = (总 GPU 时数 - 被使用的 GPU 时数) / 总 GPU 时数
-  - 反映资源浪费：一个需要 2 卡的作业独占 8 卡时，产生 75% 碎片
-- **排队时间** = 调度时刻 - 提交时刻
-  - 作业到达后要等多久才能开始运行，主要取决于其他作业何时释放卡
-- **拓扑感知率** = 在拓扑相邻 GPU 上的多卡作业数 / 总多卡作业数
 
 ## 参考文献
 
-- NVIDIA GPU Operator：https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/
-- NVIDIA k8s-device-plugin：https://github.com/NVIDIA/k8s-device-plugin
-- Gandiva (OSDI 2018)：集群调度与碎片最小化
-- Tiresias (NSDI 2019)：作业队列与调度延迟分析
-- Philly (ATC 2019)：微软集群的资源利用率分析
+- NVIDIA DGX H100 User Guide: https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html
+- Kubernetes Resource Bin Packing: https://kubernetes.io/docs/concepts/scheduling-eviction/resource-bin-packing/
+- Kubernetes Gang Scheduling: https://kubernetes.io/docs/concepts/scheduling-eviction/gang-scheduling/
+- Kueue (ClusterQueue & waitForPodsReady): https://kueue.sigs.k8s.io/docs/
+- Volcano PodGroup: https://volcano.sh/en/docs/podgroup/
+- NVIDIA GPU Operator & k8s-device-plugin: https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/overview.html
+- Jeon et al., Philly Cluster Analysis (USENIX ATC 2019): https://www.usenix.org/system/files/atc19-jeon.pdf
