@@ -1,177 +1,192 @@
-"""单元测试：注意力流量账本与在线 softmax 精度。
+"""注意力流量、算力账本、在线 softmax 与 MUFU exp 单元测试。
 
-测试覆盖：
-  1. 标准注意力 vs 分块融合的 HBM 流量对比（FlashAttention-1 论文数字）
-  2. 在线 softmax 与朴素 softmax 的精度（Milakov & Gimelshein 2019）
-  3. 流量预测与时间账本的物理合理性（单调性、量纲）
-  4. H100 注意力下界（Dao et al. 2022 Table 3）
-
-核心数字来源：
-  [1] Dao et al. (2022) "FlashAttention: Fast and Memory-Efficient Exact Attention"，Table 1 & 3
-  [2] Milakov & Gimelshein (2019) "Online normalizer calculation for softmax"
-  [3] Dao et al. (2023) "FlashAttention-2: Faster Accurate Attention"，§3.2
-  [4] NVIDIA H100 官方规格（验证于 2026-11-02）
+运行：python3 test_attn.py  或  pytest test_attn.py
 """
-import sys
-import os
 import math
+import os
+import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
-from specs import get
-
-# Import from sim modules
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sim_attn import naive_attn_hbm, blocked_attn_hbm
-from sim_online_softmax import online_softmax_stats, exp_cost_estimate
+
+from specs import get as get_gpu
+from sim_attn import blocked_attn_hbm, naive_attn_hbm
+from sim_online_softmax import (
+    exp_cost_estimate,
+    get_mufu_spec,
+    io_lower_analysis,
+    max_block_size_for_sram,
+    online_softmax_stats,
+)
 
 
-def test_naive_attn_basic():
-    """Test 1: 标准注意力的基本流量计算。"""
-    # N=1024, d=64, heads=32
-    acc = naive_attn_hbm(seq_len=1024, head_dim=64, num_heads=32)
-
-    # 单头：读 (2*1024*64 + 3*1024*1024)*2 = 8.8 MB，写 (1024*1024 + 1024*64)*2 = 2.2 MB
-    # 32 头：总 0.281 GB
-    assert 0.27 < acc.hbm_total_gb < 0.30, f"Expected ~0.281 GB, got {acc.hbm_total_gb}"
-    print("✓ Test 1: naive_attn 基本计算 OK")
-
-
-def test_blocked_vs_naive_reduction():
-    """Test 2: 分块融合 vs 标准注意力的流量削减（FA1 论文数据）。
-
-    Dao et al. (2022): 大 N 时 FA1 改进显著。使用 H100 标准设置：
-      N=8192, d=128, heads=32, block_size=256
-      标准：17.4 GB，FA1：4.5 GB，约 3.9x 改进。
-    """
+def test_naive_attn_exact_reads_and_writes():
+    """标准三段式 (N=8192, d=128, 32 heads, BF16)：读 (3Nd+2N²)*2*32=8.79 GB，写 (Nd+2N²)*2*32=8.66 GB，总 17.45 GB。"""
     n, d, heads = 8192, 128, 32
-    block_size = 256
+    acc = naive_attn_hbm(seq_len=n, head_dim=d, num_heads=heads)
 
-    naive = naive_attn_hbm(seq_len=n, head_dim=d, num_heads=heads)
-    blocked = blocked_attn_hbm(seq_len=n, head_dim=d, num_heads=heads, block_size=block_size)
-
-    # 标准注意力：~17 GB（N² 项主导）
-    assert 16.5 < naive.hbm_total_gb < 18.0, f"Expected naive ~17.4 GB, got {naive.hbm_total_gb}"
-
-    # 分块融合：~4-5 GB（O(N×d) 主导）
-    assert 4.0 < blocked.hbm_total_gb < 5.0, f"Expected blocked ~4.5 GB, got {blocked.hbm_total_gb}"
-
-    # 改进倍数应在 3-4x
-    improvement = naive.hbm_total_gb / blocked.hbm_total_gb
-    assert 3.5 < improvement < 4.5, f"Expected improvement ~3.9x, got {improvement:.1f}x"
-    print(f"✓ Test 2: 流量削减 {improvement:.1f}x OK")
+    exp_reads = (3 * n * d + 2 * n * n) * 2 * heads / 1e9
+    exp_writes = (n * d + 2 * n * n) * 2 * heads / 1e9
+    assert abs(acc.hbm_reads_gb - exp_reads) < 1e-6
+    assert abs(acc.hbm_writes_gb - exp_writes) < 1e-6
+    assert abs(acc.hbm_total_gb - (exp_reads + exp_writes)) < 1e-6
+    assert 17.4 < acc.hbm_total_gb < 17.5
+    print('✓ test_naive_attn_exact_reads_and_writes')
 
 
-def test_h100_attn_lower_bound():
-    """Test 3: H100 上 N=8192, d=128, 32 头的 IO 下界（Dao et al. 2022）。
-
-    标准注意力：16.25 GB（32 头）
-    IO 下界公式：(Nd + N²/M) × 2 × heads = (8192×128 + 8192²/49152) × 2 × 32 ≈ 67 MB
-    """
+def test_compute_flops_includes_two_gemms_and_heads():
+    """全注意力 FLOPs = 4*N²*d*heads（Q@K^T 与 P@V 两个 GEMM）；H100 (989 TFLOPS) 下 N=8192,d=128,32头 = 1111.7 μs (~1.11 ms)。"""
     n, d, heads = 8192, 128, 32
-    sram_bytes = 96 * 1024
-    dtype_bytes = 2
+    acc = naive_attn_hbm(n, d, heads, causal=False)
+    assert acc.total_flops() == 4 * n * n * d * heads
+    t_h100_us = acc.ops_if_compute(989.0)
+    expected_us = (4 * n * n * d * heads) / (989.0 * 1e12) * 1e6
+    assert abs(t_h100_us - expected_us) < 1e-4
+    assert 1100.0 < t_h100_us < 1125.0  # ~1.11 ms，绝非 17.4 μs
 
-    # 标准注意力（32 头）
-    acc_naive = naive_attn_hbm(seq_len=n, head_dim=d, num_heads=heads)
-    naive_total = acc_naive.hbm_total_gb
-
-    # IO 下界（单头，再乘以 heads）
-    M = sram_bytes // dtype_bytes
-    io_lower_single = (n * d + n * n / M) * dtype_bytes / 1e9
-    io_lower = io_lower_single * heads
-
-    assert 16.0 < naive_total < 18.0, f"Expected ~16.25 GB, got {naive_total:.2f} GB"
-    assert io_lower < 0.1, f"Expected ~0.067 GB, got {io_lower:.4f} GB"
-
-    print(f"✓ Test 3: H100 IO 下界 {naive_total:.1f} GB -> {io_lower:.4f} GB OK")
+    # 因果掩码减半
+    acc_causal = naive_attn_hbm(n, d, heads, causal=True)
+    assert acc_causal.total_flops() == acc.total_flops() // 2
+    assert abs(acc_causal.ops_if_compute(989.0) - t_h100_us / 2.0) < 1e-4
+    print('✓ test_compute_flops_includes_two_gemms_and_heads')
 
 
-def test_online_softmax_blocks():
-    """Test 4: 在线 softmax 块分割统计。
+def test_blocked_fa2_traffic_and_causal():
+    """FA2 外扫 Q (B=256, N=8192, d=128, 32 heads)：读 4.36 GB + 写 0.067 GB = 4.43 GB，相对标准削减 ~3.94x。"""
+    n, d, heads, bs = 8192, 128, 32, 256
+    naive = naive_attn_hbm(n, d, heads)
+    blocked = blocked_attn_hbm(n, d, heads, block_size=bs)
 
-    Milakov & Gimelshein (2019)：N=1024, block_size=128
-      块数 = 8，每 token 重缩放 7 次。
-    """
-    stats = online_softmax_stats(seq_len=1024, head_dim=128, block_size=128)
+    num_q = math.ceil(n / bs)  # 32
+    exp_reads = (1 + 2 * num_q) * n * d * 2 * heads / 1e9
+    exp_writes = n * d * 2 * heads / 1e9
+    assert abs(blocked.hbm_reads_gb - exp_reads) < 1e-6
+    assert abs(blocked.hbm_writes_gb - exp_writes) < 1e-6
+    assert abs(blocked.hbm_total_gb - (exp_reads + exp_writes)) < 1e-6
 
-    assert stats['num_blocks'] == 8, f"Expected 8 blocks, got {stats['num_blocks']}"
-    assert stats['rescales_per_token'] == 7, f"Expected 7 rescales/token, got {stats['rescales_per_token']}"
-    assert stats['total_rescales'] == 1024 * 7, f"Rescales mismatch"
+    ratio = naive.hbm_total_gb / blocked.hbm_total_gb
+    assert 3.9 < ratio < 4.0
 
-    print("✓ Test 4: 在线 softmax 块统计 OK")
-
-
-def test_exp_cost_estimate():
-    """Test 5: exp 计算成本估计（H100 MUFU）。
-
-    H100：16 exp/cycle，132 SM，~3.67 GHz → 79 GigaExp/s
-    N=8192，block_size=256：32 块，每 token 31 次重缩放 exp + 32×8192 次 softmax exp
-    总 ≈ 8192×31 + 8192×32 ≈ 512K exp → 32.3 μs（按 exp_tflops=16）
-    """
-    n = 8192
-    num_blocks = (n + 256 - 1) // 256  # 32
-
-    exp_us = exp_cost_estimate(seq_len=n, num_blocks=num_blocks, exp_tflops=16)
-
-    # 实际测量：应在 30-35 μs 范围
-    assert 25 < exp_us < 40, f"Expected exp cost ~32 μs, got {exp_us:.1f} μs"
-    print(f"✓ Test 5: exp 成本 {exp_us:.1f} μs OK")
+    # 因果掩码使 K/V 读次近似减半
+    blocked_c = blocked_attn_hbm(n, d, heads, block_size=bs, causal=True)
+    assert blocked_c.hbm_total_gb < blocked.hbm_total_gb * 0.55
+    print('✓ test_blocked_fa2_traffic_and_causal')
 
 
-def test_time_monotonicity():
-    """Test 6: 时间账本的物理合理性。
+def test_online_softmax_numerical_equivalence():
+    """数值验证在线 softmax 与标准 two-pass softmax 在双精度下完全等价（误差 < 1e-12）。"""
+    scores = [float((i * 37 % 101) - 50) / 10.0 for i in range(512)]
+    values = [float((i * 19 % 73) - 36) / 10.0 for i in range(512)]
 
-    - 序列长度增加，时间增加（单调性）
-    - 强度越高（块越小），读写次数越多（权衡）
-    - HBM 流量随 N² 扩展（朴素）或 N 扩展（分块）
-    """
-    gpu = get('h100-sxm')
+    # 标准 two-pass softmax 加权和
+    m_all = max(scores)
+    exps_all = [math.exp(s - m_all) for s in scores]
+    l_all = sum(exps_all)
+    ref_out = sum(e * v for e, v in zip(exps_all, values)) / l_all
 
-    # 序列长度单调性：8K vs 16K
-    acc_8k = naive_attn_hbm(seq_len=8192, head_dim=128, num_heads=32)
-    acc_16k = naive_attn_hbm(seq_len=16384, head_dim=128, num_heads=32)
+    # 分块在线 softmax（block_size = 64）
+    m = -float('inf')
+    l = 0.0
+    o = 0.0
+    for start in range(0, len(scores), 64):
+        s_blk = scores[start:start + 64]
+        v_blk = values[start:start + 64]
+        m_new = max(m, max(s_blk))
+        alpha = math.exp(m - m_new) if m > -float('inf') else 0.0
+        l *= alpha
+        o *= alpha
+        for s, v in zip(s_blk, v_blk):
+            e = math.exp(s - m_new)
+            l += e
+            o += e * v
+        m = m_new
+    online_out = o / l
 
-    t_8k = acc_8k.time_us(gpu.hbm_tbs)
-    t_16k = acc_16k.time_us(gpu.hbm_tbs)
+    assert abs(online_out - ref_out) < 1e-12, f'online={online_out} vs ref={ref_out}'
+    print('✓ test_online_softmax_numerical_equivalence')
 
-    assert t_16k > t_8k, f"Time should increase with seq_len: {t_8k} vs {t_16k}"
-    # 16K 约 4 倍流量，时间也应 ~4 倍（忽略常数项）
-    ratio = t_16k / t_8k
-    assert 3.5 < ratio < 4.5, f"Expected ~4x time ratio, got {ratio:.2f}x"
 
-    # 分块大小影响：更小的块 → 更多重读 K/V → 更高时间
-    acc_b64 = blocked_attn_hbm(seq_len=8192, head_dim=128, num_heads=32, block_size=64)
-    acc_b512 = blocked_attn_hbm(seq_len=8192, head_dim=128, num_heads=32, block_size=512)
+def test_mufu_exp_cost_real_h100_and_b200():
+    """H100 MUFU (132 SM × 16 exp/cyc × 1.83 GHz = 3865 GExp/s) 执行 N=8192, 32 heads 全部 N² exp 约 557.7 μs。"""
+    spec_h100 = get_mufu_spec('h100-sxm')
+    assert spec_h100['smem_kb'] == 227
+    assert spec_h100['sm'] == 132
+    assert abs(spec_h100['clock_ghz'] - 1.83) < 0.01
 
-    t_b64 = acc_b64.time_us(gpu.hbm_tbs)
-    t_b512 = acc_b512.time_us(gpu.hbm_tbs)
+    n, bs, heads = 8192, 256, 32
+    stats = online_softmax_stats(n, 128, bs, heads)
+    assert stats['num_blocks'] == 32
+    assert stats['rescales_per_token'] == 31
+    assert stats['softmax_exps'] == n * n * heads
+    assert stats['total_exps'] == (n * n + n * 31) * heads
 
-    assert t_b64 > t_b512, f"Smaller block should need more time: {t_b64} vs {t_b512}"
-    print("✓ Test 6: 时间单调性 OK")
+    exp_us = exp_cost_estimate(n, stats['num_blocks'], heads, 'h100-sxm')
+    expected_us = ((n * n + n * 31) * heads) / (132 * 16 * 1.83e9) * 1e6
+    assert abs(exp_us - expected_us) < 1e-4
+    # MUFU exp ~558 μs 约占 H100 Tensor Core 矩阵乘下限 (1112 μs) 的 50%，是真实瓶颈
+    assert 500.0 < exp_us < 600.0
+
+    # B200 (148 SM, 1.85 GHz) MUFU 吞吐略高于 H100，但 Tensor Core 算力翻倍导致 exp/GEMM 占比更高
+    exp_b200 = exp_cost_estimate(n, stats['num_blocks'], heads, 'b200')
+    assert exp_b200 < exp_us
+    print('✓ test_mufu_exp_cost_real_h100_and_b200')
+
+
+def test_io_lower_bound_and_sram_defaults():
+    """H100 默认 SRAM 227 KiB（非 96 KB）；绝对下限 4Nd = 0.268 GB，满足 4Nd < FA2 < 标准三段式。"""
+    res = io_lower_analysis(8192, 128, 32, 'h100-sxm')
+    assert res['sram_kb'] == 227
+    exp_4nd_gb = 4 * 8192 * 128 * 2 * 32 / 1e9  # 0.268435456 GB
+    assert abs(res['io_4nd_gb'] - exp_4nd_gb) < 1e-6
+    assert res['io_4nd_gb'] < res['blocked_gb'] < res['naive_gb']
+
+    # H100 (227 KiB) 能装下的最大块大小严格大于 A100 (163 KiB)
+    b_h100 = max_block_size_for_sram(227, 128)
+    b_a100 = max_block_size_for_sram(163, 128)
+    assert b_h100 > b_a100 > 128
+    print('✓ test_io_lower_bound_and_sram_defaults')
+
+
+def test_scaling_and_monotonicity():
+    """序列长度加倍：标准三段式流量近似 ×4；分块大小增大：FA2 HBM 流量严格递减。"""
+    h100 = get_gpu('h100-sxm')
+    t8 = naive_attn_hbm(8192, 128, 32).time_us(h100.hbm_tbs)
+    t16 = naive_attn_hbm(16384, 128, 32).time_us(h100.hbm_tbs)
+    assert 3.9 < t16 / t8 < 4.05
+
+    prev_gb = float('inf')
+    for bs in [64, 128, 256, 512]:
+        gb = blocked_attn_hbm(8192, 128, 32, bs).hbm_total_gb
+        assert gb < prev_gb, f'B={bs} ({gb:.2f} GB) 应严格小于前档 ({prev_gb:.2f} GB)'
+        prev_gb = gb
+    print('✓ test_scaling_and_monotonicity')
 
 
 def run_all_tests():
-    """Run all tests and report results."""
     tests = [
-        test_naive_attn_basic,
-        test_blocked_vs_naive_reduction,
-        test_h100_attn_lower_bound,
-        test_online_softmax_blocks,
-        test_exp_cost_estimate,
-        test_time_monotonicity,
+        test_naive_attn_exact_reads_and_writes,
+        test_compute_flops_includes_two_gemms_and_heads,
+        test_blocked_fa2_traffic_and_causal,
+        test_online_softmax_numerical_equivalence,
+        test_mufu_exp_cost_real_h100_and_b200,
+        test_io_lower_bound_and_sram_defaults,
+        test_scaling_and_monotonicity,
     ]
-
-    for i, test in enumerate(tests, 1):
+    passed = 0
+    failed = 0
+    for test in tests:
         try:
             test()
+            passed += 1
         except AssertionError as e:
-            print(f"✗ Test {i} FAILED: {e}")
-            return False
-
-    print(f"\n{len(tests)} tests passed ✓")
-    return True
+            print(f'✗ {test.__name__}: {e}')
+            failed += 1
+        except Exception as e:
+            print(f'✗ {test.__name__}: {type(e).__name__}: {e}')
+            failed += 1
+    print(f'\n结果：{passed} 通过，{failed} 失败')
+    return failed == 0
 
 
 if __name__ == '__main__':
-    success = run_all_tests()
-    sys.exit(0 if success else 1)
+    sys.exit(0 if run_all_tests() else 1)

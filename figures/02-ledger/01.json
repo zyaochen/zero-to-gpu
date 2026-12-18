@@ -1,0 +1,54 @@
+{
+  "type": "roofline",
+  "title": "H100 SXM 屋顶线：拐点左侧等带宽，右侧才拼算力",
+  "subtitle": "BF16 稠密算力与 HBM3 带宽（对数坐标）；实线为理论峰值，虚线为持续实测上限",
+  "source": "来源：NVIDIA H100 SXM Datasheet（2023）；Williams et al. (2009) Roofline Model；Bekman ML Engineering",
+  "roofs": [
+    {
+      "name": "理论 989 TFLOPS · 3.35 TB/s",
+      "peak": 989,
+      "bandwidth": 3.35,
+      "tone": "main",
+      "ridge": "理论拐点 295"
+    },
+    {
+      "name": "持续 786 TFLOPS · 3.02 TB/s",
+      "peak": 786,
+      "bandwidth": 3.02,
+      "tone": "contrast",
+      "dashed": true,
+      "ridge": "实测拐点 260"
+    }
+  ],
+  "points": [
+    {
+      "label": "ReLU 64M",
+      "x": 0.25,
+      "y": 0.75,
+      "tone": "risk"
+    },
+    {
+      "label": "1-tok LayerNorm",
+      "x": 1.0,
+      "y": 3.0,
+      "tone": "risk"
+    },
+    {
+      "label": "64-tok Decode",
+      "x": 62.7,
+      "y": 185,
+      "tone": "contrast"
+    },
+    {
+      "label": "GEMM 4096³",
+      "x": 1365,
+      "y": 786,
+      "tone": "good",
+      "emph": true
+    }
+  ],
+  "regions": [
+    "带宽受限",
+    "算力受限"
+  ]
+}

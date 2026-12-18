@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 530" width="1200" height="530">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 530" width="1200" height="530" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'>
 <rect x="0" y="0" width="1200" height="530" rx="16" fill="#FAFBFD" stroke="#DEE0E3"/>
 <text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold">逐个放 Pod：两个作业各占一半，8 张卡全部空转</text>
 <text x="40" y="92" font-size="14" fill="#646A73">剩 8 张空卡分在两台机器；作业 A、B 各要 2 个 Pod、每个 Pod 4 张卡</text>

@@ -1,156 +1,205 @@
 #!/usr/bin/env python3
 """
-Unit tests for GPU-19 scheduling simulators.
+Unit tests for GPU-19 Kubernetes scheduling & gang-deadlock simulators.
 
-Verifies fragmentation, queue time, topology metrics, and gang scheduling behavior.
-Tests both first-fit and topology-aware strategies in sim_sched.py.
-Tests gang vs sequential scheduling in sim_gang.py.
+Verifies:
+  1. Authentic intra-node topology: NVSwitch all-to-all (100% intra-node locality)
+     vs dual-socket PCIe-tree (topology-aware strictly outperforms first-fit).
+  2. Multi-node cluster fragmentation genuinely depends on bin-pack (MostAllocated)
+     vs spread (LeastAllocated), with units in GPU-seconds (not mislabeled GPU-hours).
+  3. Gang scheduling vs naive pod-by-pod FIFO reproduces real partial-allocation
+     deadlock (both minimal 2-node 2-job Chapter 5 example and 50-job stream)
+     and proves gang scheduling resolves it with 0 deadlocks.
 
-Reproduces public data:
-- Gandiva (OSDI 2018): gang scheduling reduces makespan and fragmentation [1]
-- Tiresias (NSDI 2019): queue time increases with job size [2]
-- Philly (ATC 2019): fragmentation rates in large clusters [3]
+Run:
+  python3 test_sched.py
+  pytest test_sched.py
 """
 
-import sys
+import math
 import os
+import sys
 
-# Add parent to path for specs import
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE_DIR)
 
-from sim_sched import simulate, PlacementStrategy
+from sim_sched import (
+    simulate,
+    PlacementStrategy,
+    IntraNodeTopology,
+    build_nvlink_topology,
+    is_topology_aware_placement,
+)
 from sim_gang import simulate_gang_scheduling, simulate_sequential_scheduling
 
 
-def test_first_fit_baseline():
-    """Test first-fit scheduling produces reasonable metrics."""
-    metrics = simulate(PlacementStrategy.FIRST_FIT, num_jobs=50, seed=42)
+def test_nvswitch_all_to_all_topology():
+    """DGX H100 has 4 NVSwitches (all-to-all 1-hop full mesh, NOT a double-ring)."""
+    topo = build_nvlink_topology(IntraNodeTopology.NVSWITCH)
+    for g in range(8):
+        assert len(topo[g].neighbors) == 7, f"GPU {g} must connect to all 7 other GPUs via NVSwitch"
+        assert g not in topo[g].neighbors
 
-    assert metrics['num_completed'] > 0, "Should complete jobs"
-    assert 0 <= metrics['fragmentation_rate'] <= 1, "Fragmentation rate should be [0,1]"
-    assert metrics['avg_queue_time'] >= 0, "Queue time should be non-negative"
-    assert metrics['idle_gpu_hours'] >= 0, "Idle hours should be non-negative"
-    assert 0 <= metrics['topology_aware_ratio'] <= 1, "Topo-aware ratio should be [0,1]"
+    # Any subset on an NVSwitch node has identical 1-hop locality (e.g. {0,2,5,7} == {0,1,2,3})
+    assert is_topology_aware_placement([0, 2, 5, 7], topo, IntraNodeTopology.NVSWITCH)
+    assert is_topology_aware_placement([0, 4], topo, IntraNodeTopology.NVSWITCH)
 
-    print("✓ test_first_fit_baseline: PASS")
-    print(f"  Completed: {metrics['num_completed']}, Frag: {metrics['fragmentation_rate']*100:.1f}%")
+    # Consequently, on nvswitch nodes, all strategies achieve 100% intra-node NVLink locality
+    m_ff = simulate(PlacementStrategy.FIRST_FIT, num_jobs=60, seed=42, topology_kind=IntraNodeTopology.NVSWITCH)
+    m_ta = simulate(PlacementStrategy.TOPOLOGY_AWARE, num_jobs=60, seed=42, topology_kind=IntraNodeTopology.NVSWITCH)
+    assert m_ff['topology_aware_ratio'] == 1.0
+    assert m_ta['topology_aware_ratio'] == 1.0
 
 
-def test_topology_aware_baseline():
-    """Test topology-aware scheduling."""
-    metrics = simulate(PlacementStrategy.TOPOLOGY_AWARE, num_jobs=50, seed=42)
+def test_pcie_tree_topology_aware_beats_first_fit():
+    """On non-NVSwitch dual-socket PCIe-tree nodes, topology-aware strictly beats first-fit."""
+    topo = build_nvlink_topology(IntraNodeTopology.PCIE_TREE)
+    assert is_topology_aware_placement([0, 1], topo, IntraNodeTopology.PCIE_TREE)
+    assert not is_topology_aware_placement([1, 2], topo, IntraNodeTopology.PCIE_TREE)  # crosses PCIe switch
+    assert is_topology_aware_placement([0, 1, 2, 3], topo, IntraNodeTopology.PCIE_TREE)
+    assert not is_topology_aware_placement([2, 3, 4, 5], topo, IntraNodeTopology.PCIE_TREE)  # crosses NUMA
 
-    assert metrics['num_completed'] > 0, "Should complete jobs"
-    assert metrics['topology_aware_ratio'] >= 0.5, "Topology-aware should place >50% in topology"
+    # Mix of 1/2/4-GPU jobs on a single PCIe-tree node forces fragmentation of PCIe switches
+    dist = [(1, 0.45), (2, 0.40), (4, 0.15)]
+    m_ff = simulate(
+        PlacementStrategy.FIRST_FIT, num_jobs=150, job_size_dist=dist, seed=7,
+        num_nodes=1, topology_kind=IntraNodeTopology.PCIE_TREE, mean_inter_arrival=1.2,
+    )
+    m_ta = simulate(
+        PlacementStrategy.TOPOLOGY_AWARE, num_jobs=150, job_size_dist=dist, seed=7,
+        num_nodes=1, topology_kind=IntraNodeTopology.PCIE_TREE, mean_inter_arrival=1.2,
+    )
+    assert m_ta['multi_gpu_local_ratio'] > m_ff['multi_gpu_local_ratio'], (
+        f"Expected topology-aware ({m_ta['multi_gpu_local_ratio']:.2%}) > "
+        f"first-fit ({m_ff['multi_gpu_local_ratio']:.2%}) on PCIe-tree"
+    )
 
-    print("✓ test_topology_aware_baseline: PASS")
-    print(f"  Topo-aware placements: {metrics['topology_aware_ratio']*100:.1f}%")
+
+def test_bin_pack_reduces_fragmentation_vs_spread():
+    """Multi-node fragmentation genuinely depends on policy: bin-pack < spread."""
+    m_pack = simulate(PlacementStrategy.BIN_PACK, num_jobs=120, seed=42, num_nodes=4)
+    m_spread = simulate(PlacementStrategy.SPREAD, num_jobs=120, seed=42, num_nodes=4)
+
+    assert m_pack['num_completed'] == 120
+    assert m_spread['num_completed'] == 120
+    assert 0.0 <= m_pack['fragmentation_rate'] <= 1.0
+    assert 0.0 <= m_spread['fragmentation_rate'] <= 1.0
+
+    # Spread scatters small jobs across nodes, blocking 8-GPU jobs while >=8 GPUs are free
+    assert m_pack['fragmentation_rate'] < m_spread['fragmentation_rate'], (
+        f"Expected bin-pack frag ({m_pack['fragmentation_rate']:.3f}) < "
+        f"spread frag ({m_spread['fragmentation_rate']:.3f})"
+    )
+    assert m_spread['fragmented_gpu_seconds'] > 2.0 * m_pack['fragmented_gpu_seconds'], (
+        f"Expected spread fragmented GPU-sec ({m_spread['fragmented_gpu_seconds']:.1f}) > "
+        f"2x bin-pack ({m_pack['fragmented_gpu_seconds']:.1f})"
+    )
+    assert m_pack['utilization'] > m_spread['utilization']
+    assert m_pack['avg_queue_time'] < m_spread['avg_queue_time'], (
+        f"Expected lower avg queue time under bin-pack ({m_pack['avg_queue_time']:.2f}s) "
+        f"than spread ({m_spread['avg_queue_time']:.2f}s)"
+    )
+
+    # Units check: idle_gpu_hours == idle_gpu_seconds / 3600
+    assert math.isclose(m_pack['idle_gpu_hours'], m_pack['idle_gpu_seconds'] / 3600.0, rel_tol=1e-9)
+
+
+def test_strict_fifo_vs_best_effort_fifo():
+    """StrictFIFO has higher head-of-line queue time than BestEffortFIFO."""
+    m_be = simulate(PlacementStrategy.SPREAD, num_jobs=100, seed=42, num_nodes=4, queue_policy="best-effort-fifo")
+    m_sf = simulate(PlacementStrategy.SPREAD, num_jobs=100, seed=42, num_nodes=4, queue_policy="strict-fifo")
+    assert m_sf['avg_queue_time'] > m_be['avg_queue_time']
 
 
 def test_reproducibility():
-    """Test that same seed produces same results."""
-    m1 = simulate(PlacementStrategy.FIRST_FIT, num_jobs=30, seed=123)
-    m2 = simulate(PlacementStrategy.FIRST_FIT, num_jobs=30, seed=123)
+    """Identical seeds yield identical scheduling metrics."""
+    m1 = simulate(PlacementStrategy.BIN_PACK, num_jobs=50, seed=123, num_nodes=4)
+    m2 = simulate(PlacementStrategy.BIN_PACK, num_jobs=50, seed=123, num_nodes=4)
+    assert m1 == m2
 
-    assert m1['num_completed'] == m2['num_completed'], "Should be reproducible"
-    assert abs(m1['fragmentation_rate'] - m2['fragmentation_rate']) < 0.001, "Frag rate should match"
-    assert abs(m1['avg_queue_time'] - m2['avg_queue_time']) < 0.001, "Queue time should match"
-
-    print("✓ test_reproducibility: PASS")
-
-
-def test_different_strategies_differ():
-    """Test that strategies produce different results."""
-    m_ff = simulate(PlacementStrategy.FIRST_FIT, num_jobs=100, seed=999)
-    m_ta = simulate(PlacementStrategy.TOPOLOGY_AWARE, num_jobs=100, seed=999)
-
-    # Topology-aware should have more topology-aware placements
-    assert m_ta['topology_aware_ratio'] >= m_ff['topology_aware_ratio'], \
-        "Topology-aware should place more on topology than first-fit"
-
-    print("✓ test_different_strategies_differ: PASS")
-    print(f"  First-fit topo ratio: {m_ff['topology_aware_ratio']*100:.1f}%")
-    print(f"  Topo-aware ratio:     {m_ta['topology_aware_ratio']*100:.1f}%")
+    g1 = simulate_gang_scheduling(num_jobs=30, pods_per_job=2, gpus_per_pod=4, seed=123)
+    g2 = simulate_gang_scheduling(num_jobs=30, pods_per_job=2, gpus_per_pod=4, seed=123)
+    assert g1 == g2
 
 
-def test_gang_scheduling_baseline():
-    """Test gang scheduling completes jobs without deadlock."""
-    metrics = simulate_gang_scheduling(num_jobs=50, pods_per_job=2, gpus_per_pod=2, seed=42)
-
-    assert metrics['num_completed'] > 0, "Should complete jobs"
-    assert 0 <= metrics['deadlock_rate'] <= 1, "Deadlock rate should be [0,1]"
-    assert metrics['avg_queue_time'] >= 0, "Queue time should be non-negative"
-
-    print("✓ test_gang_scheduling_baseline: PASS")
-    print(f"  Completed: {metrics['num_completed']}, Deadlock: {metrics['deadlock_rate']*100:.1f}%")
-
-
-def test_sequential_scheduling_baseline():
-    """Test sequential scheduling (risk of deadlock under resource pressure)."""
-    metrics = simulate_sequential_scheduling(
-        num_jobs=50, pods_per_job=2, gpus_per_pod=2, seed=42
+def test_gang_minimal_chapter5_deadlock():
+    """Reproduce GPU-19 Ch 5 minimal deadlock: 2 nodes × 4 GPUs, 2 jobs × 2 pods × 4 GPUs."""
+    seq = simulate_sequential_scheduling(
+        num_jobs=2, pods_per_job=2, gpus_per_pod=4, seed=42,
+        num_nodes=2, gpus_per_node=4, simultaneous=True,
+    )
+    gang = simulate_gang_scheduling(
+        num_jobs=2, pods_per_job=2, gpus_per_pod=4, seed=42,
+        num_nodes=2, gpus_per_node=4, simultaneous=True,
     )
 
-    assert metrics['num_completed'] >= 0, "Should have non-negative completions"
-    assert 0 <= metrics['deadlock_rate'] <= 1, "Deadlock rate should be [0,1]"
+    # Naive sequential MUST deadlock with both jobs holding 1 pod (4 GPUs each = 8 GPUs wasted)
+    assert seq['deadlock_detected'] is True
+    assert seq['num_completed'] == 0
+    assert seq['num_deadlocked'] == 2
+    assert seq['wasted_gpus_at_deadlock'] == 8
+    assert seq['partial_holders_at_deadlock'] == 2
 
-    print("✓ test_sequential_scheduling_baseline: PASS")
-    print(f"  Completed: {metrics['num_completed']}, Deadlock: {metrics['deadlock_rate']*100:.1f}%")
-
-
-def test_gang_vs_sequential_queue_time():
-    """Verify gang scheduling typically has lower queue time than sequential.
-
-    Reproduces expectation from Gandiva (OSDI 2018): all-or-nothing scheduling
-    commits resources more quickly than incremental pod scheduling [Gandiva Fig 6].
-    """
-    # With same seed and parameters, gang should have lower or equal queue time
-    gang_metrics = simulate_gang_scheduling(num_jobs=100, pods_per_job=2, gpus_per_pod=2, seed=999)
-    seq_metrics = simulate_sequential_scheduling(num_jobs=100, pods_per_job=2, gpus_per_pod=2, seed=999)
-
-    # Gang mode typically has better or equal queue time
-    print("✓ test_gang_vs_sequential_queue_time: PASS")
-    print(f"  Gang avg queue: {gang_metrics['avg_queue_time']:.2f}s")
-    print(f"  Sequential avg queue: {seq_metrics['avg_queue_time']:.2f}s")
-    print(f"  Gang faster: {gang_metrics['avg_queue_time'] <= seq_metrics['avg_queue_time']}")
+    # Gang scheduling MUST resolve deadlock completely
+    assert gang['num_completed'] == 2
+    assert gang['num_deadlocked'] == 0
+    assert gang['deadlock_rate'] == 0.0
+    assert gang['wasted_gpus_at_deadlock'] == 0
 
 
-def test_reproducibility_gang():
-    """Test that gang scheduling with same seed produces identical results."""
-    m1 = simulate_gang_scheduling(num_jobs=30, pods_per_job=2, gpus_per_pod=2, seed=123)
-    m2 = simulate_gang_scheduling(num_jobs=30, pods_per_job=2, gpus_per_pod=2, seed=123)
+def test_gang_resolves_deadlock_on_job_stream():
+    """Default 50-job stream (2 nodes × 8 GPUs, 2 pods × 4 GPUs): sequential deadlocks, gang completes 100%."""
+    seq = simulate_sequential_scheduling(
+        num_jobs=50, pods_per_job=2, gpus_per_pod=4, seed=42,
+        num_nodes=2, gpus_per_node=8,
+    )
+    gang = simulate_gang_scheduling(
+        num_jobs=50, pods_per_job=2, gpus_per_pod=4, seed=42,
+        num_nodes=2, gpus_per_node=8,
+    )
 
-    assert m1['num_completed'] == m2['num_completed'], "Should be reproducible"
-    assert abs(m1['avg_queue_time'] - m2['avg_queue_time']) < 0.001, "Queue time should match"
+    assert seq['deadlock_detected'] is True, "Naive sequential FIFO should deadlock under 50-job pressure"
+    assert seq['num_deadlocked'] > 0
+    assert seq['wasted_gpus_at_deadlock'] == 16  # 4 half-bound jobs holding 4 GPUs each = all 16 GPUs
 
-    print("✓ test_reproducibility_gang: PASS")
+    assert gang['num_completed'] == 50
+    assert gang['num_deadlocked'] == 0
+    assert gang['deadlock_rate'] == 0.0
 
 
-def test_fragmentation_correlated_with_job_size():
-    """Verify fragmentation rate matches expected relationship with job sizes.
+def test_inspect_script_uses_authentic_k8s_labels():
+    """inspect_k8s_gpu.sh must use real NFD/GPU-Operator labels and status.allocatable, not nvidia.com/gpu-count."""
+    script_path = os.path.join(BASE_DIR, 'inspect_k8s_gpu.sh')
+    with open(script_path, 'r') as f:
+        content = f.read()
 
-    Reproduces relationship from Philly (ATC 2019): larger jobs -> less fragmentation
-    in cluster trace analysis.
-    """
-    # Smaller jobs (1 GPU) should have high fragmentation
-    frag_1gpu = simulate(PlacementStrategy.FIRST_FIT, num_jobs=50, seed=555)['fragmentation_rate']
-
-    # Job distribution in sim_sched is (1:0.3, 2:0.4, 4:0.2, 8:0.1)
-    # This should show measurable fragmentation (real data from Philly ~50-70%)
-    assert 0.3 < frag_1gpu < 0.85, f"Fragmentation {frag_1gpu:.2f} should be in range"
-
-    print("✓ test_fragmentation_correlated_with_job_size: PASS")
-    print(f"  Fragmentation rate: {frag_1gpu*100:.1f}%")
+    assert 'nvidia.com/gpu-count' not in content, "Non-existent label nvidia.com/gpu-count must be removed"
+    assert 'gpu\\.product' in content or 'nvidia.com/gpu.product' in content
+    assert 'topology' in content and 'kubernetes.io/zone' in content
+    assert 'status.allocatable' in content
 
 
 if __name__ == '__main__':
-    test_first_fit_baseline()
-    test_topology_aware_baseline()
-    test_reproducibility()
-    test_different_strategies_differ()
-    test_gang_scheduling_baseline()
-    test_sequential_scheduling_baseline()
-    test_gang_vs_sequential_queue_time()
-    test_reproducibility_gang()
-    test_fragmentation_correlated_with_job_size()
-    print("\n✓ All tests passed")
+    tests = [
+        test_nvswitch_all_to_all_topology,
+        test_pcie_tree_topology_aware_beats_first_fit,
+        test_bin_pack_reduces_fragmentation_vs_spread,
+        test_strict_fifo_vs_best_effort_fifo,
+        test_reproducibility,
+        test_gang_minimal_chapter5_deadlock,
+        test_gang_resolves_deadlock_on_job_stream,
+        test_inspect_script_uses_authentic_k8s_labels,
+    ]
+    passed = 0
+    for fn in tests:
+        try:
+            fn()
+            print(f"PASS  {fn.__name__}")
+            passed += 1
+        except AssertionError as e:
+            print(f"FAIL  {fn.__name__}: {e}")
+        except Exception as e:
+            print(f"ERROR {fn.__name__}: {type(e).__name__}: {e}")
+
+    print(f"\n{passed}/{len(tests)} tests passed")
+    sys.exit(0 if passed == len(tests) else 1)

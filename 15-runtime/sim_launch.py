@@ -11,8 +11,8 @@ Core model:
 
   T_fused = 1 * fused_kernel_time + launch_interval (one big kernel, one launch)
 
-Parameters (H100 SXM public measurements, unit: microseconds):
-  - launch_interval: 5 us per PyTorch/CUDA runtime launch [1][2]
+Parameters (unit: microseconds):
+  - launch_interval: 5 us typical CPU kernel launch overhead (3-10 us range) [1][2]
   - fused_epilogue_reduction: 30% time savings typical for elementwise+reduction fused chains [3]
   - record_sync_cost: included in eager re-execution during graph recording
 
@@ -27,9 +27,11 @@ Usage:
   python3 sim_launch.py graph --kernels 2000 --kernel-us 1 --launch-us 5 --replays 1000
   python3 sim_launch.py compare
 
-[1] PyTorch CUDA semantics: https://docs.pytorch.org/docs/stable/notes/cuda.html#cuda-semantics
-[2] CUDA Runtime API overhead measurements: ~3-10 us dispatch, ~5 us launch [NVIDIA tuning guides]
-[3] torch.compile & TorchInductor fusion: elementwise+reduction typically 30-40% overhead reduction
+[1] NVIDIA Technical Blog, Getting Started with CUDA Graphs (2019):
+    https://developer.nvidia.com/blog/cuda-graphs/ (V100 launch overhead measurements)
+[2] PyTorch CUDA semantics (async execution model):
+    https://docs.pytorch.org/docs/main/notes/cuda.html
+[3] Ansel et al., PyTorch 2, ASPLOS 2024: https://pytorch.org/assets/pytorch2-2.pdf
 """
 import argparse
 import sys
@@ -38,19 +40,22 @@ import sys
 def eager_timeline(num_kernels, kernel_us, launch_us):
     """Eager execution: launch + compute overlap model.
     GPU is busy for kernel_time, CPU spends launch_us between launches.
-    If launch_us > kernel_us, bubbles appear.
+    If launch_us > kernel_us, inter-kernel bubbles appear: (num_kernels - 1) * (launch_us - kernel_us).
+    If launch_us <= kernel_us, subsequent launches are hidden behind GPU compute;
+    only the initial launch latency is exposed.
     """
+    if num_kernels <= 0:
+        return {'wall_clock': 0.0, 'compute': 0.0, 'bubbles': 0.0, 'bubble_pct': 0.0}
     compute_time = num_kernels * kernel_us
     if launch_us > kernel_us:
-        # Each gap between kernels creates a bubble
         bubble_per_gap = launch_us - kernel_us
         total_bubbles = (num_kernels - 1) * bubble_per_gap
         wall_clock = compute_time + total_bubbles
     else:
-        # Launch hidden behind compute
-        wall_clock = compute_time + (num_kernels - 1) * launch_us
+        # Subsequent launches hidden behind compute; only initial launch latency exposed
+        wall_clock = compute_time + launch_us
 
-    bubble_fraction = 0.0 if wall_clock == 0 else max(0, (wall_clock - compute_time) / wall_clock)
+    bubble_fraction = 0.0 if wall_clock == 0 else max(0.0, (wall_clock - compute_time) / wall_clock)
     return {'wall_clock': wall_clock, 'compute': compute_time, 'bubbles': wall_clock - compute_time,
             'bubble_pct': bubble_fraction * 100}
 
@@ -136,33 +141,38 @@ def cmd_fusion(args):
 
 
 def cmd_compare(args):
-    """Side-by-side comparison of eager, graph, fusion."""
+    """Side-by-side comparison of eager, graph, fusion over the same step count."""
     nk = args.kernels
     kernel_us = 1
     launch_us = 5
+    num_replays = 100
+    total_steps = num_replays + 1  # 1 record/warmup step + 100 replay steps
 
-    print(f"\nThree regimes: eager vs CUDA Graph vs fusion")
+    print(f"\nThree regimes: eager vs CUDA Graph vs fusion ({total_steps} total steps)")
     print(f"Scenario: {nk} kernels × {kernel_us} us each, {launch_us} us launch interval\n")
 
     eager_res = eager_timeline(nk, kernel_us, launch_us)
-    graph_res = graph_replay_cost(nk, kernel_us, launch_us, 100)
+    graph_res = graph_replay_cost(nk, kernel_us, launch_us, num_replays)
     fused_res = fused_kernel_time(nk, kernel_us, fused_overhead_fraction=0.3)
 
-    print(f"Eager execution (100 steps):")
-    print(f"  Wall clock:    {eager_res['wall_clock'] * 100:8.0f} us")
-    print(f"  Compute time:  {eager_res['compute'] * 100:8.0f} us")
-    print(f"  Bubbles:       {eager_res['bubbles'] * 100:8.0f} us ({eager_res['bubble_pct']:.1f}%)")
+    eager_total = eager_res['wall_clock'] * total_steps
+    fused_total = fused_res * total_steps
 
-    print(f"\nCUDA Graph (record + 100 replays):")
+    print(f"Eager execution ({total_steps} steps):")
+    print(f"  Wall clock:    {eager_total:8.0f} us")
+    print(f"  Compute time:  {eager_res['compute'] * total_steps:8.0f} us")
+    print(f"  Bubbles:       {eager_res['bubbles'] * total_steps:8.0f} us ({eager_res['bubble_pct']:.1f}%)")
+
+    print(f"\nCUDA Graph (1 record + {num_replays} replays = {total_steps} steps):")
     print(f"  Record:        {graph_res['record']:8.0f} us")
     print(f"  Replay (each): {graph_res['replay_cost']:8.0f} us")
     print(f"  Total:         {graph_res['total']:8.0f} us")
-    print(f"  Speedup vs eager: {eager_res['wall_clock'] * 100 / graph_res['total']:6.2f}x")
+    print(f"  Speedup vs eager: {graph_res['speedup']:6.2f}x")
 
-    print(f"\nFusion (compiled into 1 kernel, 100 steps):")
+    print(f"\nFusion (compiled into 1 kernel, {total_steps} steps):")
     print(f"  Per-step:      {fused_res:8.0f} us")
-    print(f"  Total (100):   {fused_res * 100:8.0f} us")
-    print(f"  Speedup vs eager: {eager_res['wall_clock'] * 100 / (fused_res * 100):6.2f}x")
+    print(f"  Total ({total_steps}):   {fused_total:8.0f} us")
+    print(f"  Speedup vs eager: {eager_total / fused_total:6.2f}x")
 
 
 def main():

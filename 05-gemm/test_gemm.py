@@ -1,264 +1,211 @@
-"""GEMM 模拟器测试：验证访存计算和性能指标的正确性。
+"""GEMM 与占用率模拟器单元测试：严格验证公式、数值精度、单调性与硬件边界。
 
-测试 sim_gemm.py 和 sim_occupancy.py 中的计算公式，包括：
-1. 朴素 GEMM 的访存字节数（依据：Roofline 论文，Berkeley）
-2. 分块优化的效果（依据：Boehm 的 10 步 CUDA GEMM）
-3. 线程分块数据复用（依据：Volkov 2008，寄存器分块）
-4. 占用率与寄存器使用（依据：NVIDIA CUDA 编程指南）
+运行：python3 test_gemm.py  或  pytest test_gemm.py
 """
-import sys
 import os
+import sys
 
-# 导入被测模块
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
-from specs import get as get_gpu
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# 添加当前目录以导入 sim_gemm 和 sim_occupancy
+from specs import get as get_gpu
 import sim_gemm
 import sim_occupancy
 
 
-def test_flops_calculation():
-    """验证 FLOP 计算：2MNK 公式。
-
-    依据：对称矩阵乘 C[i,j] = sum(A[i,k] * B[k,j])，k=0..K-1
-    每个 C 元素 = K 次乘法 + K-1 次加法 ≈ 2K 次操作
-    总计 M*N 个 C 元素，所以总 FLOP = 2*M*N*K
-    """
-    state = sim_gemm.GEMMState(m=1024, n=1024, k=1024)
-    expected_flops = 2 * 1024 * 1024 * 1024
-    actual_flops = state.flops()
-    assert actual_flops == expected_flops, f'FLOP 计算错误：{actual_flops} != {expected_flops}'
-    print('✓ test_flops_calculation')
-
-
-def test_min_gbytes():
-    """验证最少访存字节数（理想情况）。
-
-    依据：每个矩阵元素最少从 HBM 读一次（写一次 C）。
-    M=4096, N=4096, K=4096, FP32:
-    A[M×K] = 4M*K 字节，B[K×N] = 4K*N 字节，C[M×N] = 4M*N 字节
-    = 4*(M*K + K*N + M*N) = 4*K*(M+N) + 4*M*N
-    """
+def test_flops_and_min_gbytes():
+    """验证 4096^3 FP32 的 FLOP (137.44 GFLOP) 和访存下限 (201.33 MB)。"""
     state = sim_gemm.GEMMState(m=4096, n=4096, k=4096, dtype_bytes=4)
-    min_bytes_mb, _ = state.min_gbytes()
-
-    # 理论值
-    a_bytes = 4096 * 4096 * 4
-    b_bytes = 4096 * 4096 * 4
-    c_bytes = 4096 * 4096 * 4
-    expected_mb = (a_bytes + b_bytes + c_bytes) / 1e6
-
-    assert abs(min_bytes_mb - expected_mb) < 0.1, f'最小访存计算错误：{min_bytes_mb} vs {expected_mb}'
-    print('✓ test_min_gbytes')
+    assert state.flops() == 2 * 4096**3
+    min_mb, _ = state.min_gbytes()
+    expected_mb = 3 * 4096 * 4096 * 4 / 1e6  # 201.326592 MB
+    assert abs(min_mb - expected_mb) < 1e-6
+    print('✓ test_flops_and_min_gbytes')
 
 
-def test_naive_gbytes_larger_than_min():
-    """验证朴素 GEMM 的访存 >= 最小访存（现实总是更坏）。
-
-    朴素 GEMM 每次计算都从全局读，所以访存远大于最小值。
-    """
-    state = sim_gemm.GEMMState(m=1024, n=1024, k=1024)
-    min_bytes, _ = state.min_gbytes()
-    naive_bytes, _ = state.naive_gbytes()
-
-    assert naive_bytes >= min_bytes, f'朴素访存应 >= 最小值：{naive_bytes} < {min_bytes}'
-    assert naive_bytes / min_bytes > 10, '朴素访存应远大于最小值'
-    print('✓ test_naive_gbytes_larger_than_min')
+def test_naive_gbytes_and_intensity():
+    """朴素 4096^3 FP32：访存 549,822.9 MB，算术强度 ~0.25 FLOP/B。"""
+    state = sim_gemm.GEMMState(m=4096, n=4096, k=4096, dtype_bytes=4)
+    naive_mb, _ = state.naive_gbytes()
+    expected_mb = (2 * 4096**3 + 4096**2) * 4 / 1e6
+    assert abs(naive_mb - expected_mb) < 1e-3
+    ai = state.flops() / (naive_mb * 1e6)
+    assert abs(ai - 0.25) < 0.001
+    print('✓ test_naive_gbytes_and_intensity')
 
 
-def test_blocked_reduces_access():
-    """验证分块能减少全局访存。
+def test_blocked_actual_traffic_not_lower_bound():
+    """128×128 分块 4096^3 FP32 实际访存应为 ~4,362.1 MB（A+B ~4.29 GB + C 67.1 MB），绝非 201.3 MB 下限。"""
+    state = sim_gemm.GEMMState(m=4096, n=4096, k=4096, dtype_bytes=4)
+    min_mb, _ = state.min_gbytes()
+    naive_mb, _ = state.naive_gbytes()
+    blocked_mb, _ = state.blocked_gbytes(128, 128, 8)
 
-    依据：Boehm 论文，分块后全局访存主要是加载 A 和 B 一次，
-    而不是每个 C 元素都重复加载。
-    """
-    state = sim_gemm.GEMMState(m=2048, n=2048, k=2048)
-    naive_bytes, _ = state.naive_gbytes()
-    blocked_bytes, _ = state.blocked_gbytes(block_m=128, block_n=128, block_k=8)
+    # A 读 32 遍 + B 读 32 遍 + C 写 1 遍 = 65 * 4096^2 * 4 B = 4362.07616 MB
+    expected_mb = (32 * 4096 * 4096 + 32 * 4096 * 4096 + 4096 * 4096) * 4 / 1e6
+    assert abs(blocked_mb - expected_mb) < 1e-4
+    assert min_mb < blocked_mb < naive_mb
 
-    assert blocked_bytes <= naive_bytes, f'分块访存应 <= 朴素：{blocked_bytes} > {naive_bytes}'
-    print('✓ test_blocked_reduces_access')
-
-
-def test_arithmetic_intensity_increases():
-    """验证分块优化后算术强度增加。
-
-    算术强度 = FLOP / 访存字节数
-    分块减少访存，强度增加。
-    """
-    state = sim_gemm.GEMMState(m=4096, n=4096, k=4096)
-    flops = state.flops()
-
-    naive_bytes, _ = state.naive_gbytes()
-    intensity_naive = flops / (naive_bytes * 1e6)
-
-    blocked_bytes, _ = state.blocked_gbytes(block_m=128, block_n=128, block_k=8)
-    intensity_blocked = flops / (blocked_bytes * 1e6)
-
-    assert intensity_blocked > intensity_naive, f'分块强度应更高：{intensity_blocked} <= {intensity_naive}'
-    print('✓ test_arithmetic_intensity_increases')
+    # 强度约 31.51 FLOP/B（忽略 C 时精确为 32.0），跨过 H100 FP32 拐点 20
+    ai = state.flops() / (blocked_mb * 1e6)
+    assert 31.4 < ai < 31.6
+    print('✓ test_blocked_actual_traffic_not_lower_bound')
 
 
-def test_h100_ridge_point():
-    """验证 H100 的 Roofline 拐点。
-
-    依据：NVIDIA 官方规格
-    H100 BF16：989 TFLOPS，3.35 TB/s
-    拐点 = 峰值算力 / 带宽 = 989 / 3.35 ≈ 295 FLOP/字节
-    """
-    gpu = get_gpu('h100-sxm')
-    ridge = gpu.ridge(dtype='bf16')
-
-    # 允许 5% 误差
-    expected_ridge = 989 / 3.35
-    assert abs(ridge - expected_ridge) / expected_ridge < 0.05, f'H100 拐点计算错误：{ridge} vs {expected_ridge}'
-    print('✓ test_h100_ridge_point')
-
-
-def test_thread_tile_reuse_increases():
-    """验证线程分块增加数据复用。
-
-    依据：Volkov 寄存器分块论文
-    线程分块 TM×TN 越大，每个 A、B 元素被访问的次数越多。
-    """
-    state = sim_gemm.GEMMState(m=4096, n=4096, k=4096)
-
-    # TM=1,TN=1 时数据复用最少
-    intensity1, desc1 = state.thread_tile_reduction(thread_m=1, thread_n=1, block_k=8)
-
-    # TM=8,TN=8 时数据复用增加
-    intensity2, desc2 = state.thread_tile_reduction(thread_m=8, thread_n=8, block_k=8)
-
-    # 更大的线程分块应该有更好的强度（数据复用）
-    assert intensity2 >= intensity1, f'较大分块强度应更好：{intensity2} < {intensity1}'
-    print('✓ test_thread_tile_reuse_increases')
+def test_blocked_monotonicity_with_tile_size():
+    """分块尺寸增大 -> 实际 HBM 流量严格递减、算术强度严格递增。"""
+    state = sim_gemm.GEMMState(m=4096, n=4096, k=4096, dtype_bytes=4)
+    tiles = [(1, 1), (32, 32), (64, 64), (128, 128), (256, 128)]
+    prev_mb = float('inf')
+    prev_ai = 0.0
+    for bm, bn in tiles:
+        mb, _ = state.blocked_gbytes(bm, bn, 8)
+        ai = state.flops() / (mb * 1e6)
+        assert mb < prev_mb, f'{bm}×{bn} 访存 {mb} 应严格小于前档 {prev_mb}'
+        assert ai > prev_ai, f'{bm}×{bn} 强度 {ai} 应严格大于前档 {prev_ai}'
+        prev_mb = mb
+        prev_ai = ai
+    print('✓ test_blocked_monotonicity_with_tile_size')
 
 
-def test_occupancy_register_tradeoff():
-    """验证占用率与寄存器的权衡。
+def test_fp32_vs_bf16_ridge_point():
+    """区分执行路径峰值：H100 FP32 = 67 TFLOPS (拐点 20.0)，BF16 Tensor Core = 989 TFLOPS (拐点 295.2)。"""
+    h100 = get_gpu('h100-sxm')
+    fp32_peak, _ = sim_gemm.peak_tflops_for_dtype('h100-sxm', 4)
+    bf16_peak, _ = sim_gemm.peak_tflops_for_dtype('h100-sxm', 2)
 
-    依据：NVIDIA CUDA 编程指南第 5 章
-    累加器越多，占用率越低。
-    """
+    assert fp32_peak == 67.0
+    assert bf16_peak == 989.0
+    assert abs(fp32_peak / h100.hbm_tbs - 20.0) < 0.01
+    assert abs(bf16_peak / h100.hbm_tbs - 295.22) < 0.1
+    assert bf16_peak > fp32_peak * 10
+    print('✓ test_fp32_vs_bf16_ridge_point')
+
+
+def test_thread_tile_smem_reuse_exact():
+    """线程分块 8×8 相对 1×1 将每乘加 SMEM 读次数降为 1/8（片上强度严格 8 倍）。"""
+    state = sim_gemm.GEMMState(m=4096, n=4096, k=4096, dtype_bytes=4)
+    ai_1x1, _ = state.thread_tile_reduction(1, 1, block_k=8)
+    ai_4x4, _ = state.thread_tile_reduction(4, 4, block_k=8)
+    ai_8x8, _ = state.thread_tile_reduction(8, 8, block_k=8)
+
+    assert abs(ai_1x1 - 0.25) < 1e-6
+    assert abs(ai_4x4 - 1.00) < 1e-6
+    assert abs(ai_8x8 - 2.00) < 1e-6
+    assert abs(ai_8x8 / ai_1x1 - 8.0) < 1e-6
+
+    # 16×16 = 256 累加器 > 255 每线程硬上限 -> 拒绝并返回 0
+    ai_spill, desc_spill = state.thread_tile_reduction(16, 16, block_k=8)
+    assert ai_spill == 0.0 and '255' in desc_spill
+    print('✓ test_thread_tile_smem_reuse_exact')
+
+
+def test_h100_occupancy_multi_block_exact():
+    """复现 GPU-05 第 5 章表：H100 (64 warp/SM, 64K regs)，block=256 (8 warp)，按多块驻留算占用率。"""
     analyzer = sim_occupancy.GEMMRegisterAnalysis()
+    assert analyzer.max_warps_per_sm == 64
 
-    # TM=1, TN=1 时寄存器少，占用率高
-    _, _, occ_small, _ = analyzer.occupancy_analysis(block_size=256, thread_m=1, thread_n=1)
+    # (regs_per_thread, expected_blocks, expected_warps, expected_occ_pct)
+    cases = [
+        (32, 8, 64, 100.0),
+        (64, 4, 32, 50.0),
+        (128, 2, 16, 25.0),
+        (192, 1, 8, 12.5),
+    ]
+    for regs, exp_blocks, exp_warps, exp_occ in cases:
+        res = analyzer.occupancy_from_resources(block_size=256, regs_per_thread=regs, smem_per_block=0)
+        assert res['resident_blocks'] == exp_blocks, f'regs={regs}: {res}'
+        assert res['active_warps'] == exp_warps, f'regs={regs}: {res}'
+        assert abs(res['occupancy_pct'] - exp_occ) < 1e-6, f'regs={regs}: {res}'
 
-    # TM=8, TN=8 时寄存器多，占用率低
-    _, _, occ_large, _ = analyzer.occupancy_analysis(block_size=256, thread_m=8, thread_n=8)
+    # 复现 GPU-03 第 2.4 节：block=256, regs=32, smem=48 KiB (+1 KiB 保留 = 49 KiB -> 228//49 = 4 块 = 50%)
+    res_smem = analyzer.occupancy_from_resources(block_size=256, regs_per_thread=32, smem_per_block=48 * 1024)
+    assert res_smem['resident_blocks'] == 4
+    assert res_smem['active_warps'] == 32
+    assert abs(res_smem['occupancy_pct'] - 50.0) < 1e-6
+    print('✓ test_h100_occupancy_multi_block_exact')
 
-    assert occ_small >= occ_large, f'占用率应随累加器增加而降低：{occ_small} < {occ_large}'
-    print('✓ test_occupancy_register_tradeoff')
 
-
-def test_register_calculation_monotonic():
-    """验证寄存器使用随线程分块单调增加。"""
+def test_occupancy_register_monotonicity_and_spill():
+    """线程分块越大 -> 寄存器严格增加、占用率单调非递增；16×16 触发寄存器溢出标记。"""
     analyzer = sim_occupancy.GEMMRegisterAnalysis()
-
     prev_regs = 0
+    prev_occ = 101.0
     for tm in [1, 2, 4, 8]:
-        regs = analyzer.regs_per_thread_for_tile(thread_m=tm, thread_n=tm)
-        assert regs >= prev_regs, f'寄存器应单调增加：{regs} < {prev_regs}'
+        regs = analyzer.regs_per_thread_for_tile(tm, tm, dtype_bytes=4)
+        _, _, occ, _ = analyzer.occupancy_analysis(block_size=256, thread_m=tm, thread_n=tm)
+        assert regs > prev_regs
+        assert 0.0 <= occ <= prev_occ
         prev_regs = regs
+        prev_occ = occ
 
-    print('✓ test_register_calculation_monotonic')
+    # 1×1 应能达到 100%，8×8 应显著低于 1×1（~25%）
+    _, _, occ_1x1, _ = analyzer.occupancy_analysis(256, 1, 1)
+    _, _, occ_8x8, _ = analyzer.occupancy_analysis(256, 8, 8)
+    assert occ_1x1 == 100.0
+    assert occ_8x8 == 25.0
 
-
-def test_occupancy_reasonable_range():
-    """验证占用率在合理范围内（0-100%）。"""
-    analyzer = sim_occupancy.GEMMRegisterAnalysis()
-
-    for tm in range(1, 17):
-        for tn in range(1, 17):
-            if tm * tn > 256:
-                continue
-            _, _, occ, _ = analyzer.occupancy_analysis(block_size=256, thread_m=tm, thread_n=tn)
-            assert 0 <= occ <= 100, f'占用率超出范围：{occ}%'
-
-    print('✓ test_occupancy_reasonable_range')
-
-
-def test_small_matrix_special_case():
-    """验证小矩阵的特殊情况（M<block_m 等）。"""
-    state = sim_gemm.GEMMState(m=64, n=64, k=64)
-
-    # 不应崩溃
-    flops = state.flops()
-    assert flops == 2 * 64 * 64 * 64
-
-    min_bytes, _ = state.min_gbytes()
-    assert min_bytes > 0
-
-    blocked_bytes, _ = state.blocked_gbytes(block_m=128, block_n=128, block_k=8)
-    assert blocked_bytes > 0
-
-    print('✓ test_small_matrix_special_case')
-
-
-def test_zero_dimension_handled():
-    """验证零维度或极端情况的处理。"""
-    # 极小矩阵
-    state = sim_gemm.GEMMState(m=1, n=1, k=1)
-    assert state.flops() == 2
-
-    min_bytes, _ = state.min_gbytes()
-    assert min_bytes > 0
-
-    print('✓ test_zero_dimension_handled')
+    # 16×16 超过 255 寄存器硬上限
+    res_spill = analyzer.occupancy_from_resources(256, analyzer.regs_per_thread_for_tile(16, 16))
+    assert res_spill['spilled'] is True
+    print('✓ test_occupancy_register_monotonicity_and_spill')
 
 
 def test_shared_memory_h100_limits():
-    """验证 H100 共享内存限制（228 KB per SM, 227 KB per block with opt-in, 48 KB default）。
+    """验证 H100 共享内存常量（228 KiB/SM, 227 KiB/block opt-in, 48 KiB default）及超限判定。"""
+    assert sim_gemm.SMEM_PER_SM == 228 * 1024
+    assert sim_gemm.SMEM_PER_BLOCK_OPTIN == 227 * 1024
+    assert sim_gemm.SMEM_PER_BLOCK_DEFAULT == 48 * 1024
 
-    依据：NVIDIA Hopper 架构规范
-    """
-    # 验证常数定义
-    assert sim_gemm.SMEM_PER_SM == 228 * 1024, 'SMEM_PER_SM 应为 228 KB'
-    assert sim_gemm.SMEM_PER_BLOCK_OPTIN == 227 * 1024, 'SMEM_PER_BLOCK_OPTIN 应为 227 KB'
-    assert sim_gemm.SMEM_PER_BLOCK_DEFAULT == 48 * 1024, 'SMEM_PER_BLOCK_DEFAULT 应为 48 KB'
+    analyzer = sim_occupancy.GEMMRegisterAnalysis()
+    # 超过 227 KiB opt-in -> 无法驻留任何 block
+    res_over = analyzer.occupancy_from_resources(256, 32, smem_per_block=228 * 1024)
+    assert res_over['resident_blocks'] == 0
+    assert res_over['occupancy_pct'] == 0.0
 
-    # 128×128×8 FP32 双缓冲分块
-    # 单缓冲: 128*8*4 + 8*128*4 = 4096 + 4096 = 8192 B
-    # 双缓冲: 2 * 8192 = 16384 B = 16 KB (fits in opt-in limit)
-    bm, bn, bk = 128, 128, 8
-    dtype_bytes = 4
-    shmem_ab_single = (bm * bk + bk * bn) * dtype_bytes
-    shmem_double = shmem_ab_single * 2
+    # 128×128×8 FP32 单缓冲 8 KiB，低于 48 KiB 默认限制
+    state = sim_gemm.GEMMState(4096, 4096, 4096, dtype_bytes=4)
+    ai_def, _ = state.thread_tile_reduction(8, 8, block_k=8, use_optin=False)
+    assert ai_def > 0
 
-    assert shmem_double <= sim_gemm.SMEM_PER_BLOCK_OPTIN, \
-        f'128×128×8 双缓冲 ({shmem_double/1024:.1f} KB) 应适应 opt-in 限制'
-
-    # 验证线程分块检查可行性
-    state = sim_gemm.GEMMState(m=4096, n=4096, k=4096)
-    intensity, desc = state.thread_tile_reduction(thread_m=8, thread_n=8, block_k=8, use_optin=True)
-    assert intensity > 0, f'128×128×8 应在 opt-in 限制内可行，但返回: {desc}'
-
+    # BK=64 时 128×128×64 FP32 单缓冲 = 64 KiB > 48 KiB 默认限制，但 <= 227 KiB opt-in
+    ai_no_opt, _ = state.thread_tile_reduction(8, 8, block_k=64, use_optin=False)
+    ai_opt, _ = state.thread_tile_reduction(8, 8, block_k=64, use_optin=True)
+    assert ai_no_opt == 0.0
+    assert ai_opt > 0.0
     print('✓ test_shared_memory_h100_limits')
 
 
-def run_all_tests():
-    """运行所有测试。"""
-    tests = [
-        test_flops_calculation,
-        test_min_gbytes,
-        test_naive_gbytes_larger_than_min,
-        test_blocked_reduces_access,
-        test_arithmetic_intensity_increases,
-        test_h100_ridge_point,
-        test_thread_tile_reuse_increases,
-        test_occupancy_register_tradeoff,
-        test_register_calculation_monotonic,
-        test_occupancy_reasonable_range,
-        test_small_matrix_special_case,
-        test_zero_dimension_handled,
-        test_shared_memory_h100_limits,
-    ]
+def test_small_and_non_divisible_matrices():
+    """小矩阵与非整除尺寸的 ceil 边界正确。"""
+    state = sim_gemm.GEMMState(m=1, n=1, k=1, dtype_bytes=4)
+    assert state.flops() == 2
+    min_mb, _ = state.min_gbytes()
+    blocked_mb, _ = state.blocked_gbytes(128, 128, 8)
+    assert abs(blocked_mb - min_mb) < 1e-12
 
+    state2 = sim_gemm.GEMMState(m=300, n=300, k=300, dtype_bytes=4)
+    mb2, _ = state2.blocked_gbytes(128, 128, 8)
+    # ceil(300/128) = 3 -> A 读 3 遍 + B 读 3 遍 + C 写 1 遍 = 7 * 300^2 * 4 B
+    assert abs(mb2 - 7 * 300 * 300 * 4 / 1e6) < 1e-9
+    print('✓ test_small_and_non_divisible_matrices')
+
+
+def run_all_tests():
+    tests = [
+        test_flops_and_min_gbytes,
+        test_naive_gbytes_and_intensity,
+        test_blocked_actual_traffic_not_lower_bound,
+        test_blocked_monotonicity_with_tile_size,
+        test_fp32_vs_bf16_ridge_point,
+        test_thread_tile_smem_reuse_exact,
+        test_h100_occupancy_multi_block_exact,
+        test_occupancy_register_monotonicity_and_spill,
+        test_shared_memory_h100_limits,
+        test_small_and_non_divisible_matrices,
+    ]
     passed = 0
     failed = 0
-
     for test in tests:
         try:
             test()
@@ -269,11 +216,9 @@ def run_all_tests():
         except Exception as e:
             print(f'✗ {test.__name__}: {type(e).__name__}: {e}')
             failed += 1
-
     print(f'\n结果：{passed} 通过，{failed} 失败')
     return failed == 0
 
 
 if __name__ == '__main__':
-    success = run_all_tests()
-    sys.exit(0 if success else 1)
+    sys.exit(0 if run_all_tests() else 1)

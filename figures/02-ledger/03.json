@@ -1,0 +1,52 @@
+{
+  "type": "table",
+  "title": "峰值打折与单元切换：实测线和 FP32 屋顶都远低于标称",
+  "subtitle": "H100 BF16 持续实测 786 TFLOPS（79%）；非 Tensor Core 的 FP32 屋顶仅 67 TFLOPS、拐点 20",
+  "source": "来源：NVIDIA H100 / DGX B200 Datasheet；Bekman ML Engineering (MAMF/MSMF)；可达带宽按 0.9× 估算",
+  "columns": [
+    "执行路径 / 卡型",
+    "算力峰值",
+    "显存带宽",
+    "拐点 (FLOP/B)",
+    "占理论峰值 / 含义"
+  ],
+  "rows": [
+    [
+      "H100 BF16 Tensor Core（理论）",
+      "989 TFLOPS",
+      "3.35 TB/s",
+      "295",
+      "100% · 厂商理想上限"
+    ],
+    [
+      { "text": "H100 BF16（持续 MSMF）", "tone": "main", "bold": true },
+      { "text": "786 TFLOPS", "tone": "main", "bold": true },
+      "3.02 TB/s",
+      { "text": "260", "tone": "main", "bold": true },
+      "79% · 功耗墙下真卡参考线"
+    ],
+    [
+      { "text": "H100 FP32 标量（非 TC）", "tone": "risk", "bold": true },
+      { "text": "67 TFLOPS", "tone": "risk", "bold": true },
+      "3.35 TB/s",
+      { "text": "20", "tone": "risk", "bold": true },
+      "约 1/15 TC · 误用 FP32 屋顶骤降"
+    ],
+    [
+      "A100 SXM BF16（MAMF）",
+      "271 TFLOPS",
+      "1.84 TB/s",
+      "148",
+      "87% · 算力与通路相对均衡"
+    ],
+    [
+      "B200 BF16（持续 MSMF）",
+      "1,439 TFLOPS",
+      "7.20 TB/s",
+      "200",
+      "64% · 算力增幅高于片内通路"
+    ]
+  ],
+  "highlight_row": 1,
+  "tone": "main"
+}

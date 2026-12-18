@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'>
 <rect x="0" y="0" width="1200" height="440" rx="16" fill="#FAFBFD" stroke="#DEE0E3"/>
 <text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold">MoE 层的时间账：先减字节，再重叠，再均衡</text>
 <text x="40" y="92" font-size="14" fill="#646A73">每个 token、只算路由专家前向（us），按 FP8 稠密峰值和 IB 50 GB/s 估算，量级参考</text>

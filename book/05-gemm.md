@@ -200,7 +200,7 @@ load(A, B, k=0) -> smem[0]wait; __syncthreads()for (k = 0; k < K/BK; ++k) {  cur
 
 两级缓冲不是上限。cuda::memcpy_async 的流水线示例把级数做成模板参数 num_stages，默认值是 2[[4]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)；显存延迟越长、每段计算越短，越需要更多级在途，代价是共享内存按级数线性增加。
 
-![图](assets/05-gemm/fig-05.jpg)
+![双缓冲轮换两份共享内存：把下一段搬运藏到当前计算后面](assets/05-gemm/fig-05.svg)
 
 ### 共享内存的账
 
@@ -283,7 +283,7 @@ Boehm 的 A6000 实验做到 warp 分块、达到 cuBLAS 的 93.7% 时，还没�
 
 前几章的参数都在 M、N 两个方向上：子块 BM×BN 决定显存读量，线程分块 TM×TN 决定共享内存读量。本章转到 K 方向，回答两个问题：块内每一段取多长（BK），它决定共享内存占用和流水能不能盖住搬运；M、N 都很小、K 很长时，要不要把 K 切开交给多个线程块并行（split-K），否则卡上大部分 SM 没活干。
 
-![图](assets/05-gemm/fig-07.jpg)
+![BK 与流水级数推高共享内存：128×256×16 双缓冲顶到 48 KB](assets/05-gemm/fig-07.svg)
 
 ### BK 不改变显存读量，改变的是每段的节奏
 

@@ -1,0 +1,20 @@
+{
+  "type": "bars",
+  "title": "常见算子强度跨四个数量级：只有大矩阵乘和长 prefill 过拐点",
+  "subtitle": "H100 SXM BF16 算术强度（对数轴，单位 FLOP/B）；虚线为理论拐点 295 FLOP/B",
+  "source": "来源：NVIDIA GPU Performance Background Guide；sim_roofline.py（H100 SXM BF16 口径）",
+  "log": true,
+  "ref": {
+    "value": 295,
+    "label": "拐点 295"
+  },
+  "rows": [
+    { "label": "ReLU（64M BF16）", "value": 0.25, "tone": "risk", "note": "带宽受限" },
+    { "label": "Decode 1-tok 线性层", "value": 1.0, "tone": "risk", "note": "权重只用一次" },
+    { "label": "LayerNorm（8K×8K）", "value": 2.0, "tone": "risk", "note": "带宽受限" },
+    { "label": "4096³ 分块 64×64 片上", "value": 32, "tone": "contrast", "note": "片上 L2/SMEM 强度" },
+    { "label": "4096³ 分块 256×256 片上", "value": 128, "tone": "contrast", "note": "大分块复用更高" },
+    { "label": "GEMM 4096³ 全局", "value": 1365, "tone": "good", "note": "算力受限" },
+    { "label": "Prefill 注意力（8K 因果）", "value": 2048, "tone": "good", "note": "算力受限" }
+  ]
+}

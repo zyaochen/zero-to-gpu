@@ -1,0 +1,63 @@
+{
+  "type": "timeline",
+  "title": "双缓冲轮换两份共享内存：把下一段搬运藏到当前计算后面",
+  "subtitle": "4 段 K 迭代示意（设搬运与计算各 1t）；单缓冲串行需 8t，双缓冲重叠降至 5t，代价是 SMEM 翻倍",
+  "source": "来源：NVIDIA CUTLASS Efficient GEMM 文档；CUDA Programming Guide — Asynchronous Copies",
+  "axis": {
+    "min": 0,
+    "max": 8,
+    "ticks": [0, 1, 2, 3, 4, 5, 6, 7, 8],
+    "unit": "t"
+  },
+  "lanes": [
+    {
+      "label": "单缓冲（串行基线 8t）",
+      "spans": [
+        { "start": 0, "end": 1, "text": "搬k0", "tone": "base", "dashed": true },
+        { "start": 1, "end": 2, "text": "算k0", "tone": "base" },
+        { "start": 2, "end": 3, "text": "搬k1", "tone": "base", "dashed": true },
+        { "start": 3, "end": 4, "text": "算k1", "tone": "base" },
+        { "start": 4, "end": 5, "text": "搬k2", "tone": "base", "dashed": true },
+        { "start": 5, "end": 6, "text": "算k2", "tone": "base" },
+        { "start": 6, "end": 7, "text": "搬k3", "tone": "base", "dashed": true },
+        { "start": 7, "end": 8, "text": "算k3", "tone": "base" }
+      ]
+    },
+    {
+      "label": "双缓冲 · SMEM[0]",
+      "spans": [
+        { "start": 0, "end": 1, "text": "搬k0", "tone": "contrast" },
+        { "start": 1, "end": 2, "text": "供算k0", "tone": "base", "dashed": true },
+        { "start": 2, "end": 3, "text": "搬k2", "tone": "contrast" },
+        { "start": 3, "end": 4, "text": "供算k2", "tone": "base", "dashed": true }
+      ]
+    },
+    {
+      "label": "双缓冲 · SMEM[1]",
+      "spans": [
+        { "start": 1, "end": 2, "text": "搬k1", "tone": "contrast" },
+        { "start": 2, "end": 3, "text": "供算k1", "tone": "base", "dashed": true },
+        { "start": 3, "end": 4, "text": "搬k3", "tone": "contrast" },
+        { "start": 4, "end": 5, "text": "供算k3", "tone": "base", "dashed": true }
+      ]
+    },
+    {
+      "label": "双缓冲 · 计算单元（5t）",
+      "spans": [
+        { "start": 1, "end": 2, "text": "算k0", "tone": "good", "emph": true },
+        { "start": 2, "end": 3, "text": "算k1", "tone": "good" },
+        { "start": 3, "end": 4, "text": "算k2", "tone": "good" },
+        { "start": 4, "end": 5, "text": "算k3", "tone": "good" }
+      ]
+    }
+  ],
+  "markers": [
+    { "at": 5, "label": "双缓冲完工 (5t)", "tone": "good" },
+    { "at": 8, "label": "单缓冲完工 (8t)", "tone": "risk" }
+  ],
+  "legend": [
+    { "label": "异步搬运（LDGSTS / TMA）", "tone": "contrast" },
+    { "label": "乘加计算（连续满载）", "tone": "good" },
+    { "label": "串行基线 / SMEM 供读取", "tone": "base", "style": "dashed" }
+  ]
+}

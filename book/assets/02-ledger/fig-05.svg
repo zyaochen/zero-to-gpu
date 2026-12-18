@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 549" width="1200" height="549">
+<rect x="0" y="0" width="1200" height="549" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">融合 4 个逐元素算子：显存搬运和理论下限同降 4 倍</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">H100 SXM（3.35 TB/s），64M BF16 元素（128 MiB）；ReLU → GELU → Dropout → LayerNorm</text>
+<rect x="40" y="128" width="548" height="301" rx="12" fill="#FEF1F1" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="461.6" y="148" width="106.4" height="24" rx="12" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="pill"/>
+<text x="514.8" y="164.2" font-size="12" fill="#D83931" text-anchor="middle" data-role="pill">4 次 HBM 往返</text>
+<text x="60" y="168.5" font-size="20" fill="#D83931" font-weight="bold" data-role="card-title">× 分开跑（4 个 kernel）</text>
+<text x="60" y="191.6" font-size="13" fill="#646A73">每步中间结果都回写再读出 HBM</text>
+<line x1="60" y1="213" x2="568" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="247" font-size="14" fill="#646A73">每步 HBM 读写</text>
+<text x="568" y="247" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">各 256 MiB（读 + 写）</text>
+<line x1="60" y1="261" x2="568" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="285" font-size="14" fill="#646A73">总搬运量</text>
+<rect x="458.9" y="270" width="109.1" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="560" y="285" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">1,024 MiB</text>
+<line x1="60" y1="299" x2="568" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="323" font-size="14" fill="#646A73">理论下限</text>
+<rect x="474.4" y="308" width="93.6" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="560" y="323" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">320.5 µs</text>
+<line x1="60" y1="337" x2="568" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="361" font-size="14" fill="#646A73">kernel 发射次数</text>
+<text x="568" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">4 次</text>
+<line x1="60" y1="375" x2="568" y2="375" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="399" font-size="14" fill="#646A73">片上内存压力</text>
+<text x="568" y="399" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">低</text>
+<rect x="612" y="128" width="548" height="301" rx="12" fill="#F0FBEF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="624" y="127" width="524" height="3" rx="1.5" fill="#34C724" data-role="colorline"/>
+<rect x="1063.3" y="148" width="76.7" height="24" rx="12" fill="#E4FAE1" stroke="#8EE085" stroke-width="1" data-role="pill"/>
+<text x="1101.6" y="164.2" font-size="12" fill="#2EA121" text-anchor="middle" data-role="pill">提速 4.0×</text>
+<text x="632" y="168.5" font-size="20" fill="#2EA121" font-weight="bold" data-role="card-title">✓ 融合跑（1 个 kernel）</text>
+<text x="632" y="191.6" font-size="13" fill="#646A73">一次读入，片上连续完成 4 步再写出</text>
+<line x1="632" y1="213" x2="1140" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="247" font-size="14" fill="#646A73">每步 HBM 读写</text>
+<text x="1140" y="247" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">中间值留寄存器 / SMEM</text>
+<line x1="632" y1="261" x2="1140" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="285" font-size="14" fill="#646A73">总搬运量</text>
+<rect x="1047.3" y="270" width="92.7" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="285" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">256 MiB</text>
+<line x1="632" y1="299" x2="1140" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="323" font-size="14" fill="#646A73">理论下限</text>
+<rect x="1057.1" y="308" width="82.9" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="323" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">80.1 µs</text>
+<line x1="632" y1="337" x2="1140" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="361" font-size="14" fill="#646A73">kernel 发射次数</text>
+<text x="1140" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">1 次（摊销启动开销）</text>
+<line x1="632" y1="375" x2="1140" y2="375" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="399" font-size="14" fill="#646A73">片上内存压力</text>
+<text x="1140" y="399" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">需防寄存器溢出</text>
+<rect x="40" y="447" width="1120" height="38" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1" data-role="footline"/>
+<rect x="40" y="447" width="4" height="38" rx="2" fill="#FF8800"/>
+<text x="60" y="470" font-size="14" fill="#D46B08" font-weight="bold">边界：</text>
+<text x="114.4" y="468.9" font-size="14" fill="#1F2329">融合后算术强度仍在约 1 FLOP/B，依然带宽受限；进一步提速靠降精度（FP8 / FP4）减少每元素字节。</text>
+<text x="40" y="525" font-size="12" fill="#646A73" data-role="source">来源：NVIDIA GPU Performance Background Guide；sim_regime.py fuse --n 4（H100 SXM）</text>
+</svg>

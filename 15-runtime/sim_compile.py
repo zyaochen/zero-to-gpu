@@ -19,12 +19,14 @@ Subcommands:
 Usage:
   python3 sim_compile.py typical
   python3 sim_compile.py detail
-  python3 sim_compile.py sweep --batch 256 --d-model 4096
+  python3 sim_compile.py sweep --seq 1024 --d 4096 --ff 14336
 
-[1] H100 SXM HBM3 bandwidth: 3.35 TB/s, effective utilization ~80% in typical kernels
-    (addresses, overhead, TLB misses reduce peak utilization)
-[2] PyTorch CUDA runtime launch overhead: 5 us per cudaLaunchKernel on H100
-[3] torch.compile & TorchInductor: GPU-15 section 5, typical block fusion
+[1] H100 SXM HBM3 bandwidth: 3.35 TB/s nominal (https://www.nvidia.com/en-us/data-center/h100/),
+    ~2.68 TB/s (80%) effective in typical memory-bound kernels
+[2] NVIDIA Technical Blog, Getting Started with CUDA Graphs (2019): typical CPU kernel launch
+    overhead ~3-10 us (modeled here as 5 us)
+[3] Ansel et al., PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode
+    Transformation and Graph Compilation, ASPLOS 2024 (https://pytorch.org/assets/pytorch2-2.pdf)
 """
 import argparse
 import sys
@@ -108,7 +110,7 @@ class TypicalBlock:
             mul_grad_out +      # mul_grad output
             residual_out * 2 +  # residual read + write
             sum_out +           # sum output
-            (self.batch * self.seq * self.d * 0.1)  # slice: 10% of elements, contiguous after copy
+            (self.batch * self.seq * self.d * bytes_per_bf16 * 0.1)  # slice: 10% of elements
         )
         return eager_bytes
 
@@ -140,40 +142,76 @@ class TypicalBlock:
         return compiled_bytes
 
 
+def hbm_transfer_us(num_bytes, hbm_bw_tbs=2.68):
+    """Compute HBM memory transfer time in microseconds: (bytes / bw_bytes_per_s) * 1e6."""
+    if hbm_bw_tbs <= 0:
+        raise ValueError("hbm_bw_tbs must be positive")
+    return (num_bytes / (hbm_bw_tbs * 1e12)) * 1e6
+
+
+def block_time_accounting(blk, hbm_bw_tbs=2.68, launch_interval_us=5.0, guard_us=2.0):
+    """Compute eager vs compiled time breakdown (in microseconds) for a TypicalBlock.
+
+    HBM transfer time is included via bytes / hbm_bw_bytes_per_s * 1e6.
+    Guard check overhead applies only to compiled execution.
+    """
+    eager_launches = sum(blk.eager_launches().values())
+    eager_bytes = blk.eager_hbm_bytes()
+    compiled_launches = sum(blk.compiled_launches().values())
+    compiled_bytes = blk.compiled_hbm_bytes()
+
+    eager_mem_us = hbm_transfer_us(eager_bytes, hbm_bw_tbs)
+    eager_launch_us = eager_launches * launch_interval_us
+    eager_guard_us = 0.0
+    eager_total_us = eager_mem_us + eager_launch_us + eager_guard_us
+
+    compiled_mem_us = hbm_transfer_us(compiled_bytes, hbm_bw_tbs)
+    compiled_launch_us = compiled_launches * launch_interval_us
+    compiled_guard_us = guard_us
+    compiled_total_us = compiled_mem_us + compiled_launch_us + compiled_guard_us
+
+    return {
+        'eager_launches': eager_launches,
+        'compiled_launches': compiled_launches,
+        'eager_bytes': eager_bytes,
+        'compiled_bytes': compiled_bytes,
+        'eager_mem_us': eager_mem_us,
+        'compiled_mem_us': compiled_mem_us,
+        'eager_launch_us': eager_launch_us,
+        'compiled_launch_us': compiled_launch_us,
+        'eager_guard_us': eager_guard_us,
+        'compiled_guard_us': compiled_guard_us,
+        'eager_total_us': eager_total_us,
+        'compiled_total_us': compiled_total_us,
+        'speedup': eager_total_us / compiled_total_us if compiled_total_us > 0 else 1.0,
+    }
+
+
 def cmd_typical(args):
     """Show typical block fusion stats."""
     blk = TypicalBlock(batch=args.batch, seq=args.seq, d=args.d, ff=args.ff)
+    # Time accounting: H100 HBM bandwidth 3.35 TB/s nominal, effective ~80% = 2.68 TB/s
+    acct = block_time_accounting(blk, hbm_bw_tbs=args.hbm_bw, launch_interval_us=5.0, guard_us=2.0)
 
-    eager_launches = sum(blk.eager_launches().values())
-    eager_bytes = blk.eager_hbm_bytes() / 1e6  # MB
-    compiled_launches = sum(blk.compiled_launches().values())
-    compiled_bytes = blk.compiled_hbm_bytes() / 1e6  # MB
+    eager_launches = acct['eager_launches']
+    compiled_launches = acct['compiled_launches']
+    eager_mb = acct['eager_bytes'] / 1e6
+    compiled_mb = acct['compiled_bytes'] / 1e6
 
     print(f"\nTypical training block: batch={args.batch}, seq={args.seq}, d={args.d}, ff={args.ff}")
+    print(f"HBM effective bandwidth: {args.hbm_bw:.2f} TB/s (80% of 3.35 TB/s H100 SXM nominal)")
     print(f"{'':20} {'Eager':>12} {'Compiled':>12} {'Ratio':>8}")
     print("-" * 55)
     print(f"{'Launches':20} {eager_launches:12} {compiled_launches:12} {eager_launches/compiled_launches:8.2f}x")
-    print(f"{'HBM (MB)':20} {eager_bytes:12.1f} {compiled_bytes:12.1f} {eager_bytes/compiled_bytes:8.2f}x")
-
-    # Time accounting: H100 HBM bandwidth 3.35 TB/s, effective ~80% = 2.68 TB/s
-    hbm_bw_tbs = 2.68
-    launch_interval = 5.0  # us
-    guard_us = 2.0  # torch.compile guard check per call
-
-    eager_mem_us = eager_bytes * 1e6 / (hbm_bw_tbs * 1e12)
-    eager_launch_us = eager_launches * launch_interval
-    eager_total = eager_mem_us + eager_launch_us + guard_us
-
-    compiled_mem_us = compiled_bytes * 1e6 / (hbm_bw_tbs * 1e12)
-    compiled_launch_us = compiled_launches * launch_interval
-    compiled_total = compiled_mem_us + compiled_launch_us + guard_us
+    print(f"{'HBM (MB)':20} {eager_mb:12.1f} {compiled_mb:12.1f} {eager_mb/compiled_mb:8.2f}x")
 
     print(f"{'':20}")
     print(f"{'Time (us):':20}")
-    print(f"  {'Memory':15} {eager_mem_us:12.1f} {compiled_mem_us:12.1f}")
-    print(f"  {'Launch overhead':15} {eager_launch_us:12.1f} {compiled_launch_us:12.1f}")
-    print(f"  {'Guard check':15} {guard_us:12.1f} {guard_us:12.1f}")
-    print(f"  {'Total':15} {eager_total:12.1f} {compiled_total:12.1f} {eager_total/compiled_total:8.2f}x")
+    print(f"  {'Memory':15} {acct['eager_mem_us']:12.1f} {acct['compiled_mem_us']:12.1f} "
+          f"{acct['eager_mem_us']/acct['compiled_mem_us']:8.2f}x")
+    print(f"  {'Launch overhead':15} {acct['eager_launch_us']:12.1f} {acct['compiled_launch_us']:12.1f}")
+    print(f"  {'Guard check':15} {acct['eager_guard_us']:12.1f} {acct['compiled_guard_us']:12.1f}")
+    print(f"  {'Total':15} {acct['eager_total_us']:12.1f} {acct['compiled_total_us']:12.1f} {acct['speedup']:8.2f}x")
 
 
 def cmd_detail(args):
@@ -185,20 +223,22 @@ def cmd_detail(args):
 
     print("Eager mode:")
     eager_ops = blk.eager_launches()
+    b = 2  # BF16 bytes per element
+    proj_out = blk.batch * blk.seq * blk.ff * b
     eager_bytes_breakdown = {
-        'mul': blk.num_elements * 2 * 2,
-        'add': blk.num_elements * 2 * 2,
-        'gelu': blk.num_elements * 2 * 2,
-        'proj_fwd': blk.batch * blk.seq * blk.ff * 2 * 2,
-        'mul_grad': blk.batch * blk.seq * blk.ff * 2 * 2,
-        'residual': blk.num_elements * 2 * 2,
-        'sum': blk.num_elements * 2,
+        'mul': blk.num_elements * b,
+        'add': blk.num_elements * b,
+        'gelu': blk.num_elements * b,
+        'proj_fwd': proj_out * 2,
+        'mul_grad': proj_out,
+        'residual': blk.num_elements * b * 2,
+        'sum': blk.num_elements * b,
         'view': 0,
-        'slice': blk.num_elements * 2 * 0.1,
+        'slice': blk.num_elements * b * 0.1,
     }
     total_eager_bytes = sum(eager_bytes_breakdown.values()) / 1e6
-    for op, nbytes in eager_ops.items():
-        print(f"  {op:15} {nbytes:2} launch(es)  {eager_bytes_breakdown[op]/1e6:8.1f} MB")
+    for op, nlaunches in eager_ops.items():
+        print(f"  {op:15} {nlaunches:2} launch(es)  {eager_bytes_breakdown[op]/1e6:8.1f} MB")
     print(f"  {'Total':15} {sum(eager_ops.values()):2} launches      {total_eager_bytes:8.1f} MB")
 
     print(f"\nCompiled mode:")
@@ -209,7 +249,7 @@ def cmd_detail(args):
     print(f"  {'Total':15} {sum(compiled_ops.values()):2} launches      {total_compiled_bytes:8.1f} MB")
 
     print(f"\nFusion effects:")
-    print(f"  Elementwise (mul, add, gelu) fused into 1 kernel → register/SRAM intermediate storage")
+    print(f"  Elementwise (mul, add, gelu) fused into 1 kernel -> register/SRAM intermediate storage")
     print(f"  GEMM epilogue: bias_add fused into proj GEMM")
     print(f"  View: metadata only if contiguous (zero copy)")
     print(f"  Slice: non-contiguous slice still requires copy")
@@ -217,27 +257,17 @@ def cmd_detail(args):
 
 def cmd_sweep(args):
     """Sweep batch/seq to show fusion impact at different scales."""
-    hbm_bw_tbs = 2.68
-    launch_interval = 5.0
-
-    print(f"\nFusion impact across batch sizes (d={args.d}, ff={args.ff})")
+    print(f"\nFusion impact across batch sizes (d={args.d}, ff={args.ff}, HBM={args.hbm_bw:.2f} TB/s)")
     print(f"{'Batch':>8} {'Seq':>8} {'Eager HBM(MB)':>14} {'Compiled HBM':>14} "
           f"{'Eager Time(us)':>14} {'Comp Time(us)':>14} {'Speedup':>8}")
     print("-" * 90)
 
     for batch in [32, 64, 128, 256, 512]:
         blk = TypicalBlock(batch=batch, seq=args.seq, d=args.d, ff=args.ff)
-        eager_bytes = blk.eager_hbm_bytes() / 1e6
-        compiled_bytes = blk.compiled_hbm_bytes() / 1e6
-        eager_launches = sum(blk.eager_launches().values())
-        compiled_launches = sum(blk.compiled_launches().values())
+        acct = block_time_accounting(blk, hbm_bw_tbs=args.hbm_bw, launch_interval_us=5.0, guard_us=2.0)
 
-        eager_time = (eager_bytes * 1e6 / (hbm_bw_tbs * 1e12)) + (eager_launches * launch_interval)
-        compiled_time = (compiled_bytes * 1e6 / (hbm_bw_tbs * 1e12)) + (compiled_launches * launch_interval)
-        speedup = eager_time / compiled_time
-
-        print(f"{batch:8} {args.seq:8} {eager_bytes:14.1f} {compiled_bytes:14.1f} "
-              f"{eager_time:14.1f} {compiled_time:14.1f} {speedup:8.2f}x")
+        print(f"{batch:8} {args.seq:8} {acct['eager_bytes']/1e6:14.1f} {acct['compiled_bytes']/1e6:14.1f} "
+              f"{acct['eager_total_us']:14.1f} {acct['compiled_total_us']:14.1f} {acct['speedup']:8.2f}x")
 
 
 def main():
@@ -253,6 +283,8 @@ def main():
     p_typical.add_argument('--seq', type=int, default=1024)
     p_typical.add_argument('--d', type=int, default=4096)
     p_typical.add_argument('--ff', type=int, default=14336)
+    p_typical.add_argument('--hbm-bw', type=float, default=2.68,
+                           help='Effective HBM bandwidth in TB/s (default: 2.68 = 80%% of H100 3.35 TB/s)')
     p_typical.set_defaults(func=cmd_typical)
 
     # detail subcommand
@@ -268,6 +300,8 @@ def main():
     p_sweep.add_argument('--seq', type=int, default=1024)
     p_sweep.add_argument('--d', type=int, default=4096)
     p_sweep.add_argument('--ff', type=int, default=14336)
+    p_sweep.add_argument('--hbm-bw', type=float, default=2.68,
+                         help='Effective HBM bandwidth in TB/s (default: 2.68)')
     p_sweep.set_defaults(func=cmd_sweep)
 
     args = parser.parse_args()

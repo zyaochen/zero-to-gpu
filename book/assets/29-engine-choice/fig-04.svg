@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 450" width="1200" height="450">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 450" width="1200" height="450" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'>
 <rect x="0" y="0" width="1200" height="450" rx="16" fill="#FAFBFD" stroke="#DEE0E3"/>
 <text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold">token 预算从 2048 加到 8192：TTFT 只少约一成，ITL 涨近 4 倍</text>
 <text x="40" y="92" font-size="14" fill="#646A73">Llama 3 70B、8 卡 H100；64 个请求在解码，单独一步 8.47 ms；新来 32768 个 token 的提示词；主编估算上限</text>

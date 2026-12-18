@@ -1,69 +1,66 @@
 #!/usr/bin/env bash
-# One-click profiling script: nsys + ncu on a GPU workload.
-# 对应 GPU-14 第 7 章：抓取脚本与权限排障。
-# 未在本仓库真卡上复测; 期望值来自 NVIDIA Nsight 工具文档。
+# One-click profiling script: nsys cuda_gpu_trace + targeted ncu on a GPU workload.
+# 对应 GPU-14 第 2、4、8、9 章：先抓 nsys 时间线，再对少量热点核抓 ncu；抓 ncu 前注意暂停 DCGM。
 
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT_DIR="${SCRIPT_DIR}/profile_output"
-WORKLOAD="${1:-gpu_workload.py}"
-WORKLOAD_ID="${2:-1}"
+WORKLOAD="${1:-${SCRIPT_DIR}/gpu_workload.py}"
+WORKLOAD_ID="${2:-4}"
+NCU_LAUNCH_COUNT="${3:-5}"
 
 mkdir -p "$OUTPUT_DIR"
 
 echo "GPU Profiling Script"
 echo "===================="
 echo "Workload: $WORKLOAD (ID: $WORKLOAD_ID)"
-echo "Output: $OUTPUT_DIR"
+echo "Output:   $OUTPUT_DIR"
 echo ""
 
-# Check for required tools
 if ! command -v nsys &> /dev/null; then
-    echo "Error: nsys not found. Install NVIDIA Nsight Systems."
+    echo "Error: nsys not found. Install NVIDIA Nsight Systems." >&2
     exit 1
 fi
 
 if ! command -v ncu &> /dev/null; then
-    echo "Error: ncu not found. Install NVIDIA Nsight Compute."
+    echo "Error: ncu not found. Install NVIDIA Nsight Compute." >&2
     exit 1
 fi
 
-# Stage 1: Nsys timeline profiling (low overhead)
-echo "Stage 1: Nsight Systems (timeline + statistics)"
-NSYS_OUTPUT="${OUTPUT_DIR}/profile_nsys"
+# Note: if dcgm-exporter is active on the node, pause DCGM profiling counters before Nsight:
+#   sudo dcgmi profile --pause   (and resume afterwards with: sudo dcgmi profile --resume)
+
+# Stage 1: Nsight Systems timeline (low overhead) + cuda_gpu_trace CSV (with Start (ns) & Duration (ns))
+echo "Stage 1: Nsight Systems (timeline + cuda_gpu_trace CSV)"
+NSYS_BASE="${OUTPUT_DIR}/profile_nsys"
 nsys profile \
     --trace=cuda,cudnn,nvtx \
-    --stats=true \
-    --output="${NSYS_OUTPUT}" \
-    python3 "$WORKLOAD" "$WORKLOAD_ID" || true
+    --force-overwrite=true \
+    --output="${NSYS_BASE}" \
+    python3 "$WORKLOAD" "$WORKLOAD_ID"
 
-# Export CSV from nsys
-if [ -f "${NSYS_OUTPUT}.nsys-rep" ]; then
-    echo "Exporting nsys kernels to CSV..."
-    nsys export --type csv "${NSYS_OUTPUT}.nsys-rep" \
-        --output-directory "$OUTPUT_DIR" || true
-fi
+NSYS_CSV="${OUTPUT_DIR}/profile_nsys_cuda_gpu_trace.csv"
+nsys stats \
+    --report cuda_gpu_trace \
+    --format csv \
+    --output "${OUTPUT_DIR}/profile_nsys" \
+    "${NSYS_BASE}.nsys-rep"
 
-echo "✓ Nsys output: ${OUTPUT_DIR}/"
+echo "✓ Nsys trace CSV: ${NSYS_CSV}"
 echo ""
 
-# Stage 2: NCU kernel replay (high overhead, only on selected kernels)
-echo "Stage 2: Nsight Compute (detailed metrics, kernel replay)"
-NCU_OUTPUT="${OUTPUT_DIR}/profile_ncu.csv"
+# Stage 2: Targeted Nsight Compute replay (limit launch count with -c to avoid profiling hundreds of kernels)
+echo "Stage 2: Nsight Compute (targeted -c ${NCU_LAUNCH_COUNT} launches)"
+NCU_CSV="${OUTPUT_DIR}/profile_ncu.csv"
 ncu --set full \
+    --nvtx \
+    --launch-count "${NCU_LAUNCH_COUNT}" \
     --csv \
-    --output "$NCU_OUTPUT" \
-    python3 "$WORKLOAD" "$WORKLOAD_ID" || true
+    --log-file "${NCU_CSV}" \
+    python3 "$WORKLOAD" "$WORKLOAD_ID"
 
-echo "✓ NCU output: ${NCU_OUTPUT}"
+echo "✓ NCU CSV: ${NCU_CSV}"
 echo ""
-
-echo "Profiling complete. Outputs:"
-echo "  - ${OUTPUT_DIR}/*_kernels.csv (nsys)"
-echo "  - ${NCU_OUTPUT} (ncu metrics)"
-echo ""
-echo "Next: python3 sim_prof_parse.py classify \\"
-echo "  --nsys-csv ${OUTPUT_DIR}/*_kernels.csv \\"
-echo "  --ncu-csv ${NCU_OUTPUT} \\"
-echo "  --gpu h100-sxm"
+echo "Next:"
+echo "  python3 ${SCRIPT_DIR}/sim_prof_parse.py nsys --csv ${NSYS_CSV}"

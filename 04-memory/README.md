@@ -2,151 +2,142 @@
 
 [![在 Colab 中打开](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/04-memory.ipynb)　CPU 练习和单元测试可以直接在 Colab 里跑。
 
-> 已知问题：本目录部分输出与公开资料不符，代码保持原样作为找错练习。逐条说明见 [GPU-04](../book/04-memory.md) 第 11 章，汇总见 [KNOWN_ISSUES.md](../KNOWN_ISSUES.md)。
-
 GPU-04「访存与归约：合并访存、共享内存与 warp 归约」的配套代码。
 
-模拟和分析 GPU 全局内存的 sector 合并、共享内存的 bank 冲突，以及矩阵转置和并行归约的逐步优化。
+模拟和分析 GPU 全局内存的 32 字节 sector 合并、共享内存的 32-bank 冲突，以及 Harris 矩阵转置与并行归约七步优化。
 
 ## 文件一览
 
 | 文件 | 环境 | 做什么 | 文档章节 |
 |------|------|--------|---------|
-| `sim_memory.py` | Python 3.10+ | CPU 模拟器：sector、bank 冲突、转置、归约性能估计 | 第 1-7 章 |
-| `test_memory.py` | Python 3.10+ | 单元测试（16 个测试，验证论文数据） | 第 1-7 章 |
-| `gpu_launch.py` | Python 3.10+ | GPU 内核启动配置与性能计算器 | 第 1-7 章 |
-| `coalesce.cu` | CUDA 13+、Volta+ | 全局内存合并访存示例（三种步长模式） | 第 1-2 章 |
-| `transpose.cu` | CUDA 13+、Volta+ | Harris 转置三版本（naive、padded、xor_swizzle） | 第 5 章 |
-| `reduce.cu` | CUDA 13+、Volta+ | Harris 归约七步优化（从朴素到 warp shuffle） | 第 6-7 章 |
-| `ncu_mem.sh` | Nsight Compute 2026.3.1+ | 分析脚本：运行 ncu 采集内存指标 | 第 1-7 章 |
+| `sim_memory.py` | Python 3.9+ | CPU 模拟器：sector 去重计数、bank 冲突、Harris 转置与归约七步 | 第 1-7 章 |
+| `test_memory.py` | Python 3.9+ | 单元测试（11 个测试，验证精确数值、单调性与边界条件） | 第 1-7 章 |
+| `gpu_launch.py` | Python 3.9+ | GPU 内核启动配置与规格速查 | 第 1-7 章 |
+| `coalesce.cu` | CUDA、Volta+ | 全局内存合并访存示例（三种步长模式） | 第 1-2 章 |
+| `transpose.cu` | CUDA、Volta+ | Harris 转置三版本（naive、padded、xor_swizzle） | 第 5 章 |
+| `reduce.cu` | CUDA、Volta+ | Harris 归约七步优化（从朴素到 warp shuffle） | 第 6-7 章 |
+| `ncu_mem.sh` | Nsight Compute | 分析脚本：运行 ncu 采集内存指标 | 第 1-7 章 |
 
 ## 快速开始
 
 ### 单元测试
 
 ```bash
-cd repo/zero-to-gpu/04-memory
 python3 test_memory.py
 ```
 
-预期输出：16 个 ok
+预期输出：11 个 ok
 
 ```
 ok   test_coalesce_continuous
-ok   test_coalesce_stride_2
-ok   test_coalesce_stride_32
-ok   test_row_utilization
-ok   test_col_utilization_stride_1
-ok   test_bank_no_conflict
-ok   test_bank_32_way_conflict
-ok   test_bank_gcd_16
-ok   test_transpose_naive_vs_swizzle
-ok   test_transpose_padded_middle
-ok   test_reduce_stage_monotonicity
-ok   test_reduce_dtype_size
-ok   test_sector_size_constant
-ok   test_shared_banks_constant
-ok   test_warp_size_constant
-ok   test_coalesce_boundary_aligned
+ok   test_coalesce_misaligned_offset
+ok   test_coalesce_stride_2_and_aos_stride_4
+ok   test_coalesce_stride_8_and_col
+ok   test_coalesce_empty_and_broadcast
+ok   test_bank_conflicts_gcd_rule
+ok   test_transpose_harris_m2050_and_k20c
+ok   test_transpose_h100_units
+ok   test_reduce_harris_7_stages_monotonic
+ok   test_reduce_dtype_size_and_h100_scaling
+ok   test_hardware_constants
 ```
 
 ### Sector 合并分析
 
 ```bash
-# 连续读：4 个 sector，100% 利用率
+# 连续对齐读：4 个 sector，100.0% 利用率
 python3 sim_memory.py coalesce --pattern row --m 128 --n 32 --stride 1
 ```
 
 预期输出：
 ```
 模式         row
-矩阵            128x32    
-步长         1
+矩阵         128x32
+步长         1（偏移 0 B）
 有效字节            128 B
 实际搬运            128 B
 Sector 数          4
-利用率           100.0%
+利用率          100.0%
 ```
 
 ```bash
-# 按列读：125 个 sector，3.2% 利用率（低效）
+# 按列读：32 线程各占一个 32B sector，共 32 个 sector，12.5% 利用率
 python3 sim_memory.py coalesce --pattern col --m 128 --n 32 --stride 1
 ```
 
 预期输出：
 ```
 模式         col
-矩阵            128x32    
-步长         1
+矩阵         128x32
+步长         1（偏移 0 B）
 有效字节            128 B
-实际搬运           4000 B
-Sector 数        125
-利用率             3.2%
+实际搬运           1024 B
+Sector 数         32
+利用率           12.5%
 ```
 
 ### Bank 冲突分析
 
 ```bash
-# 步长 1：无冲突
+# 步长 1：无冲突；步长 16：16 路冲突；步长 32：32 路冲突（最坏）
 python3 sim_memory.py bank --stride 1
-# 步长 16：16 路冲突
 python3 sim_memory.py bank --stride 16
-# 步长 32：32 路冲突（最坏）
 python3 sim_memory.py bank --stride 32
 ```
 
 预期输出：
 ```
 步长         1
-Bank 冲突路数              1
-状态         无冲突
+Bank 冲突路数         1
+状态         无冲突（gcd(1, 32) = 1）
 步长         16
-Bank 冲突路数             16
-状态         16 路冲突（会导致 16x 延迟）
+Bank 冲突路数        16
+状态         16 路冲突（gcd(16, 32) = 16，串行化 16x）
 步长         32
-Bank 冲突路数             32
-状态         32 路冲突（会导致 32x 延迟）
+Bank 冲突路数        32
+状态         32 路冲突（gcd(32, 32) = 32，串行化 32x）
 ```
 
-### Harris 转置性能估计
+### Harris 转置带宽与耗时
 
 ```bash
 python3 sim_memory.py transpose --m 4096 --n 4096
 ```
 
-预期输出（H100 基准）：
+预期输出（Harris 2013 M2050 公开实测；加 `--gpu k20c` 或 `--gpu h100-sxm` 可切换基准）：
 ```
-优化阶段                       GB/s         时间 (ms)
---------------------------------------------------
-naive                      0.37         183.631
-shared_padded              1.51          44.517
-xor_swizzle                2.86          23.430
+基准：Tesla M2050 (Harris 2013 实测)
+矩阵：4096 × 4096 FP32，读写总流量：134.22 MB (0.134 GB)
 
-矩阵尺寸：4096 x 4096
-总数据量：0.07 GB
+优化阶段                         GB/s       占拷贝比      时间 (ms)
+----------------------------------------------------------
+copy (参照天花板)               105.20     100.0%        1.276
+naive (按列写不合并)              18.80      17.9%        7.139
+coalesced (32路冲突)           51.30      48.8%        2.616
+no_bank_conflicts           99.50      94.6%        1.349
 ```
 
-核心观察：从 naive 到 xor_swizzle，性能提升约 7.7 倍，主要是消掉共享内存的 32 路写冲突。
-
-### 归约七步性能估计
+### Harris 归约七步优化
 
 ```bash
-python3 sim_memory.py reduce --n 4194304 --dtype bf16
+python3 sim_memory.py reduce --n 4194304 --dtype fp32
 ```
 
-预期输出（H100 基准）：
+预期输出（Harris 2007 G80 4M int32 公开实测；加 `--gpu h100-sxm` 可按占理论带宽比例缩放估算）：
 ```
-阶段                    GB/s         时间 (us)
----------------------------------------------
-stage1                2.86         17572.4
-stage4                0.90          9274.3
+基准：NVIDIA G80 (Harris 2007 公开实测，理论带宽 86.4 GB/s)
+元素数：4194304，类型：fp32（4 B），读总流量：16.78 MB
 
-元素数：4194304
-数据类型：bf16
-总数据量：0.008 GB
+阶段       优化说明                     GB/s      占理论%     时间 (ms)      累计加速
+------------------------------------------------------------------------
+stage1   交错寻址 + 分支发散             2.083      2.4%       8.054     1.00x
+stage2   交错寻址 + bank 冲突          4.854      5.6%       3.456     2.33x
+stage3   顺序寻址（消冲突）               9.741     11.3%       1.722     4.68x
+stage4   加载时先加一次                17.377     20.1%       0.965     8.34x
+stage5   展开最后一个 warp            31.289     36.2%       0.536    15.02x
+stage6   完全展开循环                 43.996     50.9%       0.381    21.12x
+stage7   每线程累加多个元素              62.671     72.5%       0.268    30.09x
 ```
-
-核心观察：前三步受带宽限制（2.86 GB/s），第 4 步后（stage4）指令成为瓶颈（0.90 GB/s），性能平台期。
 
 ### GPU 启动配置与规格查询
 
@@ -189,60 +180,26 @@ Bank 冲突目标（共享内存）
 ### 编译 CUDA 内核
 
 ```bash
-# 编译全局内存合并访存示例
 nvcc -O3 -std=c++17 -arch=sm_80 coalesce.cu -o coalesce
-
-# 编译 Harris 转置三版本
 nvcc -O3 -std=c++17 -arch=sm_80 transpose.cu -o transpose
-
-# 编译 Harris 归约七步优化
 nvcc -O3 -std=c++17 -arch=sm_80 reduce.cu -o reduce
 ```
 
 ### 用 Nsight Compute 分析
 
 ```bash
-# 分析 transpose 的 bank 冲突和 sector 利用率
 ./ncu_mem.sh ./transpose
-
-# 分析 reduce 的访存模式演进
 ./ncu_mem.sh ./reduce
 ```
 
 关键指标：
-- **Sector Efficiency**：实际读字节数 / 搬运字节数（% ）；目标 >80%
-- **Request Size / Sector Size**：越接近 1 越好；>2 表示浪费
-- **Bank Conflicts**：共享内存冲突数；应接近 0
-
-## 与文档的对应关系
-
-- **第 1-2 章**（导读、全局内存访问模式）：`sim_memory.py coalesce`
-- **第 3 章**（数据布局与向量化）：`sim_memory.py coalesce`（不同布局）
-- **第 4-5 章**（共享内存、bank 冲突、转置案例）：`sim_memory.py bank` 和 `transpose.cu`
-- **第 6-7 章**（归约七步）：`sim_memory.py reduce` 和 `reduce.cu`
-- **第 8 章**（异步拷贝）：`gpu_launch.py`（配置建议）
-- **第 10 章**（融合与验证）：`ncu_mem.sh`（实际测量）
-
-## 注意事项
-
-1. **CPU 模拟的局限性**：`sim_memory.py` 是纯 Python 模型，不包含实际的 kernel 执行、L1/L2 缓存效应、功耗墙降频。绝对数值仅供参考；相对趋势可信。
-
-2. **GPU 端代码未在本仓库复测**：`.cu` 和 `.sh` 文件假设 Volta（SM 7.0）及以上、CUDA 13.4 及以上。实际性能因卡的代次和驱动版本而异。
-
-3. **Volta 及以后的同步**：Volta（Compute Capability 7.0）之后，`volatile` 不能保证 warp 间的隐式同步，改用 `__syncthreads()` 或 `__syncwarp()`（Kepler+ 可用）。
-
-4. **warp shuffle** 需要 Kepler（SM 3.0）及以上；题目假设 Volta+。
-
-5. **Nsight Compute 版本**：2026.3.1 及以上才有完整的 memory workload 和 bank conflict 指标。
+- **sectors ÷ requests**：4 字节连续加载理想值为 4；大于 4 表示存在白搬
+- **有效带宽 / 拷贝带宽**：以同卡拷贝 kernel 作天花板
+- **Bank Conflicts**：共享内存冲突数应接近 0
 
 ## 参考文献
 
-1. NVIDIA CUDA 编程指南：Global Memory Access Patterns（第 5.3.2 节）
-2. Harris, M. (2008). "Efficient Matrix Transpose in CUDA Without Bank Conflicts"
-3. Harris, M. (2007). "Parallel Reduction"（NVIDIA GPU Computing Gems 第 2 卷）
-4. NVIDIA Nsight Compute 文档：Memory Metrics
-5. stas00/ml-engineering：GPU 加速器规格表（核对于 2026-11-02）
-
-## 许可与共享
-
-本代码目录属于「从 0 开始 GPU 优化」系列教材配套。代码注释以中文为主；Python/CUDA/shell 关键字和库函数名保持英文。
+1. NVIDIA CUDA Programming Guide: Writing CUDA Kernels（Global Memory & Shared Memory）
+2. Harris, M. (2013). "An Efficient Matrix Transpose in CUDA C/C++"
+3. Harris, M. (2007). "Optimizing Parallel Reduction in CUDA"
+4. NVIDIA Nsight Compute Profiling Guide

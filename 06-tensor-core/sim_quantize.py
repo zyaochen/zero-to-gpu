@@ -1,359 +1,350 @@
-"""低精度格式与缩放：FP8、FP4 的精度账和缩放粒度（对应 GPU-06 第 6-10 章）。
+"""低精度格式与缩放：FP8、FP4 的精确表示范围、缩放开销与 DeepSeek-V3 配方（对应 GPU-06 第 5-7 章）。
 
-核心公式：
-  1. 浮点表示范围 = 2^exp_bias × (1 + 小数部分)
-  2. FP8 Ampere 口径：E4M3（指数 4 位、尾数 3 位）范围 [2^-7, 2^8)，最小非零 2^-10
-  3. FP8 H100 口径：E5M2（指数 5 位、尾数 2 位）范围 [2^-15, 2^16)，最小非零 2^-17
-  4. FP4（NVIDIA MXFP4）：两级缩放，共享指数块 + 元素级重新缩放
-  5. 混合精度：累加 FP32，权重和激活可用 FP8；量化噪声 σ = 范围 / (√12 × 样本大小)
-  6. 缩放因子粒度：向量级（K 方向）、行级（M 方向）或块级（根据数据分布）
-
-数据来源：
-  - NVIDIA FP8 技术文档，E4M3/E5M2 规格（核对于 2026-11-04）
-  - DeepSeek-V3 论文附录，FP8 训练配置（arXiv:2412.19437）
-  - CUTLASS 库 float_e4m3.h、float_e5m2.h（主分支 2026-11）
+格式规范来源：
+  - IEEE 754 (FP32, FP16) & Google/NVIDIA BF16
+  - Micikevicius et al. (2022) "FP8 Formats for Deep Learning" (arXiv:2209.05433):
+      E4M3: 4 位指数 (bias=7), 3 位尾数, max=448 (无 Inf, 仅 1 个 NaN), min_normal=2^-6, min_subnormal=2^-9
+      E5M2: 5 位指数 (bias=15), 2 位尾数, max=57344, min_normal=2^-14, min_subnormal=2^-16
+  - NVIDIA NVFP4 / MXFP4 (2025):
+      FP4 E2M1: 2 位指数 (bias=1), 1 位尾数, 非负值 {0, 0.5, 1, 1.5, 2, 3, 4, 6}, max=6, min_normal=1, min_subnormal=0.5
+      MXFP4: 每 32 元素共享 1 个 E8M0 缩放因子 -> 4.25 bits/elem
+      NVFP4: 每 16 元素共享 1 个 E4M3 缩放因子 + 每张量 1 个 FP32 -> 4.5 bits/elem
+  - DeepSeek-V3 Technical Report (arXiv:2412.19437):
+      671B 总参 (37B 激活), 61 层, hidden=7168, 全张量 E4M3, 激活 1×128 / 权重 128×128 在线缩放,
+      H800 FP8 GEMM 每 N_C=128 元素提升至 CUDA Core FP32 累加
 
 子命令：
-  format      各格式的范围、精度和量化误差
-  overhead    缩放因子的显存开销
+  format      各格式的精确范围（最大值、最小正规数、最小次正规数、1 附近间距）
+  overhead    缩放因子的显存开销（1×128 / 128×128 / MXFP4 / NVFP4）
   noise       混合精度的量化噪声估计
-  deadzone    FP8 的下溢和过流风险评估
-  deepseekmoe DeepSeek-V3 FP8 配方（3 层缩放 + 块级梯度归约）
+  deadzone    低精度梯度缩放的下溢与过流风险评估
+  deepseekmoe DeepSeek-V3 FP8 训练配方与显存账
 
 用法：
   python3 sim_quantize.py format
-  python3 sim_quantize.py format --fmt fp8-e4m3 --check-range 1e-7 1e3
-  python3 sim_quantize.py noise --weight-fmt fp8 --act-fmt fp8 --batch 64 --dim 4096
-  python3 sim_quantize.py deadzone --fmt fp8 --grad-scale 100.0
-  python3 sim_quantize.py deepseekmoe --seq 8192 --vocab 102400 --num-layers 160
+  python3 sim_quantize.py format --fmt fp8-e4m3 --check-range 1e-2 400
+  python3 sim_quantize.py overhead --params 671 --granule block
+  python3 sim_quantize.py noise --weight-fmt fp8-e4m3 --act-fmt fp8-e4m3
+  python3 sim_quantize.py deadzone --fmt fp8-e5m2 --grad-scale 256.0
+  python3 sim_quantize.py deepseekmoe
 """
 import argparse
+import math
 import os
 import sys
-import math
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
 from specs import GPUS, get  # noqa: E402
 
-# FP8 格式规格
-# 来源：NVIDIA A100/H100 技术文档及 CUTLASS 库（核对于 2026-11-04）
+# 精确浮点格式规格（来源：IEEE 754、Micikevicius et al. 2022 arXiv:2209.05433、NVIDIA NVFP4 2025）
 FORMATS = {
     'fp32': {
         'bits': 32,
         'exp_bits': 8,
         'mant_bits': 23,
         'exp_bias': 127,
-        'max': 3.4e38,
-        'min': 1.4e-45,
-        'range_approx': 90,  # log10(max/min)
-    },
-    'fp16': {
-        'bits': 16,
-        'exp_bits': 5,
-        'mant_bits': 10,
-        'exp_bias': 15,
-        'max': 6.5e4,
-        'min': 6.1e-5,
-        'range_approx': 15,
+        'max': (2.0 - 2.0**-23) * (2.0**127),
+        'min_normal': 2.0**-126,
+        'min_subnormal': 2.0**-149,
+        'eps_at_1': 2.0**-23,
+        'note': 'IEEE 754 binary32',
     },
     'bf16': {
         'bits': 16,
         'exp_bits': 8,
         'mant_bits': 7,
         'exp_bias': 127,
-        'max': 3.4e38,
-        'min': 1.2e-38,
-        'range_approx': 90,
+        'max': (2.0 - 2.0**-7) * (2.0**127),
+        'min_normal': 2.0**-126,
+        'min_subnormal': 2.0**-133,
+        'eps_at_1': 2.0**-7,
+        'note': '指数同 FP32，训练通常无需 loss scaling',
+    },
+    'fp16': {
+        'bits': 16,
+        'exp_bits': 5,
+        'mant_bits': 10,
+        'exp_bias': 15,
+        'max': 65504.0,
+        'min_normal': 2.0**-14,
+        'min_subnormal': 2.0**-24,
+        'eps_at_1': 2.0**-10,
+        'note': 'IEEE 754 binary16，绝对值 < 2^-24 下溢为 0',
     },
     'fp8-e4m3': {
         'bits': 8,
         'exp_bits': 4,
         'mant_bits': 3,
         'exp_bias': 7,
-        'max': 448.0,
-        'min': 1.52e-4,
-        'range_approx': 6.5,
-        'note': 'Ampere 口径',
+        'max': 448.0,            # 2^(15-7) * (1 + 6/8) = 448（无 Inf，仅 1 个 NaN 编码）
+        'min_normal': 2.0**-6,   # 0.015625
+        'min_subnormal': 2.0**-9,  # 1/512 ≈ 0.001953125
+        'eps_at_1': 2.0**-3,     # 1/8 = 0.125
+        'note': 'Hopper+ (Micikevicius et al. 2022)：权重/激活推荐，精度高于 E5M2',
     },
     'fp8-e5m2': {
         'bits': 8,
         'exp_bits': 5,
         'mant_bits': 2,
         'exp_bias': 15,
-        'max': 57344.0,
-        'min': 6.1e-5,
-        'range_approx': 21,
-        'note': 'Hopper 口径',
+        'max': 57344.0,          # 2^(30-15) * (1 + 3/4) = 57344
+        'min_normal': 2.0**-14,  # ~6.1035e-5
+        'min_subnormal': 2.0**-16,  # ~1.5259e-5
+        'eps_at_1': 2.0**-2,     # 1/4 = 0.25
+        'note': 'Hopper+ (Micikevicius et al. 2022)：梯度推荐，动态范围同 FP16',
+    },
+    'fp4-e2m1': {
+        'bits': 4,
+        'exp_bits': 2,
+        'mant_bits': 1,
+        'exp_bias': 1,
+        'max': 6.0,              # 非负值仅 {0, 0.5, 1, 1.5, 2, 3, 4, 6}
+        'min_normal': 1.0,
+        'min_subnormal': 0.5,
+        'eps_at_1': 0.5,
+        'note': 'Blackwell MXFP4 (4.25 b/elem) / NVFP4 (4.5 b/elem)，必须配细粒度块缩放',
     },
 }
 
-# 量化噪声（均匀量化的高斯模型）
-# σ_quantize = 范围 / (√12 × 有效比特数)
+
+def quantization_noise(mant_bits: int) -> float:
+    """给定尾数位宽的相对均匀量化噪声标准差 σ ≈ 2^(-mant_bits) / √12。"""
+    return (2.0 ** (-mant_bits)) / math.sqrt(12.0)
 
 
-def quantization_noise(num_levels):
-    """均匀量化的噪声标准差（一阶）。"""
-    return 1.0 / (math.sqrt(12) * num_levels)
+def check_value_range(fmt_name: str, val_min: float, val_max: float) -> dict:
+    """判断正数区间 [val_min, val_max] 是否落在格式的可表示范围内。"""
+    fmt = FORMATS[fmt_name]
+    fits_normal = (val_min >= fmt['min_normal']) and (val_max <= fmt['max'])
+    fits_subnormal = (val_min >= fmt['min_subnormal']) and (val_max <= fmt['max'])
+    return {
+        'fmt': fmt_name,
+        'fits_normal': fits_normal,
+        'fits_subnormal': fits_subnormal,
+        'underflow': val_min < fmt['min_subnormal'],
+        'overflow': val_max > fmt['max'],
+    }
+
+
+def scale_overhead(params_m: float, granule: str = 'block') -> dict:
+    """计算不同缩放粒度下缩放因子的显存开销与每元素有效位宽。"""
+    total_elems = params_m * 1e6
+    configs = {
+        'vector':  ('1×128 (DeepSeek-V3 激活 FP32)', 128, 4.0, 8.0),
+        'block':   ('128×128 (DeepSeek-V3 权重 FP32)', 128 * 128, 4.0, 8.0),
+        'row':     ('per-row (假设行宽 4096 FP32)', 4096, 4.0, 8.0),
+        'mxfp4':   ('MXFP4 (每 32 元素 1 个 E8M0)', 32, 1.0, 4.0),
+        'nvfp4':   ('NVFP4 (每 16 元素 1 个 E4M3)', 16, 1.0, 4.0),
+    }
+    if granule not in configs:
+        raise ValueError(f'未知粒度 {granule}，可选：{", ".join(configs)}')
+
+    desc, group_size, bytes_per_scale, base_bits = configs[granule]
+    num_scales = math.ceil(total_elems / group_size)
+    scale_bytes = num_scales * bytes_per_scale
+    data_bytes = total_elems * (base_bits / 8.0)
+    effective_bits = base_bits + (bytes_per_scale * 8.0) / group_size
+    overhead_pct = (scale_bytes / data_bytes) * 100.0
+
+    return {
+        'params_m': params_m,
+        'granule': granule,
+        'desc': desc,
+        'group_size': group_size,
+        'num_scales': num_scales,
+        'scale_mb': scale_bytes / 1e6,
+        'data_mb': data_bytes / 1e6,
+        'effective_bits': effective_bits,
+        'overhead_pct': overhead_pct,
+    }
+
+
+def deepseek_v3_recipe(seq_len: int = 8192, num_layers: int = 61, hidden_dim: int = 7168) -> dict:
+    """DeepSeek-V3 FP8 配方显存账（arXiv:2412.19437：671B 总参、61 层、hidden=7168、全张量 E4M3）。"""
+    params_b = 671.0
+    # 权重存储对比：FP8 (1 B/param) vs BF16 (2 B/param) vs FP32 (4 B/param)
+    fp8_weights_gb = params_b * 1.0
+    bf16_weights_gb = params_b * 2.0
+    fp32_weights_gb = params_b * 4.0
+
+    # DeepSeek-V3：FP32 主权重 (4B) + BF16 Adam m,v (2+2=4B) + 权重梯度 BF16 (2B)
+    # 与全 FP32 基线（FP32 权重 4B + FP32 梯度 4B + FP32 Adam m,v 8B = 16 B/param）对比
+    # 纯权重 + 前向缓存层面 FP8 相对 FP32 省 75%，相对 BF16 省 50%
+    weight_scales_gb = (params_b * 1e9 / (128 * 128)) * 4.0 / 1e9  # 每 128×128 块一个 FP32 缩放因子
+    # 训练常驻总状态：FP32 master (4B) + BF16 grad (2B) + BF16 Adam m,v (4B) + FP8 weight copy (1B)
+    ds_train_state_gb = params_b * (4 + 2 + 4 + 1) + weight_scales_gb
+    fp32_train_state_gb = params_b * (4 + 4 + 8)
+
+    return {
+        'params_b': params_b,
+        'active_params_b': 37.0,
+        'num_layers': num_layers,
+        'hidden_dim': hidden_dim,
+        'seq_len': seq_len,
+        'fp8_weights_gb': fp8_weights_gb,
+        'bf16_weights_gb': bf16_weights_gb,
+        'fp32_weights_gb': fp32_weights_gb,
+        'weight_scales_gb': weight_scales_gb,
+        'weight_savings_vs_fp32_pct': (1.0 - (fp8_weights_gb + weight_scales_gb) / fp32_weights_gb) * 100.0,
+        'weight_savings_vs_bf16_pct': (1.0 - (fp8_weights_gb + weight_scales_gb) / bf16_weights_gb) * 100.0,
+        'ds_train_state_gb': ds_train_state_gb,
+        'fp32_train_state_gb': fp32_train_state_gb,
+        'accum_promotion_interval': 128,  # N_C = 128 (4 条 FP8 wgmma m64nNk32)
+    }
 
 
 def cmd_format(args):
-    """浮点格式的表示范围和量化误差。"""
-    print(f'{"格式":15} {"位宽":>6} {"范围（log10）":>14} {"最大值":>14} {"最小值":>14}')
-    print('-' * 70)
+    """列出各浮点格式的精确范围。"""
+    print(f'{"格式":<11} {"位宽":>4} {"最大可表示":>13} {"最小正规数":>13} {"最小次正规数":>13} {"1附近间距":>11}')
+    print('-' * 72)
 
-    for fmt_name in ['fp32', 'fp16', 'bf16', 'fp8-e4m3', 'fp8-e5m2']:
-        fmt = FORMATS.get(fmt_name)
-        if fmt:
-            if args.check_range and args.fmt != fmt_name:
-                continue
-            if args.fmt and args.fmt != fmt_name:
-                continue
+    for fmt_name, fmt in FORMATS.items():
+        if args.fmt and args.fmt != fmt_name:
+            continue
+        print(f'{fmt_name:<11} {fmt["bits"]:>4d} {fmt["max"]:>13.4g} '
+              f'{fmt["min_normal"]:>13.4g} {fmt["min_subnormal"]:>13.4g} {fmt["eps_at_1"]:>11.4g}')
+        print(f'  {fmt["note"]}')
 
-            log_range = math.log10(fmt['max'] / fmt['min'])
-            print(f'{fmt_name:15} {fmt["bits"]:6d} {log_range:14.1f} {fmt["max"]:14.3e} {fmt["min"]:14.3e}')
-
-            if 'note' in fmt:
-                print(f'  {fmt["note"]}')
-
-            # 验证某个值的存储性
-            if args.check_range:
-                val_min, val_max = args.check_range
-                in_range = val_min >= fmt['min'] and val_max <= fmt['max']
-                result = '✓ 可表示' if in_range else '✗ 超出范围'
-                print(f'  [{val_min:.1e}, {val_max:.1e}]: {result}')
+        if args.check_range:
+            val_min, val_max = args.check_range
+            chk = check_value_range(fmt_name, val_min, val_max)
+            if chk['fits_normal']:
+                status = '✓ 完全落在正规数范围内'
+            elif chk['fits_subnormal']:
+                status = '⚠ 可表示（含次正规数，精度下降）'
+            else:
+                reasons = []
+                if chk['underflow']:
+                    reasons.append('下溢为 0')
+                if chk['overflow']:
+                    reasons.append('溢出超最大值')
+                status = '✗ 超出范围：' + '、'.join(reasons)
+            print(f'  检查 [{val_min:.2e}, {val_max:.2e}]: {status}')
 
 
 def cmd_overhead(args):
     """缩放因子的显存开销。"""
-    total_params = args.params  # 百万
-    scale_granule = args.granule  # 'vector' (K 方向), 'row' (M 方向), 'block' (粗粒度)
-
-    # 假设矩阵形状 [M, K]，缩放因子是 FP32（4 字节）
-    # 向量级：每 K 个元素一个，共 K / granule_size 个
-    # 行级：每 M 个元素一个，共 M / granule_size 个
-
-    if scale_granule == 'vector':
-        # 假设 K = sqrt(params)，缩放数 ~ sqrt(params)
-        num_scales = int(math.sqrt(total_params * 1e6))
-    elif scale_granule == 'row':
-        # 假设 M = sqrt(params)，缩放数 ~ sqrt(params)
-        num_scales = int(math.sqrt(total_params * 1e6))
-    elif scale_granule == 'block':
-        # 块粒度：假设块大小 128×128，缩放数 ~ params / 128
-        num_scales = int(total_params * 1e6 / (128 * 128))
-    else:
-        num_scales = int(total_params * 1e6)
-
-    bytes_per_scale = 4  # FP32
-    total_overhead_gb = num_scales * bytes_per_scale / 1e9
-
-    print(f'{"参数":20} {"值":>25}')
-    print('-' * 50)
-    print(f'{"总参数（M）":20} {total_params:>25}')
-    print(f'{"缩放粒度":20} {scale_granule:>25}')
-    print(f'{"缩放数量":20} {num_scales:>25}')
-    print(f'{"每个缩放（字节）":20} {bytes_per_scale:>25}')
-    print(f'{"总开销（GB）":20} {total_overhead_gb:>25.3f}')
-    print(f'{"相对模型（%）":20} {(total_overhead_gb/(total_params*2/1000))*100:>25.2f}')
+    res = scale_overhead(args.params, args.granule)
+    print(f'{"参数":22} {"值":>32}')
+    print('-' * 56)
+    print(f'{"总参数 (M)":22} {res["params_m"]:>32.1f}')
+    print(f'{"缩放策略":22} {res["desc"]:>32}')
+    print(f'{"缩放因子数量":22} {res["num_scales"]:>32,d}')
+    print(f'{"数据主体 (MB)":22} {res["data_mb"]:>32.2f}')
+    print(f'{"缩放因子开销 (MB)":22} {res["scale_mb"]:>32.3f}')
+    print(f'{"相对数据开销 (%)":22} {res["overhead_pct"]:>31.2f}%')
+    print(f'{"每元素有效位宽 (bits)":22} {res["effective_bits"]:>32.3f}')
 
 
 def cmd_noise(args):
-    """混合精度的量化噪声。"""
-    fmt_w = args.weight_fmt
-    fmt_a = args.act_fmt
-    batch = args.batch
-    dim = args.dim
-
-    fmt_w_spec = FORMATS.get(fmt_w, {})
-    fmt_a_spec = FORMATS.get(fmt_a, {})
-
-    if not fmt_w_spec or not fmt_a_spec:
-        print(f'ERROR: 未知格式 {fmt_w} 或 {fmt_a}')
+    """混合精度的量化噪声估算（模型示意，不可替代高精度基线实测对拍）。"""
+    if args.weight_fmt not in FORMATS or args.act_fmt not in FORMATS:
+        print(f'ERROR: 未知格式 {args.weight_fmt} 或 {args.act_fmt}')
         return
+    fw = FORMATS[args.weight_fmt]
+    fa = FORMATS[args.act_fmt]
 
-    # 权重和激活噪声（假设数据在 [-1, 1] 范围，缩放到格式的max）
-    # 噪声 σ ~ 格式范围 / (√12 × 有效位数)
-    num_levels_w = 2 ** fmt_w_spec['mant_bits']
-    num_levels_a = 2 ** fmt_a_spec['mant_bits']
+    sigma_w = quantization_noise(fw['mant_bits'])
+    sigma_a = quantization_noise(fa['mant_bits'])
+    # 点积相对误差按独立零均值误差近似：sqrt(sigma_w^2 + sigma_a^2) / sqrt(dim)
+    dot_rel_err = math.sqrt(sigma_w**2 + sigma_a**2) / math.sqrt(args.dim)
 
-    noise_w = 1.0 / num_levels_w  # 相对噪声
-    noise_a = 1.0 / num_levels_a
-
-    # 梯度噪声（反向传播）
-    # 梯度 = dL/dW ~ dL/dA × dA/dW
-    # 梯度噪声 ~ 损失梯度噪声 × 激活梯度噪声
-    # 简化：σ_grad ~ σ_act × batch
-    noise_grad = noise_a * math.sqrt(batch)
-
-    # 误差界估计（Kolmogorov-Arnold）
-    # 对于 LLM，相对误差 ~ σ / E[|value|] ~ σ / √dim（假设 iid）
-    error_bound = (noise_w + noise_grad) / math.sqrt(dim)
-
-    print(f'{"指标":25} {"值":>20}')
-    print('-' * 50)
-    print(f'{"权重格式":25} {fmt_w:>20}')
-    print(f'{"激活格式":25} {fmt_a:>20}')
-    print(f'{"Batch 大小":25} {batch:>20}')
-    print(f'{"隐层维度":25} {dim:>20}')
-    print()
-    print(f'{"权重相对噪声":25} {noise_w:>20.6f}')
-    print(f'{"激活相对噪声":25} {noise_a:>20.6f}')
-    print(f'{"梯度相对噪声":25} {noise_grad:>20.6f}')
-    print(f'{"误差界（相对）":25} {error_bound:>20.6f}')
-
-    # 判断是否可训练
-    if error_bound < 0.01:
-        print(f'{"结论":25} {"✓ 可训练（相对误差 <1%）":>20}')
-    elif error_bound < 0.05:
-        print(f'{"结论":25} {"⚠ 可训练但需关注精度":>20}')
-    else:
-        print(f'{"结论":25} {"✗ 误差过大，不推荐":>20}')
+    print(f'{"指标":24} {"值":>22}')
+    print('-' * 48)
+    print(f'{"权重格式":24} {args.weight_fmt:>22}')
+    print(f'{"激活格式":24} {args.act_fmt:>22}')
+    print(f'{"内维 K (dim)":24} {args.dim:>22d}')
+    print(f'{"权重相对噪声 σ_w":24} {sigma_w:>22.6f}')
+    print(f'{"激活相对噪声 σ_a":24} {sigma_a:>22.6f}')
+    print(f'{"点积相对误差估算":24} {dot_rel_err:>22.6f}')
+    print('\n注：简化均匀量化模型仅供比较不同位宽的相对趋势；上线须以真实 K 与 FP32 基线对拍验收。')
 
 
 def cmd_deadzone(args):
-    """FP8 的下溢和过流。"""
-    fmt_spec = FORMATS.get(args.fmt, {})
-
-    if not fmt_spec:
+    """梯度缩放的下溢与过流风险评估。"""
+    if args.fmt not in FORMATS:
         print(f'ERROR: 未知格式 {args.fmt}')
         return
+    fmt = FORMATS[args.fmt]
+    scaled_min = args.grad_min * args.grad_scale
+    scaled_max = args.grad_max * args.grad_scale
+    chk = check_value_range(args.fmt, scaled_min, scaled_max)
 
-    grad_scale = args.grad_scale
-    fmt_max = fmt_spec['max']
-    fmt_min = fmt_spec['min']
-
-    # 梯度经过缩放因子后的范围
-    grad_min_scaled = grad_scale
-    grad_max_scaled = grad_scale
-
-    # 判断溢出风险
-    overflow_risk = 'SAFE' if grad_max_scaled < fmt_max else 'RISK'
-    underflow_risk = 'SAFE' if grad_min_scaled > fmt_min else 'RISK'
-
-    print(f'{"参数":25} {"值":>20}')
+    raw_range = f'[{args.grad_min:.1e}, {args.grad_max:.1e}]'
+    scaled_range = f'[{scaled_min:.2e}, {scaled_max:.2e}]'
+    fmt_range = f'[{fmt["min_subnormal"]:.2e}, {fmt["max"]:.2e}]'
+    print(f'{"参数":24} {"值":>24}')
     print('-' * 50)
-    print(f'{"格式":25} {args.fmt:>20}')
-    print(f'{"缩放因子（S）":25} {grad_scale:>20.2e}')
-    print(f'{"格式最大值":25} {fmt_max:>20.2e}')
-    print(f'{"格式最小值":25} {fmt_min:>20.2e}')
-    print()
-    print(f'{"过流风险":25} {overflow_risk:>20}')
-    print(f'{"下溢风险":25} {underflow_risk:>20}')
-
-    # 推荐缩放范围
-    safe_scale_max = fmt_max / 10.0
-    safe_scale_min = fmt_min * 10.0
-    print(f'{"推荐缩放范围":25} {f"[{safe_scale_min:.2e}, {safe_scale_max:.2e}]":>20}')
+    print(f'{"格式":24} {args.fmt:>24}')
+    print(f'{"原始梯度范围":24} {raw_range:>24}')
+    print(f'{"缩放因子 (S)":24} {args.grad_scale:>24.2e}')
+    print(f'{"缩放后范围":24} {scaled_range:>24}')
+    print(f'{"格式范围 [min_sub, max]":24} {fmt_range:>24}')
+    print(f'{"过流风险":24} {("RISK" if chk["overflow"] else "SAFE"):>24}')
+    print(f'{"下溢风险":24} {("RISK" if chk["underflow"] else "SAFE"):>24}')
 
 
 def cmd_deepseekmoe(args):
     """DeepSeek-V3 FP8 配方（arXiv:2412.19437）。"""
-    seq_len = args.seq
-    vocab = args.vocab
-    num_layers = args.num_layers
-
-    # DeepSeek-V3：671B 参数，160 层，3968 隐层维度
-    hidden_dim = 3968 if not args.hidden_dim else args.hidden_dim
-    num_attn_heads = 128 if not args.num_heads else args.num_heads
-    num_experts = 256 if not args.num_experts else args.num_experts
-
-    # FP8 训练三件套：
-    # 1. 权重量化（每层 vector 级缩放）
-    # 2. 激活量化（每层 vector 级缩放）
-    # 3. 梯度缩放（块级）
-
-    # 显存消耗估算（前向 + 反向）
-    # 参数：671B FP8 = 671 GB
-    # 激活：seq × hidden × layers × 2（前后向）× FP32
-    activation_bytes = seq_len * hidden_dim * num_layers * 2 * 4 / 1e9
-
-    # 优化器状态（Adam：m + v）
-    optimizer_bytes = 671 * 2  # FP32 m 和 v
-
-    # 梯度缩放（每 128×128 块一个）
-    blocks_per_layer = (hidden_dim * hidden_dim) / (128 * 128)
-    scale_bytes = num_layers * blocks_per_layer * 4 / 1e9
-
-    print(f'{"配置":25} {"值":>20}')
-    print('-' * 50)
-    print(f'{"模型参数（B）":25} {671:>20}')
-    print(f'{"层数":25} {num_layers:>20}')
-    print(f'{"隐层维度":25} {hidden_dim:>20}')
-    print(f'{"序列长度":25} {seq_len:>20}')
-    print(f'{"词汇表大小":25} {vocab:>20}')
+    res = deepseek_v3_recipe(args.seq, args.num_layers, args.hidden_dim)
+    params_str = f'{res["params_b"]:.0f} / {res["active_params_b"]:.0f}'
+    arch_str = f'{res["num_layers"]} / {res["hidden_dim"]}'
+    print(f'{"配置 / 显存账":28} {"值":>22}')
+    print('-' * 52)
+    print(f'{"总参数 / 激活参数 (B)":28} {params_str:>22}')
+    print(f'{"层数 / 隐层维度":28} {arch_str:>22}')
+    print(f'{"权重 (FP8 E4M3, GB)":28} {res["fp8_weights_gb"]:>22.1f}')
+    print(f'{"128×128 缩放因子 (GB)":28} {res["weight_scales_gb"]:>22.3f}')
+    print(f'{"权重相对 BF16 节省":28} {res["weight_savings_vs_bf16_pct"]:>21.1f}%')
+    print(f'{"权重相对 FP32 节省":28} {res["weight_savings_vs_fp32_pct"]:>21.1f}%')
+    print(f'{"训练常驻状态 (GB)":28} {res["ds_train_state_gb"]:>22.1f}')
+    print(f'{"FP32 全精度训练状态 (GB)":28} {res["fp32_train_state_gb"]:>22.1f}')
     print()
-    print(f'{"显存消耗":25} {"":>20}')
-    print(f'{"参数（FP8，GB）":25} {671:>20}')
-    print(f'{"激活（FP32，GB）":25} {activation_bytes:>20.1f}')
-    print(f'{"优化器状态（GB）":25} {optimizer_bytes:>20.0f}')
-    print(f'{"缩放因子（GB）":25} {scale_bytes:>20.3f}')
-
-    # 总显存需求（假设 H100）
-    total_hbm = 671 + activation_bytes + optimizer_bytes + scale_bytes
-    print(f'{"总计（GB）":25} {total_hbm:>20.1f}')
-
-    # 与 FP32 对比
-    fp32_total = 671 * 4 + activation_bytes
-    reduction = (1 - total_hbm / fp32_total) * 100
-    print(f'{"相对 FP32 节省（%）":25} {reduction:>20.1f}')
-
-    print()
-    print('FP8 配方（DeepSeek-V3）：')
-    print('  1. 权重：E5M2，vector 级缩放（K 方向，每 K/128 个缩放因子）')
-    print('  2. 激活：E5M2，vector 级缩放（同权重）')
-    print('  3. 梯度：E5M2，块级缩放（128×128，训练稳定性）')
-    print('  4. 累加：FP32（保留全精度）')
-    print('  5. 缩放因子：每步动态调整，基于梯度直方图')
+    print('DeepSeek-V3 FP8 关键配方（arXiv:2412.19437）：')
+    print('  1. 全张量采用 E4M3（不用 E5M2），以细粒度在线缩放弥补范围')
+    print('  2. 激活按 1×128 tile 分组缩放，权重按 128×128 block 分组缩放')
+    print('  3. H800 FP8 GEMM 累加约 14 位精度，每 N_C=128 元素（4 条 wgmma）提升至 CUDA Core FP32 累加')
+    print('  4. 嵌入层、输出头、MoE 门控、归一化与注意力保留 BF16/FP32，相对 BF16 基线 loss 误差 < 0.25%')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     subparsers = parser.add_subparsers(dest='cmd', help='子命令')
 
-    # format 子命令
-    sp = subparsers.add_parser('format', help='浮点格式')
-    sp.add_argument('--fmt', default=None, help='指定格式')
-    sp.add_argument('--check-range', nargs=2, type=float, default=None,
-                    metavar=('MIN', 'MAX'), help='检查值范围是否可表示')
+    sp = subparsers.add_parser('format', help='各浮点格式的精确范围')
+    sp.add_argument('--fmt', default=None, choices=list(FORMATS))
+    sp.add_argument('--check-range', nargs=2, type=float, default=None, metavar=('MIN', 'MAX'))
     sp.set_defaults(func=cmd_format)
 
-    # overhead 子命令
-    sp = subparsers.add_parser('overhead', help='缩放开销')
-    sp.add_argument('--params', type=float, default=671, help='总参数数（百万）')
-    sp.add_argument('--granule', default='vector', choices=['vector', 'row', 'block'],
-                    help='缩放粒度')
+    sp = subparsers.add_parser('overhead', help='缩放因子显存开销')
+    sp.add_argument('--params', type=float, default=671.0, help='参数量（百万）')
+    sp.add_argument('--granule', default='block', choices=['vector', 'row', 'block', 'mxfp4', 'nvfp4'])
     sp.set_defaults(func=cmd_overhead)
 
-    # noise 子命令
-    sp = subparsers.add_parser('noise', help='量化噪声')
-    sp.add_argument('--weight-fmt', default='fp8-e5m2', help='权重格式')
-    sp.add_argument('--act-fmt', default='fp8-e5m2', help='激活格式')
-    sp.add_argument('--batch', type=int, default=64, help='Batch 大小')
-    sp.add_argument('--dim', type=int, default=4096, help='隐层维度')
+    sp = subparsers.add_parser('noise', help='混合精度量化噪声估计')
+    sp.add_argument('--weight-fmt', default='fp8-e4m3', choices=list(FORMATS))
+    sp.add_argument('--act-fmt', default='fp8-e4m3', choices=list(FORMATS))
+    sp.add_argument('--batch', type=int, default=64)
+    sp.add_argument('--dim', type=int, default=4096)
     sp.set_defaults(func=cmd_noise)
 
-    # deadzone 子命令
-    sp = subparsers.add_parser('deadzone', help='溢出风险')
-    sp.add_argument('--fmt', default='fp8-e5m2', help='量化格式')
-    sp.add_argument('--grad-scale', type=float, default=100.0, help='梯度缩放因子')
+    sp = subparsers.add_parser('deadzone', help='下溢与过流风险评估')
+    sp.add_argument('--fmt', default='fp8-e5m2', choices=list(FORMATS))
+    sp.add_argument('--grad-scale', type=float, default=256.0)
+    sp.add_argument('--grad-min', type=float, default=1e-5)
+    sp.add_argument('--grad-max', type=float, default=1e-1)
     sp.set_defaults(func=cmd_deadzone)
 
-    # deepseekmoe 子命令
-    sp = subparsers.add_parser('deepseekmoe', help='DeepSeek FP8 配方')
-    sp.add_argument('--seq', type=int, default=8192, help='序列长度')
-    sp.add_argument('--vocab', type=int, default=102400, help='词汇表大小')
-    sp.add_argument('--num-layers', type=int, default=160, help='层数')
-    sp.add_argument('--hidden-dim', type=int, default=None, help='隐层维度')
-    sp.add_argument('--num-heads', type=int, default=None, help='注意力头数')
-    sp.add_argument('--num-experts', type=int, default=None, help='专家数')
+    sp = subparsers.add_parser('deepseekmoe', help='DeepSeek-V3 FP8 配方')
+    sp.add_argument('--seq', type=int, default=8192)
+    sp.add_argument('--num-layers', type=int, default=61)
+    sp.add_argument('--hidden-dim', type=int, default=7168)
     sp.set_defaults(func=cmd_deepseekmoe)
 
     args = parser.parse_args()
-
     if not hasattr(args, 'func'):
         parser.print_help()
         return
-
     args.func(args)
 
 

@@ -1,252 +1,177 @@
-"""
-测试 MIG 和 MPS 计算器的正确性。
+"""单元测试：MIG 80GB profile 与硬件放置规则、MPS 架构 chunk 分区与 Roofline 争用模型。对应 GPU-12。
 
-测试复现 NVIDIA 官方文档的公开数字：
-1. MIG profile 规格（NVIDIA MIG User Guide Hopper，Table 5）
-2. SM 分区块大小（NVIDIA MPS Architecture Guide，Page 18-19）
-3. 物理约束：显存 slice 连续性、算力分配上限
+验证要点：
+  1. A100-80GB / H100-80GB 官方 profile 名（1g.10gb..7g.80gb，不含 A100-40GB 名字与虚构 6g.40gb）。
+  2. 硬件槽位放置规则：3g.40gb 占 {0}:4 或 {4}:4，两个 3g.40gb 已占满 8 槽位，放不下第 3 个 1g.10gb！
+  3. 位置碎片与创建顺序：槽位 2、5 被占时 3g.40gb 放不下；3g.40gb + 4g.40gb 顺序敏感，4g.40gb 先放则成功。
+  4. MPS chunk 大小由架构固定：Hopper = 8 SM（H100 132 SM -> 16 chunk 余 4 SM），Ampere v2=4 / v3=2。
+  5. MPS 静态分区强制不超额（超额返回 valid=False），v2/v3 余数规则正确。
+  6. 解析 Roofline 模型：高 AI 小任务下 MPS 随并发数提速；低 AI 访存受限任务受共享 HBM 争用制约。
 """
-
-import sys
 import os
+import sys
 
-# 添加本目录到 path 便于导入
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from sim_mig_plan import H100_PROFILES, try_placement, can_fit_single
-from sim_mps_calc import partition_sm, calculate_chunk_size, calculate_overhead, estimate_throughput
+from sim_mig_plan import MIG_PROFILES_80GB, sort_largest_first, try_placement
+from sim_mps_calc import (
+    active_thread_pct_plan,
+    calculate_chunk_layout,
+    estimate_throughput,
+    partition_sm,
+)
 
 
-def test_mig_profiles_exist():
-    """测试 1：MIG profile 规格数据完整。
+def test_mig_80gb_profiles():
+    """H100/A100 80GB profile 规格完整，绝不含 A100-40GB 命名或虚构 6g.40gb。"""
+    expected = {'1g.10gb', '1g.10gb+me', '1g.20gb', '2g.20gb', '3g.40gb', '4g.40gb', '7g.80gb'}
+    assert set(MIG_PROFILES_80GB.keys()) == expected
+    assert '1g.5gb' not in MIG_PROFILES_80GB
+    assert '6g.40gb' not in MIG_PROFILES_80GB
 
-    来源：NVIDIA MIG User Guide for Hopper，Table 5，核对于 2026-11-02
-    """
-    required_profiles = ['1g.5gb', '2g.10gb', '3g.20gb', '4g.20gb', '6g.40gb', '7g.80gb']
-    for name in required_profiles:
-        assert name in H100_PROFILES, f"缺失 profile: {name}"
-    print("✓ Test 1: 所有必需的 H100 profile 都存在")
+    # 关键易错点：3g.40gb 显存是 4/8（40GB），不是 2/8
+    p3 = MIG_PROFILES_80GB['3g.40gb']
+    assert p3.compute_slices == 3 and p3.mem_slices == 4 and p3.memory_gb == 40
+    assert p3.valid_starts == (0, 4) and p3.span == 4 and p3.max_instances == 2
 
-
-def test_mig_compute_slices():
-    """测试 2：验证计算 slice 分配（分母 7）。
-
-    来源：NVIDIA MIG User Guide Hopper，Table 5
-    - 1g.5gb: 1 compute slice
-    - 7g.80gb: 7 compute slices (整卡)
-    - 4g.20gb: 4 compute slices
-    """
-    assert H100_PROFILES['1g.5gb'].compute_slices == 1
-    assert H100_PROFILES['7g.80gb'].compute_slices == 7
-    assert H100_PROFILES['4g.20gb'].compute_slices == 4
-    # 最多 7 个 1g.5gb 实例
-    total_compute = sum(H100_PROFILES['1g.5gb'].compute_slices for _ in range(7))
-    assert total_compute == 7, "7 × 1g.5gb 应占用 7 compute slices"
-    print("✓ Test 2: 计算 slice 总数正确（7 slices）")
+    # 1g.20gb 算力 1/7，显存 2/8（20GB），最多 4 个
+    p1_20 = MIG_PROFILES_80GB['1g.20gb']
+    assert p1_20.compute_slices == 1 and p1_20.mem_slices == 2 and p1_20.max_instances == 4
 
 
-def test_mig_memory_slices():
-    """测试 3：验证显存 slice 分配（分母 8，每个 10GB）。
+def test_mig_placement_two_3g_cannot_fit_1g():
+    """关键修正：两个 3g.40gb 占满 {0}:4 和 {4}:4（共 8 槽位），再放 1g.10gb 必须失败。"""
+    ok2, p2, _ = try_placement(['3g.40gb', '3g.40gb'])
+    assert ok2 and len(p2) == 2
+    assert p2[0][1] == (0, 4) and p2[1][1] == (4, 8)
 
-    来源：NVIDIA MIG User Guide Hopper，Table 5
-    - H100 80GB = 8 × 10GB
-    - 1g.5gb: 1 slice (5GB)
-    - 7g.80gb: 8 slices (80GB)
-    """
-    assert H100_PROFILES['1g.5gb'].mem_slices == 1
-    assert H100_PROFILES['1g.5gb'].memory_gb == 5
-    assert H100_PROFILES['7g.80gb'].mem_slices == 8
-    assert H100_PROFILES['7g.80gb'].memory_gb == 80
-    # 8 个 1g.5gb 应该无法放下（因为算力只有 7）
-    success, _ = try_placement(['1g.5gb'] * 8)
-    assert not success, "8 × 1g.5gb 不应放下（算力上限 7）"
-    print("✓ Test 3: 显存 slice 总数正确（8 slices，80GB）")
+    ok3, _, reason = try_placement(['3g.40gb', '3g.40gb', '1g.10gb'])
+    assert ok3 is False, f'两个 3g.40gb 已占满 8 槽位，不应再放下 1g.10gb：{reason}'
 
 
-def test_mig_placement_success():
-    """测试 4：验证 MIG profile 放置成功的情况。
-
-    来源：NVIDIA MIG User Guide Hopper，Page 30-31 placement examples
-    """
-    # 2 × 3g.20gb + 1 × 1g.5gb 应该能放下
-    success, placement = try_placement(['3g.20gb', '3g.20gb', '1g.5gb'])
-    assert success, "2 × 3g.20gb + 1 × 1g.5gb 应该能放下"
-    assert len(placement) == 3
-    print("✓ Test 4: MIG 放置验证（混合 profile）")
-
-
-def test_mig_placement_failure():
-    """测试 5：验证 MIG profile 无法放置的情况（算力不足）。
-
-    来源：NVIDIA MIG User Guide 约束
-    """
-    # 8 × 1g.5gb：需要 8 compute slices，但只有 7
-    success, placement = try_placement(['1g.5gb'] * 8)
-    assert not success, "8 × 1g.5gb 不应成功（计算 slice 上限 7）"
-    print("✓ Test 5: MIG 放置验证（超限检测）")
+def test_mig_placement_max_instances_and_bounds():
+    """单卡最多 7 个 1g.10gb、4 个 1g.20gb、3 个 2g.20gb、1 个 1g.10gb+me。"""
+    assert try_placement(['1g.10gb'] * 7)[0] is True
+    assert try_placement(['1g.10gb'] * 8)[0] is False
+    assert try_placement(['1g.20gb'] * 4)[0] is True
+    assert try_placement(['1g.20gb'] * 5)[0] is False
+    assert try_placement(['2g.20gb'] * 3)[0] is True
+    assert try_placement(['2g.20gb'] * 4)[0] is False
+    assert try_placement(['1g.10gb+me', '1g.10gb+me'])[0] is False
 
 
-def test_mps_chunk_size_h100():
-    """测试 6：验证 H100 MPS 块大小。
+def test_mig_placement_order_and_fragmentation():
+    """4g.40gb 只能从 0 开始，先放 3g.40gb 再放 4g.40gb 失败，改序后成功；槽位 2,5 碎片导致 3g.40gb 放不下。"""
+    ok_bad, _, _ = try_placement(['3g.40gb', '4g.40gb'])
+    assert ok_bad is False, '3g.40gb 占了 {0}:4 后，只能从 0 开始的 4g.40gb 应放不下'
 
-    来源：NVIDIA MPS Architecture Guide，Page 18-19
-    H100: 132 SM，2 进程 → 66 SM/块，4 进程 → 33 SM/块
-    """
-    result = calculate_chunk_size(132, 2)
-    assert abs(result['chunk_size'] - 66.0) < 0.01, f"2 进程块大小应为 66，得 {result['chunk_size']}"
+    reordered = sort_largest_first(['3g.40gb', '4g.40gb'])
+    assert reordered == ['4g.40gb', '3g.40gb']
+    ok_good, placement, _ = try_placement(reordered)
+    assert ok_good is True
+    assert placement == [('4g.40gb', (0, 4)), ('3g.40gb', (4, 8))]
 
-    result = calculate_chunk_size(132, 4)
-    assert abs(result['chunk_size'] - 33.0) < 0.01, f"4 进程块大小应为 33，得 {result['chunk_size']}"
-
-    result = calculate_chunk_size(132, 8)
-    assert abs(result['chunk_size'] - 16.5) < 0.01, f"8 进程块大小应为 16.5，得 {result['chunk_size']}"
-
-    print("✓ Test 6: MPS 块大小计算（H100）")
+    # GPU-12 第 3 章碎片反例：槽位 2 和 5 被占 -> 剩余 6 槽仍放不下 3g.40gb
+    ok_frag, _, _ = try_placement(['3g.40gb'], initial_occupied_slots=[2, 5])
+    assert ok_frag is False
 
 
-def test_mps_partition_uniform():
-    """测试 7：验证 MPS 均匀分配。
+def test_mps_chunk_architecture_fixed():
+    """Hopper 每 chunk 固定 8 SM（H100 132 SM -> 16 chunks 余 4 SM）；Ampere v2=4, v3=2。"""
+    h100 = calculate_chunk_layout(132, arch='Hopper', mps_version='v3')
+    assert h100['chunk_sm'] == 8
+    assert h100['num_chunks'] == 16
+    assert h100['remainder_sm'] == 4
 
-    2 进程均分 H100（132 SM）：每进程理想 66 SM
-    """
-    result = partition_sm(132, 2, [50, 50])
-    allocations = result['allocations']
-    assert len(allocations) == 2
+    a100_v2 = calculate_chunk_layout(108, arch='Ampere', mps_version='v2')
+    assert a100_v2['chunk_sm'] == 4 and a100_v2['num_chunks'] == 27 and a100_v2['remainder_sm'] == 0
 
-    # 每个应得 66 SM（1 块 × 66）
-    for a in allocations:
-        assert a['chunks_needed'] == 1, f"50% 应需 1 块，得 {a['chunks_needed']}"
-        assert abs(a['actual_sm'] - 66.0) < 0.01, f"应得 66 SM，得 {a['actual_sm']}"
-
-    print("✓ Test 7: MPS 均匀分配（2 进程 50% 各）")
+    a100_v3 = calculate_chunk_layout(108, arch='Ampere', mps_version='v3')
+    assert a100_v3['chunk_sm'] == 2 and a100_v3['num_chunks'] == 54 and a100_v3['remainder_sm'] == 0
 
 
-def test_mps_partition_uneven():
-    """测试 8：验证 MPS 不均匀分配（块对齐）。
+def test_mps_static_partition_capacity_and_remainder():
+    """静态 SM 分区严格拒绝超额（不允许出现 198/132 SM）；余数按 v2/v3 规则处理。"""
+    # H100 (16 chunks = 128 SM + 4 rem): 40/30/20/10 -> ceil(52.8/8)=7, ceil(39.6/8)=5, ceil(26.4/8)=4, ceil(13.2/8)=2 -> 18 > 16 必须拒绝！
+    over = partition_sm(132, [40, 30, 20, 10], arch='Hopper', mps_version='v3')
+    assert over['valid'] is False
+    assert over['total_chunks_requested'] == 18
+    assert over['total_chunks_available'] == 16
 
-    2 进程：一个 75%（99 SM），一个 25%（33 SM）
-    块大小 66 SM，75% → ceil(99/66)=2 块 → 132 SM（超分）
-    """
-    result = partition_sm(132, 2, [75, 25])
-    allocations = result['allocations']
+    # 合法划分：4 个各 24% -> 每份 ceil(31.68/8)=4 chunk -> 16 chunks = 128 SM，v3 不自动给余数
+    ok_v3 = partition_sm(132, [24, 24, 24, 24], arch='Hopper', mps_version='v3')
+    assert ok_v3['valid'] is True
+    assert ok_v3['total_assigned_sm'] == 128
+    assert ok_v3['unallocated_sm'] == 4
 
-    # 第一个进程：75% × 132 = 99 SM → ceil(99/66) = 2 块 = 132 SM
-    assert allocations[0]['chunks_needed'] == 2, "75% 应需 2 块"
-    assert allocations[0]['actual_sm'] == 132, "75% 实际应得 132 SM"
+    # v3 显式认领余数给客户端 2（index=1）
+    ok_v3_rem = partition_sm(132, [24, 24, 24, 24], arch='Hopper', mps_version='v3', include_remainder_idx=1)
+    assert ok_v3_rem['valid'] is True
+    assert ok_v3_rem['allocations'][1]['assigned_sm'] == 36
+    assert ok_v3_rem['total_assigned_sm'] == 132
 
-    # 第二个进程：25% × 132 = 33 SM → ceil(33/66) = 1 块 = 66 SM（浪费 33）
-    assert allocations[1]['chunks_needed'] == 1, "25% 应需 1 块"
-    assert abs(allocations[1]['actual_sm'] - 66) < 0.01, "25% 实际应得 66 SM"
-
-    print("✓ Test 8: MPS 块对齐（不均匀分配）")
-
-
-def test_mps_overhead():
-    """测试 9：验证块对齐的浪费。
-
-    H100 4 进程，块大小 33 SM
-    理想: [25, 25, 25, 25]，实际：[33, 33, 33, 33]
-    """
-    result = calculate_overhead(132, [25, 25, 25, 25])
-    overhead = result['allocations']
-
-    # 每个应浪费 33-25=8 SM
-    for i, o in enumerate(overhead):
-        assert o['ideal_sm'] == 25
-        assert o['chunks'] == 1, f"进程 {i+1} 应需 1 块"
-        assert abs(o['actual_sm'] - 33) < 0.01, f"进程 {i+1} 实际应得 33 SM"
-        assert abs(o['wasted_sm'] - 8) < 0.01, f"进程 {i+1} 浪费应为 8 SM"
-
-    total_waste = result['total_wasted_sm']
-    assert abs(total_waste - 32) < 0.01, f"总浪费应为 32 SM，得 {total_waste}"
-
-    print("✓ Test 9: MPS 块对齐开销（4 进程）")
+    # v2 在全部分完 16 chunks 后自动把 4 SM 余数给最早创建的客户端 1（index=0）
+    ok_v2 = partition_sm(132, [24, 24, 24, 24], arch='Hopper', mps_version='v2')
+    assert ok_v2['valid'] is True
+    assert ok_v2['allocations'][0]['assigned_sm'] == 36
+    assert ok_v2['total_assigned_sm'] == 132
 
 
-def test_mps_throughput_scaling():
-    """测试 10：验证多进程吞吐下降趋势（单调性）。
+def test_mps_active_thread_percentage_strategies():
+    """活跃线程比例支持均分（100%/n）、重叠负载均衡（100%/0.5n）与加权。"""
+    u = active_thread_pct_plan(132, 4, strategy='uniform')
+    assert abs(u['sum_pct'] - 100.0) < 1e-6 and not u['oversubscribed']
 
-    进程数增加 → 每进程吞吐递减，总体效率递减
-    """
-    results = []
-    for n in [1, 2, 4, 8]:
-        r = estimate_throughput(n, None, 989)
-        results.append(r['actual_per_process'])
+    ov = active_thread_pct_plan(132, 4, strategy='overlap')
+    assert abs(ov['clients'][0]['active_thread_pct'] - 50.0) < 1e-6
+    assert abs(ov['sum_pct'] - 200.0) < 1e-6 and ov['oversubscribed']
 
-    # 验证单调递减
-    for i in range(len(results) - 1):
-        assert results[i] >= results[i+1], f"每进程吞吐应单调递减，但 {results[i]} < {results[i+1]}"
-
-    # 2 进程每进程应约 494 TFLOPS（989/2 减少 5% 切换开销）
-    approx_2p = 989 / 2 * 0.95
-    assert abs(results[1] - approx_2p) < 50, f"2 进程应约 {approx_2p}，得 {results[1]}"
-
-    print("✓ Test 10: 多进程吞吐单调性（1→2→4→8 进程）")
+    w = active_thread_pct_plan(132, 2, strategy='weighted', weights=[30, 70])
+    assert abs(w['clients'][0]['active_thread_pct'] - 30.0) < 1e-6
+    assert abs(w['clients'][1]['active_thread_pct'] - 70.0) < 1e-6
 
 
-def test_monotonicity_occupancy():
-    """测试 11：物理约束验证 - occupancy 不影响分配。
+def test_mps_roofline_contention_model():
+    """解析 Roofline 吞吐模型：高 AI 小任务并发提速；低 AI 访存受限任务受共享 HBM 争用封顶。"""
+    # 算力受限（AI=400 > 脊点 295）、单进程仅用 25% SM：4 进程 MPS 相对时间片应近 4x 加速
+    r1 = estimate_throughput(1, single_client_sm_frac=0.25, arithmetic_intensity=400.0, gpu_name='h100-sxm')
+    r4 = estimate_throughput(4, single_client_sm_frac=0.25, arithmetic_intensity=400.0, gpu_name='h100-sxm')
+    assert abs(r1['mps_speedup_vs_timeslice'] - 1.0) < 1e-9
+    assert abs(r4['mps_speedup_vs_timeslice'] - 4.0) < 1e-9
+    assert abs(r4['mps_total_tflops'] - 989.0) < 1e-6
 
-    MPS 的 SM 分配与 occupancy 无关（occupancy 是 kernel 特性），
-    只影响实际吞吐估计。
-    """
-    # 两个不同 occupancy 的计算应该得出相同的 SM 分配
-    r1 = partition_sm(132, 2, [50, 50])
-    r2 = partition_sm(132, 2, [50, 50])
+    # 访存受限（AI=20 << 脊点 295，HBM 屋顶 = 3.35 * 20 = 67 TFLOPS < 单进程算力 247 TFLOPS）：
+    # 4 进程并发仍被共享 HBM 封顶在 67 TFLOPS（加速比 1.0x，体现 MPS 无显存带宽 QoS）
+    r_mem = estimate_throughput(4, single_client_sm_frac=0.25, arithmetic_intensity=20.0, gpu_name='h100-sxm')
+    assert abs(r_mem['mps_total_tflops'] - 67.0) < 1e-6
+    assert abs(r_mem['mps_speedup_vs_timeslice'] - 1.0) < 1e-9
+    assert 'shared-HBM-contention' in r_mem['bottleneck']
 
-    assert r1['chunk_size'] == r2['chunk_size']
-    assert len(r1['allocations']) == len(r2['allocations'])
-    for a1, a2 in zip(r1['allocations'], r2['allocations']):
-        assert a1['actual_sm'] == a2['actual_sm']
-
-    print("✓ Test 11: 物理约束 - SM 分配稳定")
+    # 单调性：满载后继续增加进程，单进程吞吐严格递减
+    r8 = estimate_throughput(8, single_client_sm_frac=0.25, arithmetic_intensity=400.0, gpu_name='h100-sxm')
+    assert r8['mps_per_client_tflops'] < r4['mps_per_client_tflops']
 
 
-def test_orders_of_magnitude():
-    """测试 12：数量级检查。
-
-    H100: 132 SM，989 TFLOPS，3.35 TB/s
-    """
-    # SM 数量应在 100-200 范围
-    h100_sm = 132
-    assert 100 <= h100_sm <= 200, f"H100 SM 应在 100-200，得 {h100_sm}"
-
-    # 峰值吞吐应在 500-2000 TFLOPS
-    peak_tflops = 989
-    assert 500 <= peak_tflops <= 2000, f"H100 峰值应在 500-2000 TFLOPS，得 {peak_tflops}"
-
-    # 带宽应在 1-5 TB/s
-    bw_tbs = 3.35
-    assert 1 <= bw_tbs <= 5, f"H100 带宽应在 1-5 TB/s，得 {bw_tbs}"
-
-    # Roofline 拐点：989e12 / 3.35e12 ≈ 295 FLOP/字节
-    ridge = peak_tflops / bw_tbs
-    assert 250 < ridge < 350, f"H100 拐点应在 250-350，得 {ridge}"
-
-    print("✓ Test 12: 数量级检查（H100 规格）")
+def run_all():
+    tests = [
+        test_mig_80gb_profiles,
+        test_mig_placement_two_3g_cannot_fit_1g,
+        test_mig_placement_max_instances_and_bounds,
+        test_mig_placement_order_and_fragmentation,
+        test_mps_chunk_architecture_fixed,
+        test_mps_static_partition_capacity_and_remainder,
+        test_mps_active_thread_percentage_strategies,
+        test_mps_roofline_contention_model,
+    ]
+    print('运行 GPU-12 MIG 与 MPS 测试套件...\n')
+    for fn in tests:
+        fn()
+        print(f'✓ {fn.__name__}')
+    print()
+    print('=' * 50)
+    print(f'全部 {len(tests)} 条测试通过 ✓')
+    print('=' * 50)
 
 
 if __name__ == '__main__':
-    print("运行 GPU-12 MIG/MPS 测试（6 个公开数字复现 + 6 个物理约束）\n")
-
-    try:
-        test_mig_profiles_exist()
-        test_mig_compute_slices()
-        test_mig_memory_slices()
-        test_mig_placement_success()
-        test_mig_placement_failure()
-        test_mps_chunk_size_h100()
-        test_mps_partition_uniform()
-        test_mps_partition_uneven()
-        test_mps_overhead()
-        test_mps_throughput_scaling()
-        test_monotonicity_occupancy()
-        test_orders_of_magnitude()
-
-        print("\n" + "=" * 60)
-        print("全部 12 个测试通过 ✓")
-        print("=" * 60)
-
-    except AssertionError as e:
-        print(f"\n✗ 测试失败：{e}", file=sys.stderr)
-        sys.exit(1)
+    run_all()

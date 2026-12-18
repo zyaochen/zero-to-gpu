@@ -1,192 +1,232 @@
-"""单元测试：sim_compat 和 sim_xid 的逻辑正确性。
+"""单元测试：sim_compat 与 sim_xid 的逻辑正确性（对齐 NVIDIA 官方文档与 GPU-09）。
 
-测试源：
-  1. NVIDIA CUDA 兼容性官方文档：https://docs.nvidia.com/deploy/cuda-compatibility/
-  2. NVIDIA GPU Operator 文档中的版本支持矩阵
-  3. NVIDIA Xid 错误代码文档（白皮书和社区维护的资料库）
-  4. 内部生产环境真实案例
+测试覆盖：
+  1. 向后兼容（驱动 >= 运行时）：无条件、无 PTX JIT 限制
+  2. 次版本兼容（同主版本旧驱动，含 R580+13.4、R515+11.8）：提示禁 PTX JIT 与 SASS 要求
+  3. 前向兼容（跨主版本 + cuda-compat-X-Y）：验证不单调矩阵（535 支持、570/590 不支持 13-5）
+  4. 未列入矩阵分支（R550 + cuda-compat-13-0）与错误包名格式均判为不兼容
+  5. 真实 NVIDIA Xid 日志解析：NVRM: Xid (PCI:0000:03:00): 13 与 NVRM: Xid (0000:03:00): 14
+  6. 拒绝伪造的旧格式 NVRM: Xid 0.13
+  7. Xid 目录即时动作与调查动作（13/31/43/48/63/64/79/94/95/119/154）
 """
-import sys
 import os
+import sys
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from sim_compat import check_compat, CompatResult
+from sim_compat import check_compat, FORWARD_COMPAT_MATRIX
 from sim_xid import parse_xid_line, diagnose_xid, XID_CATALOG
 
-def test_compat_backward_compatible():
-    """测试 1：后向兼容 - libcudart 低于驱动支持的最高版本。
 
-    官方文档：https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/
-    R615 驱动支持最高 CUDA 13.4，装 CUDA 13.0 程序应该后向兼容。
-    """
+def test_compat_backward_newer_driver():
+    """新驱动跑旧运行时：向后兼容，无限制（不应出现禁 PTX JIT）。"""
     result = check_compat(615, '13.0')
-    assert result.compatible, '应该兼容'
-    assert result.mode == 'backward', f'应该是后向兼容，得到 {result.mode}'
-    assert result.actual_cuda == '13.0', f'实际版本应该是 13.0，得到 {result.actual_cuda}'
-    assert any('PTX JIT' in lim for lim in result.limitations), '后向兼容应该提到没有 PTX JIT'
-    print('✓ 测试 1：后向兼容')
+    assert result.compatible is True
+    assert result.mode == 'backward', f'应为 backward，得 {result.mode}'
+    assert result.actual_cuda == '13.0'
+    assert not any('不能使用 PTX' in lim or '没有 PTX' in lim for lim in result.limitations), \
+        '向后兼容不应限制 PTX JIT'
 
 
-def test_compat_forward_compatible_same_version():
-    """测试 2：精确匹配 - libcudart 版本与驱动支持版本完全相同。
-
-    R610 驱动支持 CUDA 13.3，装 CUDA 13.3 程序应该精确匹配。
-    """
+def test_compat_backward_exact_match():
+    """驱动最高支持版本与运行时精确匹配：向后兼容，无限制。"""
     result = check_compat(610, '13.3')
-    assert result.compatible, '应该兼容'
-    assert result.mode == 'forward', f'应该是前向兼容模式，得到 {result.mode}'
+    assert result.compatible is True
+    assert result.mode == 'backward', f'精确匹配应归入 backward，得 {result.mode}'
     assert result.actual_cuda == '13.3'
-    print('✓ 测试 2：精确匹配')
 
 
-def test_compat_forward_compatible_within_major():
-    """测试 3：同大版本前向兼容 - libcudart 高于驱动支持版本，但同大版本。
-
-    R580 驱动支持最高 CUDA 13.0，装 CUDA 13.0 同大版本兼容。
-    """
-    result = check_compat(580, '13.0')
-    assert result.compatible
-    assert result.mode == 'forward'
+def test_compat_minor_version_cuda13():
+    """同主版本旧驱动（R580 + CUDA 13.4）：次版本兼容，必须提示 PTX JIT 与 SASS 限制。"""
+    result = check_compat(580, '13.4')
+    assert result.compatible is True
+    assert result.mode == 'minor-version', f'应为 minor-version，得 {result.mode}'
     assert result.actual_cuda == '13.0'
-    print('✓ 测试 3：同大版本前向兼容')
+    assert any('PTX JIT' in lim for lim in result.limitations), '次版本兼容必须提示不能使用 PTX JIT'
+    assert any('SASS' in lim or '-arch' in lim for lim in result.limitations), '次版本兼容必须提示指定目标架构 SASS'
+    assert any('cudaErrorCallRequiresNewerDriver' in lim for lim in result.limitations)
 
 
-def test_compat_compat_pkg_needed():
-    """测试 4：需要 cuda-compat 包 - libcudart 跨大版本，无包时不兼容。
+def test_compat_minor_version_r515_cuda118():
+    """R515（CUDA 11.7）+ libcudart 11.8：同主版本 11.x 次版本兼容（非前向兼容），并提示 PTX 限制与 EOL。"""
+    result = check_compat(515, '11.8')
+    assert result.compatible is True
+    assert result.mode == 'minor-version', f'R515 + 11.8 应为 minor-version，得 {result.mode}'
+    assert result.actual_cuda == '11.7'
+    assert any('PTX JIT' in lim for lim in result.limitations)
+    assert any('EOL' in lim or '停止维护' in lim for lim in result.limitations)
 
-    R550 驱动支持最高 CUDA 12.4（CUDA 12），程序需要 CUDA 13.0 会跨大版本。
-    没有 compat 包时应该不兼容。
-    """
-    result = check_compat(550, '13.0', compat_pkg_ver=None)
-    assert not result.compatible, '没有 compat 包应该不兼容'
+
+def test_compat_cross_major_without_pkg():
+    """跨主版本无 compat 包（R535 + CUDA 13.5）：不兼容。"""
+    result = check_compat(535, '13.5', compat_pkg_ver=None)
+    assert result.compatible is False
     assert result.mode == 'incompatible'
-    assert any('cuda-compat' in lim for lim in result.limitations), '应该提示需要 compat 包'
-    print('✓ 测试 4：需要 compat 包')
+    assert any('cuda-compat-13-5' in lim for lim in result.limitations)
 
 
-def test_compat_with_compat_pkg():
-    """测试 5：使用 cuda-compat 包 - 跨大版本但有合适的 compat 包时兼容。
+def test_compat_forward_matrix_non_monotonic():
+    """前向兼容矩阵不单调：cuda-compat-13-5 在 R535/R580/R615 兼容，在 R570/R590 不兼容。"""
+    ok_535 = check_compat(535, '13.5', compat_pkg_ver='cuda-compat-13-5')
+    assert ok_535.compatible is True
+    assert ok_535.mode == 'forward-compat'
+    assert ok_535.actual_cuda == '13.5'
+    assert any('LD_LIBRARY_PATH' in lim for lim in ok_535.limitations)
+    assert any('数据中心 GPU' in lim for lim in ok_535.limitations)
 
-    R550 + CUDA 13.0 程序，如果装了 cuda-compat 13.0 包，应该能跑。
-    """
-    result = check_compat(550, '13.0', compat_pkg_ver='13.0-1')
-    assert result.compatible, f'有 compat 包应该兼容，结果 {result.mode}'
-    assert result.mode == 'compat-pkg'
-    assert result.actual_cuda == '13.0'
-    assert any('数据中心卡' in lim for lim in result.limitations), 'compat 包应该提示仅支持数据中心卡'
-    print('✓ 测试 5：使用 cuda-compat 包')
+    ok_580 = check_compat(580, '13.5', compat_pkg_ver='cuda-compat-13-5')
+    assert ok_580.compatible is True and ok_580.mode == 'forward-compat'
+
+    # 非单调关键反例：570 与 590 比 535 新，但 cuda-compat-13-5 在其上不兼容
+    bad_570 = check_compat(570, '13.5', compat_pkg_ver='cuda-compat-13-5')
+    assert bad_570.compatible is False and bad_570.mode == 'incompatible'
+
+    bad_590 = check_compat(590, '13.5', compat_pkg_ver='cuda-compat-13-5')
+    assert bad_590.compatible is False and bad_590.mode == 'incompatible'
+    assert 535 in FORWARD_COMPAT_MATRIX[(13, 5)]
+    assert 570 not in FORWARD_COMPAT_MATRIX[(13, 5)]
+    assert 590 not in FORWARD_COMPAT_MATRIX[(13, 5)]
 
 
-def test_compat_monotonicity():
-    """测试 6：单调性 - 版本更新不应该让兼容性变差。
+def test_compat_r550_not_in_forward_matrix():
+    """R550 不在 CUDA 13 前向兼容矩阵中，R550 + 13.0 + cuda-compat-13-0 必须判为不兼容。"""
+    r_canonical = check_compat(550, '13.0', compat_pkg_ver='cuda-compat-13-0')
+    assert r_canonical.compatible is False
+    assert r_canonical.mode == 'incompatible'
+    assert '不在' in r_canonical.reason
 
-    R550 驱动配不同版本的 libcudart：版本越高，越可能需要更新驱动或加 compat。
-    验证约束条件的自洽性。
-    """
-    versions = ['11.8', '12.0', '12.1', '12.4', '13.0']
-    results = [check_compat(550, v) for v in versions]
+    # 非标准包名（如旧版错误示例 '13.0-2'）也应被拒绝
+    r_bad_name = check_compat(550, '13.0', compat_pkg_ver='13.0-2')
+    assert r_bad_name.compatible is False
+    assert r_bad_name.mode == 'incompatible'
 
-    # 12.4 及以下都应该兼容（不需要 compat）
-    for i in range(4):  # 11.8, 12.0, 12.1, 12.4
-        assert results[i].compatible and results[i].mode != 'compat-pkg', \
-            f'{versions[i]} 应该不需要 compat 包'
 
-    # 13.0 不加 compat 包应该不兼容
-    assert not results[4].compatible, '13.0 无 compat 包应该不兼容'
+def test_compat_r550_cuda12_native_and_minor():
+    """R550（最高 CUDA 12.4）对 12.4 及以下为 backward，对 12.8 为 minor-version，对 13.0 为 incompatible。"""
+    for v in ('11.8', '12.0', '12.2', '12.4'):
+        r = check_compat(550, v)
+        assert r.compatible and r.mode == 'backward', f'R550 + {v} 应为 backward，得 {r.mode}'
 
-    print('✓ 测试 6：版本单调性')
+    r_minor = check_compat(550, '12.8')
+    assert r_minor.compatible and r_minor.mode == 'minor-version'
+
+    r_cross = check_compat(550, '13.0')
+    assert not r_cross.compatible and r_cross.mode == 'incompatible'
 
 
 # ============ Xid 测试 ============
 
-def test_xid_parse_valid():
-    """测试 7：Xid 日志解析 - 正确提取 GPU ID 和错误代码。
+def test_xid_parse_authentic_formats():
+    """解析真实 NVIDIA dmesg Xid 日志格式，并拒绝伪造的 0.13 格式。"""
+    line_pci = 'Nov  4 10:45:23 gpu-node kernel: NVRM: Xid (PCI:0000:03:00): 13, pid=34812, name=python3, Graphics Exception'
+    parsed = parse_xid_line(line_pci)
+    assert parsed == ('0000:03:00', 13), f'解析结果不符：{parsed}'
 
-    典型日志格式：NVRM: Xid <gpu_id>.<code>: <description>
-    """
-    line = 'Nov  4 10:45:23 gpu-node NVRM: Xid 0.13: GR: Graphics Exception on SM'
-    parsed = parse_xid_line(line)
-    assert parsed is not None
-    gpu_id, code = parsed
-    assert gpu_id == 0
-    assert code == 13
-    print('✓ 测试 7：Xid 日志解析')
+    line_noprefix = 'NVRM: Xid (0000:1b:00): 14, Channel 00000001'
+    parsed2 = parse_xid_line(line_noprefix)
+    assert parsed2 == ('0000:1b:00', 14), f'解析结果不符：{parsed2}'
 
-
-def test_xid_catalog_coverage():
-    """测试 8：Xid 代码库 - 常见代码都有诊断信息。
-
-    至少包含最常见的几个错误：8（超时），31（页故障），48（ECC DBE），79（PCIe）。
-    """
-    critical_codes = [8, 31, 48, 79]
-    for code in critical_codes:
-        assert code in XID_CATALOG, f'Xid {code} 应该在目录中'
-        info = XID_CATALOG[code]
-        assert 'description' in info and info['description'], f'Xid {code} 应该有描述'
-        assert 'common_causes' in info and len(info['common_causes']) > 0, f'Xid {code} 应该有常见原因'
-        assert 'actions' in info and len(info['actions']) > 0, f'Xid {code} 应该有建议动作'
-    print('✓ 测试 8：Xid 代码库覆盖')
+    # 伪造的旧格式不应被误判为合法 NVIDIA 日志
+    fake_line = 'Nov  4 10:45:23 gpu-node NVRM: Xid 0.13: GR: Graphics Exception on SM'
+    assert parse_xid_line(fake_line) is None, '旧伪造格式 Xid 0.13 不应匹配真实 PCI 日志格式'
 
 
-def test_xid_diagnosis_memory_error():
-    """测试 9：Xid 诊断 - Xid 31（显存错误）给出正确的诊断。
+def test_xid_catalog_actions():
+    """核对 NVIDIA Xid 目录的即时动作与调查动作（GPU-09 第 5 章对照表）。"""
+    expected_immediate = {
+        13: 'RESTART_APP',
+        31: 'RESTART_APP',
+        43: 'IGNORE',
+        45: 'WORKFLOW_XID_45',
+        48: 'WORKFLOW_XID_48',
+        63: 'IGNORE',
+        64: 'RESET_GPU',
+        74: 'WORKFLOW_NVLINK',
+        79: 'RESTART_BM',
+        92: 'IGNORE',
+        94: 'RESTART_APP',
+        95: 'RESET_GPU',
+        119: 'RESET_GPU',
+        154: 'FOLLOW_XID_154',
+    }
+    for code, expected in expected_immediate.items():
+        assert code in XID_CATALOG, f'目录缺失 Xid {code}'
+        actual = XID_CATALOG[code]['immediate_action']
+        assert actual == expected, f'Xid {code} 即时动作应为 {expected}，得 {actual}'
 
-    Xid 31 是 GPU 内存页面故障，属于内存类别，严重程度为 critical。
-    """
-    diag = diagnose_xid(gpu_id=0, code=31)
-    assert diag.code == 31
-    assert diag.gpu_id == 0
-    assert diag.category == 'memory'
-    assert diag.severity == 'critical'
-    assert diag.is_critical
-    assert len(diag.actions) > 0
-    print('✓ 测试 9：Xid 31 诊断')
+
+def test_xid_13_and_31_app_workflow():
+    """Xid 13 与 31：即时动作是 RESTART_APP（无需重置 GPU），调查步骤包含 memcheck/cuda-gdb。"""
+    for code in (13, 31):
+        diag = diagnose_xid('0000:03:00', code)
+        assert diag.immediate_action == 'RESTART_APP'
+        assert diag.requires_gpu_reset_or_reboot is False
+        joined = ' '.join(diag.actions)
+        assert 'memcheck' in joined and 'cuda-gdb' in joined, f'Xid {code} 应引导 memcheck/cuda-gdb 排查'
+        assert 'CUDA_DEVICE_WAITS_ON_EXCEPTION=1' in joined
 
 
-def test_xid_diagnosis_timeout():
-    """测试 10：Xid 诊断 - Xid 8（超时）给出超时相关建议。
+def test_xid_94_vs_95_and_79():
+    """Xid 94 (已隔离 RST: No) 只需 RESTART_APP；Xid 95 (未隔离 RST: Yes) 需 RESET_GPU；Xid 79 需 RESTART_BM。"""
+    d94 = diagnose_xid('0000:1b:00', 94, 'NVRM: Xid (PCI:0000:1b:00): 94, Contained ECC Error. RST: No')
+    assert d94.immediate_action == 'RESTART_APP'
+    assert d94.requires_gpu_reset_or_reboot is False
+    assert d94.recovery_hint == 'RST: No'
 
-    Xid 8 是 GPU 停止处理（超时），属于超时类别，应该提示检查 kernel 执行时间。
-    """
-    diag = diagnose_xid(gpu_id=2, code=8)
-    assert diag.code == 8
-    assert diag.gpu_id == 2
-    assert diag.category == 'timeout'
-    assert any('kernel' in str(cause).lower() or 'GPU' in str(cause) for cause in diag.common_causes), \
-        'Xid 8 应该提到 GPU 或 kernel 执行时间'
-    print('✓ 测试 10：Xid 8 诊断')
+    d95 = diagnose_xid('0000:1b:00', 95, 'NVRM: Xid (PCI:0000:1b:00): 95, Uncontained ECC Error. RST: Yes')
+    assert d95.immediate_action == 'RESET_GPU'
+    assert d95.requires_gpu_reset_or_reboot is True
+    assert d95.recovery_hint == 'RST: Yes'
+
+    d79 = diagnose_xid('0000:1b:00', 79)
+    assert d79.immediate_action == 'RESTART_BM'
+    assert d79.requires_gpu_reset_or_reboot is True
+
+
+def test_xid_154_recovery_summary():
+    """Xid 154 提取驱动汇总的恢复动作。"""
+    line = 'NVRM: Xid (PCI:0000:1b:00): 154, GPU recovery action changed from 0x0 (None) to 0x2 (GPU Reset Required)'
+    diag = diagnose_xid('0000:1b:00', 154, line)
+    assert diag.immediate_action == 'FOLLOW_XID_154'
+    assert diag.recovery_hint == 'GPU Reset Required'
+    assert diag.requires_gpu_reset_or_reboot is True
 
 
 def test_xid_unknown_code():
-    """测试 11：未知 Xid 代码 - 诊断工具应该给出通用建议而不崩溃。
-
-    对于不在目录中的 Xid 代码，应该返回 unknown 分类和查阅文档的建议。
-    """
-    diag = diagnose_xid(gpu_id=0, code=9999)
+    """未知 Xid 编号优雅降级，不崩溃。"""
+    diag = diagnose_xid('0000:03:00', 9999)
     assert diag.code == 9999
     assert diag.category == 'unknown'
-    assert 'Unknown' in diag.name
-    assert len(diag.actions) > 0  # 应该有通用建议
-    print('✓ 测试 11：未知 Xid 代码')
+    assert diag.immediate_action == 'CHECK_XID_CATALOG'
+    assert len(diag.actions) > 0
+
+
+def run_all():
+    tests = [
+        test_compat_backward_newer_driver,
+        test_compat_backward_exact_match,
+        test_compat_minor_version_cuda13,
+        test_compat_minor_version_r515_cuda118,
+        test_compat_cross_major_without_pkg,
+        test_compat_forward_matrix_non_monotonic,
+        test_compat_r550_not_in_forward_matrix,
+        test_compat_r550_cuda12_native_and_minor,
+        test_xid_parse_authentic_formats,
+        test_xid_catalog_actions,
+        test_xid_13_and_31_app_workflow,
+        test_xid_94_vs_95_and_79,
+        test_xid_154_recovery_summary,
+        test_xid_unknown_code,
+    ]
+    print('运行 GPU-09 驱动/CUDA 兼容与 Xid 测试...\n')
+    for fn in tests:
+        fn()
+        print(f'✓ {fn.__name__}')
+    print()
+    print('=' * 50)
+    print(f'全部 {len(tests)} 条测试通过 ✓')
+    print('=' * 50)
 
 
 if __name__ == '__main__':
-    print('运行 GPU-09 驱动/CUDA 兼容性测试...')
-    print()
-
-    test_compat_backward_compatible()
-    test_compat_forward_compatible_same_version()
-    test_compat_forward_compatible_within_major()
-    test_compat_compat_pkg_needed()
-    test_compat_with_compat_pkg()
-    test_compat_monotonicity()
-    test_xid_parse_valid()
-    test_xid_catalog_coverage()
-    test_xid_diagnosis_memory_error()
-    test_xid_diagnosis_timeout()
-    test_xid_unknown_code()
-
-    print()
-    print('═══════════════════════════════════════')
-    print('全部 11 条测试通过 ✓')
-    print('═══════════════════════════════════════')
+    run_all()

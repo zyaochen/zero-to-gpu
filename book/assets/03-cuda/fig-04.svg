@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 444" width="1200" height="444">
+<rect x="0" y="0" width="1200" height="444" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">3907 块排 4 波，末波仅 70.0% 有活，空出 317 个块位</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">H100（132 SM × 每 SM 8 块 = 1056 块/波），百万元素 256 线程/块；4 波共 4224 块位，尾效应占 7.5%</text>
+<rect x="40" y="128" width="1120" height="46" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1" data-role="callout"/>
+<rect x="40" y="128" width="4" height="46" rx="2" fill="#FF8800"/>
+<text x="60" y="155.9" font-size="14" fill="#D46B08" font-weight="bold">常见错算：</text>
+<text x="148" y="155.9" font-size="14" fill="#1F2329">单波容量是 SM 数 × 每 SM 驻留块数（132 × 8 = 1056），不能直接拿 3907 ÷ 132。</text>
+<text x="159.3" y="216.9" font-size="14" fill="#1F2329" text-anchor="end">Wave 1</text>
+<rect x="173.3" y="198" width="986.7" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="173.3" y="198" width="754.6" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="935.9" y="216.5" font-size="13" fill="#2EA121" font-weight="bold">1,056 块</text>
+<text x="1007.4" y="216.5" font-size="13" fill="#646A73">· 100% 满波</text>
+<text x="159.3" y="258.9" font-size="14" fill="#1F2329" text-anchor="end">Wave 2</text>
+<rect x="173.3" y="240" width="986.7" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="173.3" y="240" width="754.6" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="935.9" y="258.5" font-size="13" fill="#2EA121" font-weight="bold">1,056 块</text>
+<text x="1007.4" y="258.5" font-size="13" fill="#646A73">· 100% 满波</text>
+<text x="159.3" y="300.9" font-size="14" fill="#1F2329" text-anchor="end">Wave 3</text>
+<rect x="173.3" y="282" width="986.7" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="173.3" y="282" width="754.6" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="935.9" y="300.5" font-size="13" fill="#2EA121" font-weight="bold">1,056 块</text>
+<text x="1007.4" y="300.5" font-size="13" fill="#646A73">· 100% 满波</text>
+<text x="159.3" y="342.9" font-size="14" fill="#1F2329" text-anchor="end">Wave 4（尾波）</text>
+<rect x="173.3" y="324" width="986.7" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="173.3" y="324" width="528.1" height="28" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="709.4" y="342.5" font-size="13" fill="#D83931" font-weight="bold">739 块</text>
+<text x="765.7" y="342.5" font-size="13" fill="#646A73">· 70.0%，空 317 块位</text>
+<line x1="927.9" y1="192" x2="927.9" y2="358" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="927.9" y="376" font-size="12" fill="#646A73" text-anchor="middle">单波容量 1056 块</text>
+<text x="40" y="420" font-size="12" fill="#646A73" data-role="source">来源：NVIDIA Nsight Compute Profiling Guide（wave quantization）；sim_launch.py grid</text>
+</svg>

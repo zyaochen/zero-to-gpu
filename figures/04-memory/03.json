@@ -1,0 +1,64 @@
+{
+  "type": "table",
+  "title": "共享内存冲突路数等于 gcd(步长, 32)：补一列即可归 1",
+  "subtitle": "32 个 32-bit bank 并行服务一个 warp；步长 32 时全部挤进同一 bank，补成 33 立刻无冲突",
+  "source": "来源：NVIDIA CUDA Programming Guide — Shared Memory；Harris (2013) Efficient Matrix Transpose",
+  "columns": [
+    "访问步长 s",
+    "对应模式",
+    "命中 bank 数",
+    "冲突路数 gcd(s, 32)",
+    "等效带宽占比"
+  ],
+  "rows": [
+    [
+      "s = 1",
+      "按行连续读 float",
+      "32 个",
+      { "text": "1（无冲突）", "tone": "good" },
+      "100%"
+    ],
+    [
+      "s = 2",
+      "隔一个 32-bit 字读",
+      "16 个",
+      { "text": "2 路冲突", "tone": "contrast" },
+      "50%"
+    ],
+    [
+      "s = 3",
+      "奇数步长",
+      "32 个",
+      { "text": "1（无冲突）", "tone": "good" },
+      "100%"
+    ],
+    [
+      "s = 16",
+      "半行步长（仅落 bank 0、16）",
+      "2 个",
+      { "text": "16 路冲突", "tone": "risk" },
+      "6.25%"
+    ],
+    [
+      { "text": "s = 32", "tone": "risk", "bold": true },
+      "tile[32][32] 按列读",
+      "1 个",
+      { "text": "32 路冲突（最坏）", "tone": "risk", "bold": true },
+      { "text": "3.1%", "tone": "risk", "bold": true }
+    ],
+    [
+      { "text": "s = 33（补一列）", "tone": "good", "bold": true },
+      "tile[32][33] 按列读",
+      "32 个",
+      { "text": "1（冲突消除）", "tone": "good", "bold": true },
+      { "text": "100%", "tone": "good", "bold": true }
+    ]
+  ],
+  "highlight_row": 4,
+  "tone": "risk",
+  "callout": {
+    "label": "实测收益",
+    "text": "Harris 在 M2050 上给 32×32 转置 tile 补一列（仅多 128 B），带宽从 51.3 GB/s 升至 99.5 GB/s（拷贝的 94.6%）。",
+    "tone": "good"
+  }
+}

@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 466" width="1200" height="466">
+<rect x="0" y="0" width="1200" height="466" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">双缓冲轮换两份共享内存：把下一段搬运藏到当前计算后面</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">4 段 K 迭代示意（设搬运与计算各 1t）；单缓冲串行需 8t，双缓冲重叠降至 5t，代价是 SMEM 翻倍</text>
+<rect x="40" y="129" width="14" height="14" rx="3" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5"/>
+<text x="62" y="141" font-size="13" fill="#646A73">异步搬运（LDGSTS / TMA）</text>
+<rect x="276.1" y="129" width="14" height="14" rx="3" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5"/>
+<text x="298.1" y="141" font-size="13" fill="#646A73">乘加计算（连续满载）</text>
+<rect x="467.9" y="129" width="14" height="14" rx="3" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="489.9" y="141" font-size="13" fill="#646A73">串行基线 / SMEM 供读取</text>
+<line x1="776.4" y1="186" x2="776.4" y2="366" stroke="#34C724" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="776.4" y="180" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">双缓冲完工 (5t)</text>
+<line x1="1101.3" y1="186" x2="1101.3" y2="366" stroke="#F54A45" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="1101.3" y="180" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">单缓冲完工 (8t)</text>
+<text x="220.9" y="214" font-size="14" fill="#1F2329" text-anchor="end">单缓冲（串行基线 8t）</text>
+<rect x="235.9" y="192" width="106.3" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="289" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">搬k0</text>
+<rect x="344.2" y="192" width="106.3" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="397.3" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">算k0</text>
+<rect x="452.5" y="192" width="106.3" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="505.6" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">搬k1</text>
+<rect x="560.8" y="192" width="106.3" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="613.9" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">算k1</text>
+<rect x="669.1" y="192" width="106.3" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="722.2" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">搬k2</text>
+<rect x="777.4" y="192" width="106.3" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="830.5" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">算k2</text>
+<rect x="885.7" y="192" width="106.3" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="938.8" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">搬k3</text>
+<rect x="994" y="192" width="106.3" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="1047.1" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">算k3</text>
+<text x="220.9" y="258" font-size="14" fill="#1F2329" text-anchor="end">双缓冲 · SMEM[0]</text>
+<rect x="235.9" y="236" width="106.3" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="289" y="257.5" font-size="13" fill="#D46B08" text-anchor="middle">搬k0</text>
+<rect x="344.2" y="236" width="106.3" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="397.3" y="257.5" font-size="13" fill="#646A73" text-anchor="middle">供算k0</text>
+<rect x="452.5" y="236" width="106.3" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="505.6" y="257.5" font-size="13" fill="#D46B08" text-anchor="middle">搬k2</text>
+<rect x="560.8" y="236" width="106.3" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="613.9" y="257.5" font-size="13" fill="#646A73" text-anchor="middle">供算k2</text>
+<text x="220.9" y="302" font-size="14" fill="#1F2329" text-anchor="end">双缓冲 · SMEM[1]</text>
+<rect x="344.2" y="280" width="106.3" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="397.3" y="301.5" font-size="13" fill="#D46B08" text-anchor="middle">搬k1</text>
+<rect x="452.5" y="280" width="106.3" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="505.6" y="301.5" font-size="13" fill="#646A73" text-anchor="middle">供算k1</text>
+<rect x="560.8" y="280" width="106.3" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="613.9" y="301.5" font-size="13" fill="#D46B08" text-anchor="middle">搬k3</text>
+<rect x="669.1" y="280" width="106.3" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="722.2" y="301.5" font-size="13" fill="#646A73" text-anchor="middle">供算k3</text>
+<text x="220.9" y="346" font-size="14" fill="#1F2329" text-anchor="end">双缓冲 · 计算单元（5t）</text>
+<rect x="344.2" y="324" width="106.3" height="34" rx="6" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="span"/>
+<text x="397.3" y="345.5" font-size="13" fill="#2EA121" text-anchor="middle">算k0</text>
+<rect x="452.5" y="324" width="106.3" height="34" rx="6" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5" data-role="span"/>
+<text x="505.6" y="345.5" font-size="13" fill="#2EA121" text-anchor="middle">算k1</text>
+<rect x="560.8" y="324" width="106.3" height="34" rx="6" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5" data-role="span"/>
+<text x="613.9" y="345.5" font-size="13" fill="#2EA121" text-anchor="middle">算k2</text>
+<rect x="669.1" y="324" width="106.3" height="34" rx="6" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5" data-role="span"/>
+<text x="722.2" y="345.5" font-size="13" fill="#2EA121" text-anchor="middle">算k3</text>
+<polyline points="234.9,376 1119.3,376" fill="none" stroke="#8F959E" stroke-width="1.5"/>
+<polygon points="1119.3,370 1129.3,376 1119.3,382" fill="#8F959E"/>
+<line x1="234.9" y1="372" x2="234.9" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="234.9" y="396" font-size="12" fill="#646A73" text-anchor="middle">0</text>
+<line x1="343.2" y1="372" x2="343.2" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="343.2" y="396" font-size="12" fill="#646A73" text-anchor="middle">1</text>
+<line x1="451.5" y1="372" x2="451.5" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="451.5" y="396" font-size="12" fill="#646A73" text-anchor="middle">2</text>
+<line x1="559.8" y1="372" x2="559.8" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="559.8" y="396" font-size="12" fill="#646A73" text-anchor="middle">3</text>
+<line x1="668.1" y1="372" x2="668.1" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="668.1" y="396" font-size="12" fill="#646A73" text-anchor="middle">4</text>
+<line x1="776.4" y1="372" x2="776.4" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="776.4" y="396" font-size="12" fill="#646A73" text-anchor="middle">5</text>
+<line x1="884.7" y1="372" x2="884.7" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="884.7" y="396" font-size="12" fill="#646A73" text-anchor="middle">6</text>
+<line x1="993" y1="372" x2="993" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="993" y="396" font-size="12" fill="#646A73" text-anchor="middle">7</text>
+<line x1="1101.3" y1="372" x2="1101.3" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="1101.3" y="396" font-size="12" fill="#646A73" text-anchor="middle">8</text>
+<text x="1137.3" y="380.5" font-size="12" fill="#646A73">t</text>
+<text x="40" y="442" font-size="12" fill="#646A73" data-role="source">来源：NVIDIA CUTLASS Efficient GEMM 文档；CUDA Programming Guide — Asynchronous Copies</text>
+</svg>

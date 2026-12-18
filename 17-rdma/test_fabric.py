@@ -1,4 +1,8 @@
 """sim_fabric.py 的单元测试。python3 test_fabric.py"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sim_fabric import fabric, leaf_layout
 
 

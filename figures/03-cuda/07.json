@@ -1,0 +1,58 @@
+{
+  "type": "compare",
+  "title": "先删同步再上 CUDA Graph：单 kernel 从 9.6 降至 3.4 µs",
+  "subtitle": "V100 实测 2.9 µs 短 kernel，每步 20 次 × 1000 步；建图约 400 µs，约 50 步回本",
+  "source": "来源：Gray (2019) Getting Started with CUDA Graphs（NVIDIA Technical Blog，V100 实测）",
+  "cards": [
+    {
+      "id": "①",
+      "title": "每 kernel 后同步",
+      "subtitle": "每次 launch 后调用 StreamSynchronize",
+      "icon": "×",
+      "tone": "risk",
+      "verdict": "开销 69.8%",
+      "rows": [
+        { "k": "含开销单 kernel", "v": "9.6 µs", "tone": "risk" },
+        { "k": "单步 20 个 kernel", "v": "192 µs" },
+        { "k": "千步总耗时", "v": "192 ms" },
+        { "k": "提交与同步开销占比", "v": "69.8%", "tone": "risk" },
+        { "k": "额外建图成本", "v": "无" }
+      ]
+    },
+    {
+      "id": "②",
+      "title": "每步只同步一次",
+      "subtitle": "去掉多余同步，提交与执行重叠",
+      "tone": "contrast",
+      "verdict": "开销 23.7%",
+      "rows": [
+        { "k": "含开销单 kernel", "v": "3.8 µs" },
+        { "k": "单步 20 个 kernel", "v": "76 µs" },
+        { "k": "千步总耗时", "v": "76 ms" },
+        { "k": "提交与同步开销占比", "v": "23.7%" },
+        { "k": "额外建图成本", "v": "无" }
+      ]
+    },
+    {
+      "id": "③",
+      "title": "CUDA Graph 一次提交",
+      "subtitle": "流捕获并实例化，单次发射整图",
+      "icon": "✓",
+      "tone": "good",
+      "primary": true,
+      "verdict": "开销 14.7%",
+      "rows": [
+        { "k": "含开销单 kernel", "v": "3.4 µs", "tone": "good" },
+        { "k": "单步 20 个 kernel", "v": "68 µs" },
+        { "k": "千步总耗时", "v": "68 ms" },
+        { "k": "提交与同步开销占比", "v": "14.7%", "tone": "good" },
+        { "k": "额外建图成本", "v": "约 400 µs（50 步回本）" }
+      ]
+    }
+  ],
+  "footline": {
+    "label": "回本账",
+    "text": "相对每步同步，Graph 每 kernel 省 0.4 µs、每步 20 个省 8 µs；400 ÷ 8 = 50 步回本，形状频繁变化反会亏。",
+    "tone": "main"
+  }
+}

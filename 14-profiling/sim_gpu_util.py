@@ -1,145 +1,169 @@
 """GPU-Util vs SM Activity 分析器（CPU-only）。
-对应 GPU-14 第 3 章：GPU-Util 不等于干活。
+对应 GPU-14 第 3、8 章：nvidia-smi GPU-Util 不等于干活。
 
 核心原理：
-  GPU-Util = (至少一个 SM 在活动的时间 / 总时间) × 100%
-
-  反直觉现象：一个 kernel 占用 1 个 SM 出现 100% GPU-Util；8 卡中 1 卡一个 kernel 跑在 1 SM 也显示 100%。
-  这因为：GPU-Util 只看"有没有在动"，不看"多少卡/SM 在动"。
-
-  真正的饱和度指标：
-  1. SM Activity = (平均活跃 SM 数 / 总 SM 数) × 100%  → 数据并行度
-  2. Device Throughput = 总 flops / 总时间 vs 峰值算力   → 利用率
-  3. Memory Throughput = 显存 GB/s / 最大 GB/s          → 带宽用满度
+  - nvidia-smi GPU-Util：采样周期（1 s 到 1/6 s）内“至少有一个 kernel 在 GPU 上执行”的时间占比，按单卡分别报告。
+  - DCGM SM Activity (DCGM_FI_PROF_SM_ACTIVE, ID 1002)：所有 SM 上“至少有一个 warp 活跃”的时间比例均值。
+    经验线：>= 80% 才可能是用好 GPU 的必要条件（仍需看 Tensor/DRAM Activity），< 50% 多半并行度不足。
 
 子命令：
-  scenario   - 场景计算：给定 kernel 个数、SM 占用率，算 GPU-Util 错觉
-  timeline   - 从时间线数据逆推 SM Activity
-  mislead    - 演示 GPU-Util 四种误导现象
+  scenario   给定并发核数、每核 SM 占用与占空比，算 GPU-Util 与真实 SM Activity
+  timeline   从 JSON 事件时间线（含 timestamp_ns, duration_ns, sm_count）按墙钟跨度逆推 GPU-Util 与 SM Activity
+  mislead    演示四种常见监控误区（含单卡 1 SM 100%、微核空隙与多卡报表平均失真）
 
 用法：
   python3 sim_gpu_util.py scenario --num-kernel 1 --sm-occupancy 0.01
-  python3 sim_gpu_util.py timeline --file timeline.txt --total-sm 132
   python3 sim_gpu_util.py mislead
 """
 import argparse
+import json
+import math
 import os
 import sys
+from typing import Dict
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
-from specs import GPUS, get  # noqa: E402
+from specs import get  # noqa: E402
 
 
-def scenario_gpu_util(num_kernels, sm_occupancy, total_sm=132, gpu='h100-sxm'):
-    """给定场景，计算 GPU-Util 和真实 SM Activity。
+def compute_gpu_util_metrics(
+    num_kernels: int,
+    sm_occupancy: float,
+    gpu: str = 'h100-sxm',
+    duty_cycle: float = 1.0,
+) -> Dict[str, float]:
+    """计算单卡 GPU-Util（采样期有核跑的时间占比）与真实 SM Activity（活跃 SM 时间占比均值）。
 
-    参数：
-      num_kernels: 并发 kernel 数
-      sm_occupancy: 每个 kernel 占用的 SM 比例 (0..1)
-      total_sm: 总 SM 数（H100 是 132）
+    任何正规模的运行中 kernel 至少占用 1 个 SM（不因 int() 截断成 0）。
+    duty_cycle in [0, 1] 表示采样周期内 GPU 上有核在跑的时间占比（考虑发射/同步空隙）。
     """
     gpu_obj = get(gpu)
     total_sm = gpu_obj.sm
+    duty = max(0.0, min(1.0, duty_cycle))
 
-    active_sms = int(num_kernels * sm_occupancy * total_sm)
-    gpu_util_pct = 100.0 if active_sms > 0 else 0.0  # GPU-Util: 只要有 SM 动就 100%
-    sm_activity = (active_sms / total_sm * 100) if total_sm > 0 else 0.0
+    if num_kernels <= 0 or sm_occupancy <= 0.0 or duty <= 0.0:
+        active_sms = 0
+        gpu_util_pct = 0.0
+        sm_activity_pct = 0.0
+    else:
+        # 只要有 kernel 在跑，至少占 1 个 SM，上限为整卡 total_sm
+        raw_sms = num_kernels * sm_occupancy * total_sm
+        active_sms = min(total_sm, max(1, int(math.ceil(raw_sms - 1e-9))))
+        gpu_util_pct = 100.0 * duty
+        sm_activity_pct = (active_sms / total_sm) * 100.0 * duty
+
+    return {
+        'gpu': gpu,
+        'total_sm': total_sm,
+        'active_sms': active_sms,
+        'duty_cycle': duty,
+        'gpu_util_pct': gpu_util_pct,
+        'sm_activity_pct': sm_activity_pct,
+    }
+
+
+def scenario_gpu_util(num_kernels: int, sm_occupancy: float, gpu: str = 'h100-sxm', duty_cycle: float = 1.0) -> Dict[str, float]:
+    m = compute_gpu_util_metrics(num_kernels, sm_occupancy, gpu=gpu, duty_cycle=duty_cycle)
+    total_sm = int(m['total_sm'])
+    active_sms = int(m['active_sms'])
+    gpu_util_pct = m['gpu_util_pct']
+    sm_activity = m['sm_activity_pct']
 
     print(f'{"GPU-Util vs SM Activity 场景分析":^60}')
-    print(f'{"-"*60}')
+    print('-' * 60)
     print(f'GPU 型号              : {gpu} ({total_sm} SMs)')
     print(f'并发 kernel 数        : {num_kernels}')
-    print(f'每个 kernel 占用 SM % : {sm_occupancy*100:.1f}%')
+    print(f'每个 kernel 占用 SM % : {sm_occupancy * 100:.2f}% | 时间占空比: {duty_cycle * 100:.1f}%')
     print()
-    print(f'总活跃 SM 数          : {active_sms} / {total_sm}')
-    print(f'GPU-Util（报告值）   : {gpu_util_pct:5.1f}%')
-    print(f'SM Activity（真实值）: {sm_activity:5.1f}%')
+    print(f'峰值活跃 SM 数        : {active_sms} / {total_sm}')
+    print(f'GPU-Util（nvidia-smi）: {gpu_util_pct:5.1f}%')
+    print(f'SM Activity（DCGM）   : {sm_activity:5.1f}%')
     print()
 
-    if sm_activity < 50:
-        print(f'警告: SM Activity 仅 {sm_activity:.1f}%，数据并行度不足')
-        print(f'建议: 增加 batch、并行 kernel、或用 MPS 承载多个作业')
+    if sm_activity < 50.0:
+        print(f'警告: SM Activity 仅 {sm_activity:.1f}%（< 50%），数据并行度不足或存在大量空隙。')
+    elif sm_activity < 80.0:
+        print(f'注意: SM Activity {sm_activity:.1f}%（50%–80%），仍有提升空间，结合 Tensor/DRAM Activity 复查。')
     else:
-        print(f'正常: SM Activity {sm_activity:.1f}%，设备利用充分')
+        print(f'正常: SM Activity {sm_activity:.1f}%（>= 80%），满足用好 GPU 的必要条件。')
     print()
+    return m
 
 
 def misleading_cases():
-    """演示 GPU-Util 的四种误导现象。"""
-    print(f'{"GPU-Util 四种误导现象":^60}')
-    print(f'{"-"*60}')
+    """演示四种监控误导现象（严格对齐 GPU-14 第 3、8 章）。"""
+    print(f'{"GPU-Util 四种监控误区":^60}')
+    print('=' * 60)
     print()
 
-    # 现象 1: 一个 kernel，一个 SM，100% GPU-Util
-    print('现象 1: 1 kernel × 1 SM → 100% GPU-Util')
+    print('误区 1: 1 个常驻 kernel 只占 1 个 SM -> GPU-Util 100%，真实 SM Activity 0.8%')
     print('-' * 60)
-    scenario_gpu_util(num_kernels=1, sm_occupancy=1/132)
-    print()
+    scenario_gpu_util(num_kernels=1, sm_occupancy=1.0 / 132, duty_cycle=1.0)
 
-    # 现象 2: 两个小 kernel，几乎零占用，仍 100% GPU-Util
-    print('现象 2: 2 kernel × 0.1% SM → 100% GPU-Util（看似饱和，实际 0.2%）')
+    print('误区 2: 2 个极小并发核各占 1 个 SM -> GPU-Util 仍 100%，真实 SM Activity 仅 1.5%')
     print('-' * 60)
-    scenario_gpu_util(num_kernels=2, sm_occupancy=0.001)
-    print()
+    scenario_gpu_util(num_kernels=2, sm_occupancy=1.0 / 132, duty_cycle=1.0)
 
-    # 现象 3: 整卡利用，仍不到 100%（应该满）
-    print('现象 3: 系列小任务，SM 总占用 100%，但 CPU 调度开销高 → GPU-Util 低于 100%')
+    print('误区 3: 50 个满卡微核（各跑 2 us，核间发射空隙 8 us，占空比 20%）-> GPU-Util 与 SM Activity 同跌至 20%')
     print('-' * 60)
-    scenario_gpu_util(num_kernels=50, sm_occupancy=1.0/50)
-    print()
+    scenario_gpu_util(num_kernels=1, sm_occupancy=1.0, duty_cycle=0.20)
 
-    # 现象 4: DGX 多卡，1 卡用 100%，整机 GPU-Util 显示 12.5%（错觉）
-    print('现象 4: DGX H100（8 卡）其中 1 卡 100% 利用 → 整机 GPU-Util 显示 12.5%')
+    print('误区 4: 8 卡节点仅 GPU0 跑满 -> 报表把 8 卡取平均得 12.5%（注：nvidia-smi 按卡分别报 100%/0%）')
     print('-' * 60)
-    num_gpus = 8
-    active_gpus = 1
-    gpu_util_per_card = 100.0
-    multi_gpu_util = (active_gpus / num_gpus * 100)  # 这是 NVIDIA 工具有时的报告方式
-    print(f'单卡 GPU-Util        : {gpu_util_per_card:.1f}%')
-    print(f'多卡平均 GPU-Util    : {multi_gpu_util:.1f}% ({active_gpus}/{num_gpus} 卡)')
-    print(f'实际含义             : 仅 1/{num_gpus} 张卡在工作')
+    per_card = [100.0] + [0.0] * 7
+    dashboard_avg = sum(per_card) / len(per_card)
+    print(f'nvidia-smi 按卡输出   : GPU0={per_card[0]:.0f}%, GPU1..7=0%（工具本身不取节点平均）')
+    print(f'监控报表按节点求平均  : {dashboard_avg:.1f}%（把 1 卡满载 + 7 卡空闲混成了“整机 12.5%”）')
+    print('正确做法              : 报表按卡与按任务拆分，同时上报 SM Activity 与 Tensor Activity。')
     print()
 
 
-def timeline_analysis(timeline_file, total_sm=132):
-    """从时间线文件逆推 SM Activity。
-
-    文件格式：每行一个事件，格式为 "timestamp_ns kernel_name sm_count"
-    """
-    import json
-
+def timeline_analysis(timeline_file: str, total_sm: int = 132) -> Dict[str, float]:
+    """从 JSON 事件列表（[{timestamp_ns, duration_ns, sm_count}, ...]）按真实墙钟跨度逆推利用率。"""
     if not os.path.exists(timeline_file):
-        print(f'文件不存在: {timeline_file}')
-        return
+        raise FileNotFoundError(f'文件不存在: {timeline_file}')
 
-    try:
-        with open(timeline_file, 'r') as f:
-            events = json.load(f)
-    except Exception as e:
-        print(f'解析失败: {e}')
-        return
+    with open(timeline_file, 'r', encoding='utf-8') as f:
+        events = json.load(f)
 
-    # 简化：计算时间加权平均活跃 SM 数
-    total_active_sm_time = 0
-    total_time = 0
+    if not events:
+        raise ValueError('时间线文件为空')
 
-    for event in events:
-        ts = event.get('timestamp_ns', 0)
-        duration_ns = event.get('duration_ns', 0)
-        sm_count = event.get('sm_count', 0)
+    min_start = min(float(e['timestamp_ns']) for e in events)
+    max_end = max(float(e['timestamp_ns']) + float(e['duration_ns']) for e in events)
+    wall_ns = max_end - min_start
+    if wall_ns <= 0:
+        raise ValueError('墙钟跨度必须大于 0')
 
-        total_active_sm_time += sm_count * duration_ns
-        total_time += duration_ns
+    # 计算并集忙时间（GPU-Util）与总活跃 SM-ns（SM Activity）
+    intervals = sorted((float(e['timestamp_ns']), float(e['timestamp_ns']) + float(e['duration_ns'])) for e in events)
+    merged = [intervals[0]]
+    for s, e in intervals[1:]:
+        if s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    busy_ns = sum(e - s for s, e in merged)
 
-    avg_active_sms = total_active_sm_time / total_time if total_time > 0 else 0
-    sm_activity = (avg_active_sms / total_sm * 100) if total_sm > 0 else 0
+    total_active_sm_ns = sum(min(total_sm, float(e.get('sm_count', 0))) * float(e['duration_ns']) for e in events)
+    avg_active_sms = min(float(total_sm), total_active_sm_ns / wall_ns)
+    gpu_util_pct = 100.0 * busy_ns / wall_ns
+    sm_activity_pct = 100.0 * avg_active_sms / total_sm
 
-    print(f'{"时间线分析":^60}')
-    print(f'{"-"*60}')
-    print(f'总时间                : {total_time/1e9:.3f} s')
-    print(f'平均活跃 SM 数        : {avg_active_sms:.1f} / {total_sm}')
-    print(f'SM Activity           : {sm_activity:.1f}%')
+    print(f'{"时间线逆推分析":^60}')
+    print('-' * 60)
+    print(f'总墙钟跨度            : {wall_ns / 1e6:.3f} ms')
+    print(f'GPU-Util（有核忙占比）: {gpu_util_pct:.1f}%')
+    print(f'平均活跃 SM 数        : {avg_active_sms:.2f} / {total_sm}')
+    print(f'SM Activity           : {sm_activity_pct:.1f}%')
     print()
+
+    return {
+        'wall_ms': wall_ns / 1e6,
+        'gpu_util_pct': gpu_util_pct,
+        'avg_active_sms': avg_active_sms,
+        'sm_activity_pct': sm_activity_pct,
+    }
 
 
 def main():
@@ -149,25 +173,22 @@ def main():
     )
     subparsers = parser.add_subparsers(dest='cmd', help='子命令')
 
-    # scenario 子命令
-    scenario_parser = subparsers.add_parser('scenario', help='场景计算')
+    scenario_parser = subparsers.add_parser('scenario', help='单卡场景计算')
     scenario_parser.add_argument('--num-kernel', type=int, default=1, help='并发 kernel 数')
-    scenario_parser.add_argument('--sm-occupancy', type=float, default=0.01,
-                                  help='每个 kernel 占用 SM 比例')
-    scenario_parser.add_argument('--gpu', default='h100-sxm', help='GPU 型号')
+    scenario_parser.add_argument('--sm-occupancy', type=float, default=0.01, help='每个 kernel 占用 SM 比例 (0..1]')
+    scenario_parser.add_argument('--duty-cycle', type=float, default=1.0, help='有核在跑的时间占空比 (0..1]')
+    scenario_parser.add_argument('--gpu', default='h100-sxm', help='GPU 型号（默认 h100-sxm）')
 
-    # timeline 子命令
-    timeline_parser = subparsers.add_parser('timeline', help='时间线分析')
+    timeline_parser = subparsers.add_parser('timeline', help='从 JSON 时间线逆推利用率')
     timeline_parser.add_argument('--file', required=True, help='时间线 JSON 文件')
-    timeline_parser.add_argument('--total-sm', type=int, default=132, help='总 SM 数')
+    timeline_parser.add_argument('--total-sm', type=int, default=132, help='总 SM 数（默认 132）')
 
-    # mislead 子命令
-    mislead_parser = subparsers.add_parser('mislead', help='演示误导现象')
+    subparsers.add_parser('mislead', help='演示四种常见监控误区')
 
     args = parser.parse_args()
 
     if args.cmd == 'scenario':
-        scenario_gpu_util(args.num_kernel, args.sm_occupancy, gpu=args.gpu)
+        scenario_gpu_util(args.num_kernel, args.sm_occupancy, gpu=args.gpu, duty_cycle=args.duty_cycle)
     elif args.cmd == 'timeline':
         timeline_analysis(args.file, args.total_sm)
     elif args.cmd == 'mislead':

@@ -145,7 +145,7 @@ Devaramani 等人在 GH200 上用两个 kernel 做过对照：一个合并读，
 
 一个 32 × 32 的 float tile，按行读时步长是 1，没有冲突；按列读时步长是一整行 32 个字，32 路冲突。转置恰好要按列读 tile，这就是第 5 章中间版本慢的原因。Nsight Compute 的共享内存冲突计数在 Memory Workload Analysis 里，改前改后各看一次[[11]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
 
-![图](assets/04-memory/fig-03.jpg)
+![共享内存冲突路数等于 gcd(步长, 32)：补一列即可归 1](assets/04-memory/fig-03.svg)
 
 ### 消冲突：补一列或 swizzle
 
@@ -283,7 +283,7 @@ LDGSTS（计算能力 8.0 起，PTX 里对应 cp.async）是从全局内存到�
 
 典型用法是多级流水：共享内存里开几块缓冲，计算第 k 块时，第 k + 1、k + 2 块的拷贝已经在路上。级数要够多，能盖住一次全局加载的延迟（第 1 章，H800 上约 478.8 个周期[[9]](https://arxiv.org/abs/2402.13499)），又不能多到把共享内存占满、压低驻留的块数。
 
-![图](assets/04-memory/fig-06.jpg)
+![片外到共享内存三代演进：从寄存器中转到 TMA 硬件搬运](assets/04-memory/fig-06.svg)
 
 ### TMA：Hopper 的多维批量拷贝
 

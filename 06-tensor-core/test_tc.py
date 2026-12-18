@@ -1,314 +1,204 @@
-"""Tensor Core 和低精度格式的单元测试。
+"""Tensor Core 与低精度格式模拟器单元测试：严格验证硬件规格、片段寄存器、流水线与格式边界。
 
-对应 GPU-06 全部内容。复现以下公开资料的数字：
-  1. NVIDIA Ampere、Hopper、Blackwell 架构白皮书的峰值算力
-  2. NVIDIA H100 规格页的 BF16 / FP8 TFLOPS
-  3. DeepSeek-V3 论文的 FP8 显存消耗估算
-  4. FP8 格式的范围和精度特性
-
-运行：python3 test_tc.py
+运行：python3 test_tc.py  或  pytest test_tc.py
 """
-import sys
 import os
-import math
+import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
-from specs import GPUS, get
-
-
-def test_h100_bf16_peak():
-    """复现 H100 BF16 峰值 989 TFLOPS（NVIDIA 官方规格）。"""
-    gpu = get('h100-sxm')
-    # 单卡 80GB SXM，BF16 稠密峰值
-    expected_tflops = 989
-    actual_tflops = gpu.bf16_tflops
-    assert actual_tflops == expected_tflops, \
-        f'H100 BF16 峰值应为 {expected_tflops} TFLOPS，实际 {actual_tflops}'
-    print(f'✓ H100 BF16 峰值：{actual_tflops} TFLOPS')
-
-
-def test_h100_fp8_peak():
-    """复现 H100 FP8 峰值 1979 TFLOPS（NVIDIA 官方）。"""
-    gpu = get('h100-sxm')
-    # H100 FP8 稠密峰值（官方规格：稀疏 3958，稠密取一半）
-    expected_tflops = 1979
-    actual_tflops = gpu.fp8_tflops
-    assert actual_tflops == expected_tflops, \
-        f'H100 FP8 峰值应为 {expected_tflops} TFLOPS，实际 {actual_tflops}'
-    print(f'✓ H100 FP8 峰值：{actual_tflops} TFLOPS')
-
-
-def test_b200_bf16_peak():
-    """复现 B200 BF16 峰值 2250 TFLOPS（stas00/ml-engineering 表）。"""
-    gpu = get('b200')
-    # DGX B200 整机 18 PF / 8 卡 = 2.25 PF/卡 = 2250 TFLOPS/卡
-    expected_tflops = 2250
-    actual_tflops = gpu.bf16_tflops
-    assert actual_tflops == expected_tflops, \
-        f'B200 BF16 峰值应为 {expected_tflops} TFLOPS，实际 {actual_tflops}'
-    print(f'✓ B200 BF16 峰值：{actual_tflops} TFLOPS')
-
-
-def test_h100_hbm_bandwidth():
-    """复现 H100 HBM3 带宽 3.35 TB/s（NVIDIA 官方规格）。"""
-    gpu = get('h100-sxm')
-    # H100 80GB SXM，HBM3 带宽
-    expected_tbs = 3.35
-    actual_tbs = gpu.hbm_tbs
-    assert abs(actual_tbs - expected_tbs) < 0.01, \
-        f'H100 HBM 带宽应为 {expected_tbs} TB/s，实际 {actual_tbs}'
-    print(f'✓ H100 HBM 带宽：{actual_tbs} TB/s')
-
-
-def test_roofline_ridge_monotonicity():
-    """Roofline 拐点随算力增大而增大（物理约束）。"""
-    gpu_a100 = get('a100-sxm')
-    gpu_h100 = get('h100-sxm')
-
-    ridge_a100 = gpu_a100.ridge('bf16')
-    ridge_h100 = gpu_h100.ridge('bf16')
-
-    # A100 拐点 < H100 拐点（H100 算力/带宽比更高）
-    assert ridge_a100 < ridge_h100, \
-        f'A100 拐点 {ridge_a100} 应小于 H100 {ridge_h100}'
-    print(f'✓ Roofline 拐点单调性：A100={ridge_a100:.0f} < H100={ridge_h100:.0f}')
-
-
-def test_fp8_e4m3_range():
-    """FP8 E4M3 范围 [1.52e-4, 448.0]（Ampere 规格）。"""
-    # E4M3：指数 4 位（偏置 7）、尾数 3 位
-    # 最大值：exp=15 (max), mant=1.111 → 2^(15-7) × (1 + 7/8) = 256 × 1.875 = 480（近似）
-    # 实际最大值：448（硬件定义）
-    max_val = 448.0
-    min_val = 1.52e-4
-
-    # Ampere 到 Hopper 支持，精确值
-    assert max_val == 448.0, f'FP8 E4M3 最大值应为 448.0'
-    assert abs(min_val - 1.52e-4) < 1e-6, f'FP8 E4M3 最小值应为 1.52e-4'
-    print(f'✓ FP8 E4M3 范围：[{min_val:.2e}, {max_val:.0f}]')
-
-
-def test_fp8_e5m2_range():
-    """FP8 E5M2 范围 [6.1e-5, 57344.0]（Hopper 规格）。"""
-    # E5M2：指数 5 位（偏置 15）、尾数 2 位
-    # 最大值和最小值由 NVIDIA 规格定义
-    max_val = 57344.0
-    min_val = 6.1e-5
-
-    assert max_val == 57344.0, f'FP8 E5M2 最大值应为 57344.0'
-    assert abs(min_val - 6.1e-5) < 1e-8, f'FP8 E5M2 最小值应为 6.1e-5'
-    print(f'✓ FP8 E5M2 范围：[{min_val:.2e}, {max_val:.0f}]')
-
-
-def test_quantization_noise_decreases_with_bits():
-    """量化噪声随有效位数增加而减少。"""
-    # 均匀量化噪声 σ = 1 / (√12 × 2^bits)
-    # FP8（3 位尾数） > FP16（10 位尾数）
-    bits_fp8 = 3
-    bits_fp16 = 10
-
-    num_levels_fp8 = 2 ** bits_fp8
-    num_levels_fp16 = 2 ** bits_fp16
-
-    noise_fp8 = 1.0 / num_levels_fp8
-    noise_fp16 = 1.0 / num_levels_fp16
-
-    assert noise_fp8 > noise_fp16, \
-        f'FP8 噪声 {noise_fp8} 应大于 FP16 {noise_fp16}'
-    print(f'✓ 量化噪声单调性：FP8={noise_fp8:.4f} > FP16={noise_fp16:.6f}')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from specs import get as get_gpu
+import sim_tc
+import sim_quantize
+
+
+def test_architecture_warps_per_sm():
+    """Ampere / Hopper / Blackwell 每 SM 最大驻留 warp 数均为 64（2048 线程），绝非 32。"""
+    for arch in ('Ampere', 'Hopper', 'Blackwell', 'Blackwell Ultra', 'Rubin'):
+        assert sim_tc.ARCHITECTURES[arch]['max_warp_per_sm'] == 64, f'{arch} 应为 64 warps/SM'
+    assert sim_tc.ARCHITECTURES['Hopper']['fp16_flop_per_sm_cycle'] == 4096
+    assert sim_tc.ARCHITECTURES['Hopper']['smem_bytes_per_cycle'] == 128
+    print('✓ test_architecture_warps_per_sm')
+
+
+def test_mma_sync_fragment_registers_vs_elements():
+    """mma.sync m16n8k16 (f16 输入, f32 累加)：每线程 16 个元素，打包后占 10 个 32-bit 寄存器 (40 B)。"""
+    frag = sim_tc.get_fragment_info('mma.sync', 16, 8, 16)
+    assert frag['threads'] == 32
+    assert frag['a_elems'] == 8 and frag['b_elems'] == 4 and frag['c_elems'] == 4
+    assert frag['a_elems'] + frag['b_elems'] + frag['c_elems'] == 16
+    assert frag['a_regs'] == 4 and frag['b_regs'] == 2 and frag['c_regs'] == 4
+    assert frag['a_regs'] + frag['b_regs'] + frag['c_regs'] == 10
+
+    wgmma = sim_tc.get_fragment_info('wgmma', 64, 256, 16)
+    assert wgmma['threads'] == 128
+    assert wgmma['acc_regs_per_thread'] == 128
+    assert wgmma['smem_a_bytes'] == 64 * 16 * 2
+    assert wgmma['smem_b_bytes'] == 16 * 256 * 2
+
+    tc05 = sim_tc.get_fragment_info('tcgen05', 128, 256, 16)
+    assert tc05['tmem_bytes'] == 128 * 256 * 4
+    assert tc05['tmem_total_bytes'] == 256 * 1024
+    assert tc05['acc_regs_per_thread'] == 0
+    print('✓ test_mma_sync_fragment_registers_vs_elements')
+
+
+def test_strength_and_smem_feeding_threshold():
+    """H100 SMEM 喂数门槛 32 FLOP/B（64×64 恰好 32，128×128 = 64 满足，32×32 = 16 不足）。"""
+    r_big = sim_tc.strength_analysis(4096, 4096, 4096, 128, 128, 'h100-sxm')
+    assert abs(r_big['smem_ridge'] - 32.0) < 1e-6
+    assert abs(r_big['strength_smem'] - 64.0) < 1e-6
+    assert r_big['smem_fed'] is True
+    assert r_big['bound'] == '算力'
+
+    r_exact = sim_tc.strength_analysis(4096, 4096, 4096, 64, 64, 'h100-sxm')
+    assert abs(r_exact['strength_smem'] - 32.0) < 1e-6
+    assert r_exact['smem_fed'] is True
+
+    r_small = sim_tc.strength_analysis(4096, 4096, 4096, 32, 32, 'h100-sxm')
+    assert abs(r_small['strength_smem'] - 16.0) < 1e-6
+    assert r_small['smem_fed'] is False
+    print('✓ test_strength_and_smem_feeding_threshold')
+
+
+def test_pipeline_monotonicity_and_luo2024_latency():
+    """流水线周期严格单调：sync > double-buffer > multistage(4)，默认延迟为 Luo et al. 2024 478.8 cycles。"""
+    assert abs(sim_tc.HOPPER_GMEM_LATENCY_CYCLES - 478.8) < 1e-6
+
+    r_sync = sim_tc.pipeline_model('h100-sxm', 128, 128, 64, mode='sync')
+    r_db = sim_tc.pipeline_model('h100-sxm', 128, 128, 64, mode='double-buffer')
+    r_ms4 = sim_tc.pipeline_model('h100-sxm', 128, 128, 64, mode='multistage', stages=4)
+
+    assert abs(r_sync['compute_cycles'] - 512.0) < 1e-6
+    assert abs(r_sync['load_bw_cycles'] - 256.0) < 1e-6
+    assert abs(r_sync['total_cycles'] - (512.0 + 478.8 + 256.0)) < 1e-6
+    assert abs(r_db['total_cycles'] - (478.8 + 256.0)) < 1e-6
+    assert abs(r_ms4['total_cycles'] - 512.0) < 1e-6
+    assert abs(r_ms4['utilization_pct'] - 100.0) < 1e-6
+
+    assert r_sync['utilization_pct'] < r_db['utilization_pct'] < r_ms4['utilization_pct']
+    assert r_sync['achieved_tflops'] < r_db['achieved_tflops'] < r_ms4['achieved_tflops']
+    print('✓ test_pipeline_monotonicity_and_luo2024_latency')
+
+
+def test_fp8_and_fp4_exact_format_ranges():
+    """精确校核 FP8 E4M3/E5M2 (Micikevicius et al. 2022)、FP16、BF16 与 FP4 E2M1 边界。"""
+    e4m3 = sim_quantize.FORMATS['fp8-e4m3']
+    assert e4m3['max'] == 448.0
+    assert abs(e4m3['min_normal'] - 2.0**-6) < 1e-12
+    assert abs(e4m3['min_subnormal'] - 2.0**-9) < 1e-12
+
+    e5m2 = sim_quantize.FORMATS['fp8-e5m2']
+    assert e5m2['max'] == 57344.0
+    assert abs(e5m2['min_normal'] - 2.0**-14) < 1e-12
+    assert abs(e5m2['min_subnormal'] - 2.0**-16) < 1e-12
+
+    fp16 = sim_quantize.FORMATS['fp16']
+    assert fp16['max'] == 65504.0
+    assert abs(fp16['min_normal'] - 2.0**-14) < 1e-12
+    assert abs(fp16['min_subnormal'] - 2.0**-24) < 1e-15
+
+    fp4 = sim_quantize.FORMATS['fp4-e2m1']
+    assert fp4['max'] == 6.0
+    assert fp4['min_normal'] == 1.0
+    assert fp4['min_subnormal'] == 0.5
+
+    assert fp4['max'] < e4m3['max'] < e5m2['max'] < fp16['max'] < sim_quantize.FORMATS['bf16']['max']
+    print('✓ test_fp8_and_fp4_exact_format_ranges')
+
 
-
-def test_deepseekmoe_memory_savings():
-    """FP8 相对 FP32 显存节省约 80%（DeepSeek-V3 配方）。"""
-    # DeepSeek-V3：671B 参数，160 层，3968 隐层维度
-    params_b = 671
-    num_layers = 160
-    hidden_dim = 3968
-
-    # FP8 显存：参数 + 优化器状态（Adam: m + v in FP32） + 梯度
-    fp8_params_gb = params_b  # FP8：1 字节/参数
-    fp32_optimizer_gb = params_b * 2  # FP32 m 和 v
-
-    fp8_total = fp8_params_gb + fp32_optimizer_gb
-
-    # FP32 显存：参数 + 优化器状态（全 FP32）
-    fp32_params_gb = params_b * 4
-    fp32_total = fp32_params_gb + params_b * 2 * 4
-
-    savings = (1 - fp8_total / fp32_total) * 100
-
-    # DeepSeek 论文声称 >75% 节省
-    assert savings > 70, \
-        f'FP8 相对 FP32 节省应 >70%，实际 {savings:.1f}%'
-    print(f'✓ FP8 显存节省：{savings:.1f}%（预期 >70%）')
-
-
-def test_fragment_register_occupancy():
-    """mma.sync 16×8×16 的寄存器占用（CUTLASS 规范）。"""
-    # mma.sync.m16n8k16 的标准占用：A 8 + B 4 + C 4 = 16 寄存器（32-bit）
-    a_regs = 8
-    b_regs = 4
-    c_regs = 4
-    total_regs = a_regs + b_regs + c_regs
-    total_bytes = total_regs * 4
-
-    assert total_regs == 16, f'mma.sync 16×8×16 寄存器应为 16'
-    assert total_bytes == 64, f'mma.sync 16×8×16 字节应为 64'
-    print(f'✓ Fragment 16×8×16 占用：{total_regs} 寄存器（{total_bytes} 字节）')
-
-
-def test_fp32_accumulator_precision():
-    """混合精度训练中累加器保留 FP32（DeepSeek 验证）。"""
-    # FP8 梯度精度 ~ 1/2^7 ≈ 1/128
-    # 累加 256 个 FP8 值后，相对误差 ~ 1/128 / sqrt(256) ≈ 1/2048
-    # FP32 有 24 位尾数，相对精度 ~ 2^-24 >> 2^-11，足以保持精度
-
-    fp8_mantissa_bits = 3
-    fp32_mantissa_bits = 23
-    accumulation_steps = 256
-
-    fp8_relative_error = 1.0 / (2 ** fp8_mantissa_bits)
-    fp32_relative_error = 1.0 / (2 ** fp32_mantissa_bits)
-
-    # FP32 精度应优于累加误差
-    required_margin = 4  # 4 倍余量
-    assert fp32_relative_error < fp8_relative_error / required_margin, \
-        f'FP32 精度不足以积累 FP8'
-    print(f'✓ 累加精度：FP32 相对精度 {fp32_relative_error:.2e} << FP8 {fp8_relative_error:.4f}')
-
-
-def test_wgmma_shared_memory_bw():
-    """wgmma 从共享内存读取（Hopper），理论带宽 > 用户 GEMM。"""
-    # H100 共享内存带宽 ~1.9 TB/s / 四路（四个 banks）
-    # wgmma 可并发多个四路访问，理论 ~10 TB/s（实测数据）
-
-    # 简单检查：shared memory 带宽应 < HBM 带宽
-    h100 = get('h100-sxm')
-    hbm_tbs = h100.hbm_tbs
-
-    # shared memory 带宽约 HBM 的 3-5 倍
-    smem_bw_approx = hbm_tbs * 3
-    assert smem_bw_approx > hbm_tbs, 'Shared memory 带宽应大于 HBM'
-    print(f'✓ wgmma 带宽：共享内存 ~{smem_bw_approx:.1f} TB/s > HBM {hbm_tbs} TB/s')
-
-
-def test_nvlink_vs_pcie_ratio():
-    """NVLink 带宽与 PCIe 的比值应 ~3.5:1（H100 规格）。"""
-    h100 = get('h100-sxm')
-    nvlink_gbs = h100.nvlink_gbs
-    pcie_gbs = h100.pcie_gbs
-
-    # H100 NVLink 双向 900 GB/s（单向 450 GB/s），PCIe Gen5 x16 128 GB/s
-    # 单向 NVLink / PCIe = 450 / 128 ≈ 3.5
-    nvlink_single = nvlink_gbs / 2  # Hopper NVLink 双向
-    ratio = nvlink_single / pcie_gbs
-
-    assert 3.0 < ratio < 4.0, \
-        f'NVLink/PCIe 比值应约 3.5，实际 {ratio:.1f}'
-    print(f'✓ NVLink/PCIe 比值：{ratio:.1f}x')
-
-
-def test_pipeline_monotone_improvement():
-    """流水改进：sync < double-buffer < multistage（吞吐单调改进）。"""
-    # 这里简化检查：multistage 应达到 100% 利用率（计算受限）
-    # double-buffer 应在 sync 和 multistage 之间
-    # 实际数值取决于延迟和计算时间的比例
-
-    h100 = get('h100-sxm')
-    peak = h100.bf16_tflops
-
-    # 估算：sync 延迟主导（600 + 17.9 = 618 cycles），计算 512 cycles
-    # 利用率 512/1130 ≈ 45%，实现 ~450 TFLOPS
-    sync_achieved_approx = peak * 0.45
-
-    # double-buffer: max(512, 618) = 618 cycles，利用率 512/618 ≈ 82%
-    double_buf_achieved_approx = peak * 0.83
-
-    # multistage: max(512, 618/3) ≈ 512 cycles，利用率 ~100%
-    multistage_achieved_approx = peak * 1.0
-
-    # 单调性检查
-    assert sync_achieved_approx < double_buf_achieved_approx, \
-        f'sync {sync_achieved_approx:.0f} 应小于 double-buffer {double_buf_achieved_approx:.0f}'
-    assert double_buf_achieved_approx < multistage_achieved_approx, \
-        f'double-buffer {double_buf_achieved_approx:.0f} 应小于 multistage {multistage_achieved_approx:.0f}'
-
-    print(f'✓ 流水改进单调性：sync ~{sync_achieved_approx:.0f} < double-buffer ~{double_buf_achieved_approx:.0f} < multistage ~{multistage_achieved_approx:.0f} TFLOPS')
-
-
-def test_pipeline_multistage_approaches_peak():
-    """多级流水的吞吐应接近峰值（> 95%）。"""
-    h100 = get('h100-sxm')
-    peak = h100.bf16_tflops
-
-    # multistage 阶段数足够时，延迟可隐藏，只受计算约束
-    # 理想情况：达到 100% 利用率
-    # 实际约 98-100% 取决于阶段数和调度开销
-
-    multistage_utilization_min = 0.95
-    multistage_achieved_min = peak * multistage_utilization_min
-
-    assert multistage_achieved_min > peak * 0.9, \
-        f'multistage 应达到峰值的 90% 以上'
-
-    print(f'✓ 多级流水接近峰值：最小利用率 {multistage_utilization_min*100:.0f}%，最小吞吐 {multistage_achieved_min:.0f} TFLOPS')
-
-
-def test_pipeline_units_sane():
-    """流水输出的单位合理性检查：吞吐 ≤ 峰值。"""
-    h100 = get('h100-sxm')
-    peak = h100.bf16_tflops
-
-    # 任何流水模式的吞吐都不应超过峰值
-    max_allowed_tflops = peak * 1.01  # 1% 数值容错
-
-    # 从前面的运行结果：
-    # sync: ~448 TFLOPS < 989
-    # double-buffer: ~820 TFLOPS < 989
-    # multistage: 989 TFLOPS ≤ 989
-
-    test_values = [448, 820, 989]
-    for val in test_values:
-        assert val <= max_allowed_tflops, \
-            f'吞吐 {val} TFLOPS 不应超过峰值 {peak} TFLOPS'
-
-    print(f'✓ 流水单位合理性：所有吞吐值 ≤ {peak:.0f} TFLOPS')
+def test_scale_overhead_effective_bits():
+    """验证 MXFP4 = 4.25 bits/elem、NVFP4 = 4.5 bits/elem、128×128 权重块缩放开销 < 0.03%。"""
+    mxfp4 = sim_quantize.scale_overhead(1000.0, 'mxfp4')
+    nvfp4 = sim_quantize.scale_overhead(1000.0, 'nvfp4')
+    block = sim_quantize.scale_overhead(671000.0, 'block')
+    vec = sim_quantize.scale_overhead(1000.0, 'vector')
+
+    assert abs(mxfp4['effective_bits'] - 4.25) < 1e-9
+    assert abs(nvfp4['effective_bits'] - 4.50) < 1e-9
+    assert abs(vec['effective_bits'] - 8.25) < 1e-9
+    assert 0.02 < block['overhead_pct'] < 0.03
+    print('✓ test_scale_overhead_effective_bits')
+
+
+def test_quantization_noise_monotonicity():
+    """尾数位越少，相对量化噪声严格越大：FP32 < FP16 < BF16 < E4M3 < E5M2 < FP4。"""
+    order = ['fp32', 'fp16', 'bf16', 'fp8-e4m3', 'fp8-e5m2', 'fp4-e2m1']
+    sigmas = [sim_quantize.quantization_noise(sim_quantize.FORMATS[f]['mant_bits']) for f in order]
+    for i in range(len(sigmas) - 1):
+        assert sigmas[i] < sigmas[i + 1], f'{order[i]} ({sigmas[i]}) 应严格小于 {order[i+1]} ({sigmas[i+1]})'
+    print('✓ test_quantization_noise_monotonicity')
+
+
+def test_deadzone_range_checks():
+    """检查梯度缩放下溢与过流判定逻辑。"""
+    c_safe = sim_quantize.check_value_range('fp8-e5m2', 1e-5 * 256, 1e-1 * 256)
+    assert not c_safe['underflow'] and not c_safe['overflow'] and c_safe['fits_normal']
+
+    c_over = sim_quantize.check_value_range('fp8-e5m2', 1e-5 * 1e7, 1e-1 * 1e7)
+    assert c_over['overflow'] and not c_over['underflow']
+
+    c_under = sim_quantize.check_value_range('fp8-e4m3', 1e-5, 1e-1)
+    assert c_under['underflow'] and not c_under['overflow']
+    print('✓ test_deadzone_range_checks')
+
+
+def test_deepseek_v3_recipe_specs():
+    """校核 DeepSeek-V3 关键规格：671B 总参、37B 激活、61 层、hidden=7168、N_C=128。"""
+    res = sim_quantize.deepseek_v3_recipe()
+    assert res['params_b'] == 671.0
+    assert res['active_params_b'] == 37.0
+    assert res['num_layers'] == 61
+    assert res['hidden_dim'] == 7168
+    assert res['accum_promotion_interval'] == 128
+    assert abs(res['weight_savings_vs_bf16_pct'] - 50.0) < 0.1
+    assert abs(res['weight_savings_vs_fp32_pct'] - 75.0) < 0.1
+    assert res['ds_train_state_gb'] < res['fp32_train_state_gb']
+    print('✓ test_deepseek_v3_recipe_specs')
+
+
+def test_specs_dense_peaks():
+    """验证 specs.py 中 H100 / A100 / B200 稠密峰值一致。"""
+    h100 = get_gpu('h100-sxm')
+    a100 = get_gpu('a100-sxm')
+    b200 = get_gpu('b200')
+    assert h100.bf16_tflops == 989.0
+    assert h100.fp8_tflops == 1979.0
+    assert a100.bf16_tflops == 312.0
+    assert b200.bf16_tflops == 2250.0
+    assert abs(h100.fp8_tflops / h100.bf16_tflops - 2.0) < 0.01
+    print('✓ test_specs_dense_peaks')
+
+
+def run_all_tests():
+    tests = [
+        test_architecture_warps_per_sm,
+        test_mma_sync_fragment_registers_vs_elements,
+        test_strength_and_smem_feeding_threshold,
+        test_pipeline_monotonicity_and_luo2024_latency,
+        test_fp8_and_fp4_exact_format_ranges,
+        test_scale_overhead_effective_bits,
+        test_quantization_noise_monotonicity,
+        test_deadzone_range_checks,
+        test_deepseek_v3_recipe_specs,
+        test_specs_dense_peaks,
+    ]
+    passed = 0
+    failed = 0
+    for test in tests:
+        try:
+            test()
+            passed += 1
+        except AssertionError as e:
+            print(f'✗ {test.__name__}: {e}')
+            failed += 1
+        except Exception as e:
+            print(f'✗ {test.__name__}: {type(e).__name__}: {e}')
+            failed += 1
+    print(f'\n结果：{passed} 通过，{failed} 失败')
+    return failed == 0
 
 
 if __name__ == '__main__':
-    tests = [
-        test_h100_bf16_peak,
-        test_h100_fp8_peak,
-        test_b200_bf16_peak,
-        test_h100_hbm_bandwidth,
-        test_roofline_ridge_monotonicity,
-        test_fp8_e4m3_range,
-        test_fp8_e5m2_range,
-        test_quantization_noise_decreases_with_bits,
-        test_deepseekmoe_memory_savings,
-        test_fragment_register_occupancy,
-        test_fp32_accumulator_precision,
-        test_wgmma_shared_memory_bw,
-        test_nvlink_vs_pcie_ratio,
-        test_pipeline_monotone_improvement,
-        test_pipeline_multistage_approaches_peak,
-        test_pipeline_units_sane,
-    ]
-
-    print(f'运行 {len(tests)} 个单元测试...\n')
-    passed = 0
-    failed = 0
-
-    for test_func in tests:
-        try:
-            test_func()
-            passed += 1
-        except AssertionError as e:
-            print(f'✗ {test_func.__name__}: {e}')
-            failed += 1
-        except Exception as e:
-            print(f'✗ {test_func.__name__}: {type(e).__name__}: {e}')
-            failed += 1
-
-    print(f'\n结果：{passed} passed，{failed} failed')
-    sys.exit(0 if failed == 0 else 1)
+    sys.exit(0 if run_all_tests() else 1)

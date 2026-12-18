@@ -1,0 +1,27 @@
+{
+  "type": "bars",
+  "title": "BK 与流水级数推高共享内存：128×256×16 双缓冲顶到 48 KB",
+  "subtitle": "FP32 分块每级占 (BM + BN) × BK × 4 B；H100 每 SM 共 228 KB，单块超 48 KB 须显式申请",
+  "source": "来源：NVIDIA Hopper Tuning Guide；CUDA Programming Guide — Compute Capabilities",
+  "unit": " KB",
+  "ref": {
+    "value": 48,
+    "label": "默认静态上限 48 KB"
+  },
+  "series": [
+    { "name": "单缓冲（1 级）", "tone": "base" },
+    { "name": "双缓冲（2 级）", "tone": "main" },
+    { "name": "三级流水（3 级）", "tone": "contrast" }
+  ],
+  "rows": [
+    { "label": "128×128×8", "values": [8, 16, 24] },
+    { "label": "256×128×8", "values": [12, 24, 36] },
+    { "label": "128×128×16", "values": [16, 32, 48] },
+    { "label": "128×256×16", "values": [24, 48, 72] }
+  ],
+  "callout": {
+    "label": "申请与代价",
+    "text": "每块超 48 KB 须改用动态共享内存并调 cudaFuncSetAttribute 申请（H100 单块上限 227 KB）；BK 翻倍会直接压低每 SM 驻留块数。",
+    "tone": "contrast"
+  }
+}

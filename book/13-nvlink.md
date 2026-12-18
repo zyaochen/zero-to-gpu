@@ -1,354 +1,365 @@
 # GPU-13｜单机｜NVLink 与 NVSwitch
 
-> 🎯 **这篇文档解决什么问题**：一台机器上的 8 块 GPU 做张量并行或数据并行时，每一步都要交换数据。这条路如果走 PCIe，GPU 会花大量时间等别的卡。NVLink 和 NVSwitch 是机内的高速通道，但它们的带宽口径、拓扑、服务和测试方法都有容易踩的坑。本篇按 NVIDIA 的 Hopper 架构博客、NVLink 产品页、Fabric Manager 用户指南、nvidia-smi 文档和 nccl-tests 的性能说明，讲清带宽上限怎样算、拓扑怎样读、怎样发现退回 PCIe、怎样测和判读带宽，以及 NVSwitch 机器上 Fabric Manager 和 NVLS 的要点。
+> 🎯 **这篇文档解决什么问题**：一台机器上的 8 块 GPU 做张量并行或数据并行时，每一步都要交换数据。这条路如果走 PCIe，GPU 会花大量时间等别的卡。NVLink 和 NVSwitch 是机内的高速通道，但它们的带宽口径、拓扑、服务和测试方法都有容易踩的坑。本篇按 NVIDIA 的 Hopper 架构博客、NVLink 产品页、Fabric Manager 用户指南、`nvidia-smi` 文档和 `nccl-tests` 的性能说明，讲清带宽上限怎样算、拓扑怎样读、怎样发现退回 PCIe、怎样测和判读带宽，以及 NVSwitch 机器上 Fabric Manager 和 NVLS 的要点。
 
-**使用方式**：第 1 章说明卡等卡从哪里来。第 2、3 章给出 NVLink 各代和 NVSwitch 的带宽上限。第 4、5 章读拓扑、查 PCIe 回退。第 6、7 章测带宽并判读 algbw 与 busbw。第 8 章讲 Fabric Manager 与 NVLS，第 9 章讲 NVLink 域的边界，第 10 章给清单和自测。
+**使用方式**：第 1 章说明卡等卡从哪里来。第 2、3 章给出 NVLink 各代和 NVSwitch 的带宽上限。第 4、5 章读拓扑、查 PCIe 回退。第 6、7 章测带宽并判读 `algbw` 与 `busbw`。第 8 章讲 Fabric Manager 与 NVLS，第 9 章讲 NVLink 域的边界，第 10 章给上线前清单、代码练习和自测。
 
-**代码**：zero-to-gpu/13-nvlink/ 下的 sim_nvlink.py、sim_nccl_check.py、test_nvlink.py 只需 Python 标准库。NVLink 6 的规格、拓扑样例的格式和合成日志与真实情况不符，第 10 章逐条说明。
+**代码**：配套目录 [`../13-nvlink/`](../13-nvlink/) 包含 [`sim_nvlink.py`](../13-nvlink/sim_nvlink.py)（同步自 `common/specs.py` 的 NVLink 1–6 代际规格表、环形 all-reduce 带宽模型与真实 `nvidia-smi topo -m` 符号矩阵解析）、[`sim_nccl_check.py`](../13-nvlink/sim_nccl_check.py)（真实 `nccl-tests` `all_reduce_perf` 列格式日志解析与大消息 `busbw` 验收）、样例文件与 [`test_nvlink.py`](../13-nvlink/test_nvlink.py)（9 条单元测试），纯 Python 标准库可跑。
 
-<b>🧭 主线位置</b>：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 T = T_compute + W_mem + W_host + W_comm + W_idle。GPU-12（[GPU-12｜系统｜MIG、MPS 与容器](./12-sharing.md)）处理了一张卡怎样分给多个任务。本篇处理 W_comm 在单机内的部分：卡与卡之间交换数据时的等待。机内互连看清之后，下一个问题是怎样看清时间实际花在哪里，交给 GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）。
+**主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-12（[GPU-12｜系统｜MIG、MPS 与容器](./12-sharing.md)）处理了一张卡怎样分给多个任务。本篇处理 $`W_{\text{comm}}`$ 在单机内的部分：卡与卡之间交换数据时的等待。机内互连看清之后，下一个问题是怎样看清时间实际花在哪里，交给 GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）。
 
 ## 导读 · 先给结论
 
-- <b>机内通信走 PCIe 时，卡会等卡。</b>PCIe Gen5 x16 每方向约 63 GB/s，H100 的 NVLink 是 PCIe Gen5 的 7 倍（第 1 章）。[[1]](https://en.wikipedia.org/wiki/PCI_Express)[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
-- <b>厂商的 NVLink 数是双向合计。</b>H100 的 900 GB/s 折成每方向 450 GB/s，估算和验收都用每方向的数（第 2 章）。[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)
-- <b>NVSwitch 让任意两卡都以全速互通。</b>DGX H100 用 4 颗 NVSwitch，DGX B200 用 2 颗交换芯片（第 3 章）。[[4]](https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html)[[5]](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html)
-- <b>先读拓扑，再查回退。</b>topo -m 里 NV# 是 NVLink，SYS、PHB 都要过 CPU；NCCL 的 P2P 变量会让它退回 PCIe 或主机内存（第 4、5 章）。[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)
-- <b>和硬件比用 busbw。</b>all-reduce 的 busbw = algbw × 2(n − 1)/n，8 卡 H100 上限 450 GB/s，algbw 上限约 257 GB/s（第 6、7 章）。[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)
-- <b>NVSwitch 机器先确认 fabric 就绪。</b>FM 没初始化完会报 cudaErrorSystemNotReady；H100 起每卡要注册到 fabric；NVLS 最多 2 倍吞吐（第 8 章）。[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
-- <b>NVLink 域决定高频通信能铺多宽。</b>机内 8 卡、NVLink Switch System 最多 256 卡、NVL72 是 72 卡（第 9 章）。[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)
+- **机内通信走 PCIe 时，卡会等卡**。PCIe Gen5 x16 每方向约 63 GB/s，H100 的 NVLink 总带宽是 PCIe Gen5 的 7 倍（第 1 章）[[1]](https://en.wikipedia.org/wiki/PCI_Express)[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
+- **厂商的 NVLink 数是双向合计**。H100 的 900 GB/s 折成每方向 450 GB/s，估算通信时间和对标 `busbw` 一律用每方向的数字（第 2 章）[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)。
+- **NVSwitch 让任意两卡都以全速互通**。DGX H100 配 4 颗 NVSwitch（聚合 7.2 TB/s），DGX B200 配 2 颗第五代交换芯片（聚合 14.4 TB/s）（第 3 章）[[4]](https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html)[[5]](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html)。
+- **先读拓扑，再查回退**。`topo -m` 里 `NV#` 是 NVLink，`SYS`、`PHB` 都要过 CPU；残留的 `NCCL_P2P_*` 环境变量会让通信悄悄退回 PCIe 或主机内存（第 4、5 章）[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
+- **和硬件比用 `busbw`，估耗时用 `algbw`**。all-reduce 的 $`\text{busbw} = \text{algbw} \times 2(n - 1)/n`$，8 卡 H100 的 `busbw` 上限是 450 GB/s，`algbw` 上限约 257.1 GB/s（第 6、7 章）[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。
+- **NVSwitch 机器先确认 fabric 就绪**。Fabric Manager 未初始化完会报 `cudaErrorSystemNotReady`；H100 起每卡要单独完成 fabric 注册；NVLS 最高带来 2 倍集合通信吞吐（第 8 章）[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
+- **NVLink 域决定高频通信能铺多宽**。机内 8 卡、Hopper NVLink Switch System 最多 256 卡、Blackwell NVL72 是 72 卡（第 9 章）[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)。
 
 ![机内卡等卡：先定每方向带宽，再读拓扑、测 busbw、确认 fabric](assets/13-nvlink/fig-01.svg)
 
-<b>📎 与系列其他文档的分工</b>：GPU-11（[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md)）讲 PCIe、NUMA 和 GPUDirect，本篇第 5 章的回退路径在那里有细节。GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）讲单机验收，本篇的核对清单是它的一部分。GPU-17（[GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md)）讲跨机的 RDMA 网络，GPU-18（[GPU-18｜集群｜NCCL：算法、协议与挂死排查](./18-nccl.md)）讲 NCCL 的算法、协议和挂死排查。GPU-21（[GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)）讲并行切分怎样贴合 NVLink 域，GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)）讲 NVL72 机柜。
+**与系列其他文档的分工**：GPU-11（[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md)）讲 PCIe、NUMA 和 GPUDirect，本篇第 5 章的回退路径在那里有底层细节。GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）讲整机验收，本篇的核对清单是它的一部分。GPU-17（[GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md)）讲跨机 RDMA，GPU-18（[GPU-18｜集群｜NCCL：算法、协议与挂死排查](./18-nccl.md)）讲 NCCL 的算法、协议与挂死排查。GPU-21（[GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)）讲并行切分如何贴合 NVLink 域，GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)）讲机柜级 NVL72 系统。
 
 ## 第 1 章 · 卡等卡：八卡训练的通信在等什么
 
-GPU-12 处理的是一张卡吃不满。本篇换到一台机器里的八张卡：数据并行要在每步结束时 all-reduce 梯度，张量并行在每层里都要交换激活。这些集合通信期间，计算要么停下来等，要么只能部分重叠，等待记在时间账的 W_comm 上。本章先说明这部分等待由什么决定。
+GPU-12 处理的是一张卡吃不满。本篇换到一台机器里的八张卡：数据并行要在每步反向结束时 all-reduce 梯度，张量并行在每一层前向和反向里都要 all-reduce 或 reduce-scatter / all-gather 激活。这些集合通信期间，计算要么停下来等，要么只能靠异步流水部分重叠，没藏住的等待全记在时间账的 $`W_{\text{comm}}`$ 上。
 
-### 通信时间由最慢的一段链路决定
+### 通信时间由环上最慢的一跳决定
 
-一次集合通信的时间，大消息时约等于数据量除以带宽。机内 GPU 之间可以走 PCIe，也可以走 NVLink。Hopper 架构的技术博客说得很直接：PCIe 带宽有限，是瓶颈[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)；H100 的 NVLink 总带宽 900 GB/s，是 PCIe Gen5 的 7 倍[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。PCIe Gen5 x16 每个方向约 63 GB/s[[1]](https://en.wikipedia.org/wiki/PCI_Express)。
+大消息下，一次集合通信的耗时近似等于通信数据量除以有效带宽。单机内 GPU 之间既可以走 PCIe，也可以走 NVLink。Hopper 架构技术博客写得很直白：PCIe 带宽有限，在多卡通信中很快成为瓶颈；H100 的 NVLink 总带宽 900 GB/s，是 PCIe Gen5 的 7 倍[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)（PCIe Gen5 x16 单向编码后约 63.015 GB/s[[1]](https://en.wikipedia.org/wiki/PCI_Express)）。
 
-环形 all-reduce 里每张卡都要把数据传给下一张，环上只要有一跳走了慢链路，整个环都按这一跳的速度走（第 5 章）。所以机内通信的下限，取决于八张卡之间最慢的那条路径，而不是最快的那条。
+在多卡环形 all-reduce 中，每张卡在每一步都要同步把数据块发给下游邻居，只要环上出现一跳慢链路，整个环的步调就会被那一跳拖死（第 5 章）。只盯着单卡峰值 TFLOPS 估算多卡训练速度常常失真：换上算力翻倍的新卡后，若张量并行每层的集合通信走的是慢链路或被个别降级端口拖慢，端到端每步耗时几乎不动。拿到八卡机器后，第一步就是把单机 all-reduce 的 `busbw` 测出来、单独算进时间账。
 
-### 本篇的顺序
+### 全篇脉络
 
-- 链路和规格：一条 NVLink 有多快，厂商数字是单向还是双向（第 2 章）。
-- 交换：NVSwitch 怎样让八张卡两两全速互连（第 3 章）。
-- 看拓扑：topo -m 怎么读，哪里会回退到 PCIe（第 4、5 章）。
-- 测和比：nvbandwidth、nccl-tests，algbw 与 busbw（第 6、7 章）。
-- 运维：Fabric Manager 和 NVLink SHARP（第 8 章），以及机内 NVLink 域的边界（第 9 章）。
+接下来分五段把单机互连理顺：
+- **链路与规格**（第 2 章）：一条 NVLink 有多快，厂商双向数字怎么折成每方向预算；
+- **全互联交换**（第 3 章）：NVSwitch 如何让八张卡任意两两全速互通，并在芯片内做规约；
+- **拓扑与回退**（第 4、5 章）：如何读 `topo -m`、查每条链路状态，以及定位一跳 PCIe 回退；
+- **实测与判读**（第 6、7 章）：用 `nvbandwidth` 测点对点、用 `nccl-tests` 测集合通信，分清 `algbw` 与 `busbw`；
+- **服务与域边界**（第 8、9 章）：NVSwitch 独有的 Fabric Manager、NVLS 加速，以及 8 卡 / 72 卡 / 256 卡的 NVLink 域边界。
 
 ![机内两条路：NVLink 是 PCIe Gen5 的 7 倍](assets/13-nvlink/fig-02.svg)
 
-按五步闭环看本篇：
-
-- **定天花板**：每卡每方向的 NVLink 带宽。
-- **测实际**：nccl-tests 的 busbw。
-- **定位等待**：busbw 低时，看拓扑里是否有一跳走了 PCIe，或 Fabric Manager 没起来。
-- **消除或隐藏**：修链路、修服务，或调整卡的分组。
-- **复测**：同样的 nccl-tests 命令，busbw 回到天花板附近。
-
-一个常见的误区是只看单卡算力来估训练速度。现象是换了更快的卡，八卡训练的每步时间几乎没变。原因是每步里梯度和激活的集合通信占了相当一部分时间，它由机内互连的最慢链路决定，与单卡算力无关。改法是先测机内 all-reduce 的 busbw，把通信时间单独算进时间账。
-
-> 🔑 **本章要点**：八卡训练里，数据并行和张量并行的集合通信记在时间账的 W_comm 上。H100 的 NVLink 总带宽 900 GB/s，是 PCIe Gen5 的 7 倍；环形通信按最慢的一跳走，所以机内通信的下限取决于最慢的路径。这一章是五步闭环的“定位等待”：先知道卡在等什么。
-
 ## 第 2 章 · 一条 NVLink：链路、代际与双向口径
 
-厂商给的 NVLink 带宽是每卡所有链路两个方向加起来的总数。算通信时间要用每个方向的带宽，这一点不分清，估算会差一倍。本章从一条链路讲到每张卡的总带宽。
+厂商宣传页上的 NVLink 带宽，都是单卡所有链路**发送方向与接收方向加起来的总和**。计算集合通信时间或对标 `nccl-tests` 时，必须改用每卡**每方向**的带宽，否则估算出来的时间会直接乐观一倍，实测 `busbw` 也会被误判成“只跑出一半效率”。
 
-### 一条链路
+### 单条链路的演进
 
-NVLink 是 GPU 之间的高带宽、低延迟、无损互连，带有链路级的检错和重传，保证数据送达[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。A100 的第三代 NVLink，一条链路每个方向用 4 对差分线，每方向有效带宽 25 GB/s；H100 的第四代 NVLink 每方向只用 2 对差分线，每方向同样是 25 GB/s[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。用更少的线对达到同样速率，同样的引脚就能做更多条链路。
+NVLink 是 GPU 之间的高带宽、低延迟、无损互连，内置链路级检错与重传机制确保数据无损送达[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。从第三代（A100）到第四代（H100），每条链路每方向的有效带宽同样是 25 GB/s，但第四代把每方向所需差分线对从 4 对压缩到 2 对[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)——在封装引脚预算相近的前提下，单卡可以塞进更多条链路。
 
-### 每张卡的总带宽
+### 各代每卡总带宽与每方向口径
 
-A100 有 12 条第三代链路，总带宽 600 GB/s；H100 有 18 条第四代链路，总带宽 900 GB/s，是上一代的 1.5 倍[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。Ampere 调优指南给的口径相同：每条链路双向 50 GB/s，A100 合计 600 GB/s 双向，V100 是 300 GB/s[[10]](https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html)。NVLink 产品页列出后几代[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)：
+早期的 P100（NVLink 1，4 条链路）与 V100（NVLink 2，6 条链路）单卡双向总带宽分别为 160 GB/s 与 300 GB/s；A100 扩展到 12 条第三代链路，每条双向 50 GB/s，单卡合计 600 GB/s 双向[[10]](https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html)；H100 进一步增至 18 条第四代链路，合计 900 GB/s 双向，较上一代提升 1.5 倍[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。汇总 NVIDIA NVLink 产品页与 `common/specs.py` 对齐的各代规格[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)：
 
-| 代际 | 代表 GPU | 每卡链路数 | 每卡总带宽（双向） | 每方向 |
-|---|---|---|---|---|
-| NVLink 3 | A100 | 12 | 600 GB/s | 300 GB/s |
-| NVLink 4 | H100 | 18 | 900 GB/s | 450 GB/s |
-| NVLink 5 | Blackwell | 18 | 1,800 GB/s | 900 GB/s |
-| NVLink 6 | Vera Rubin | 36 | 3,000 GB/s | 1,500 GB/s |
+| 代际 | 代表 GPU | 单链路每方向 | 每卡链路数 | 每卡总带宽（双向合计） | 每卡每方向带宽（预算 / `busbw` 对标） | 备注 |
+|---|---|---|---|---|---|---|
+| NVLink 1 | P100 | 20 GB/s | 4 | 160 GB/s | 80 GB/s | 初代点对点互连 |
+| NVLink 2 | V100 | 25 GB/s | 6 | 300 GB/s | 150 GB/s | 8 卡常配 Cube-Mesh 或首代 NVSwitch |
+| NVLink 3 | A100 | 25 GB/s | 12 | 600 GB/s | 300 GB/s | 4 差分对/方向/链路 |
+| NVLink 4 | H100 | 25 GB/s | 18 | 900 GB/s | 450 GB/s | 2 差分对/方向/链路 |
+| NVLink 5 | Blackwell（B200） | 50 GB/s | 18 | 1,800 GB/s | 900 GB/s | 单链路速率翻倍 |
+| NVLink 6 | Vera Rubin | 41.7 GB/s | 36 | 3,000 GB/s | 1,500 GB/s | 官网标注为初步规格，可能调整 |
 
-表中“每方向”一列是总带宽除以 2：例如 H100 是 900 / 2 = 450 GB/s。这一列才是算 all-reduce 时间要用的带宽，nccl-tests 的 busbw 也应和它比（第 7 章）。第六代的数字产品页标注为初步规格，可能变化[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)。
+表中“每卡每方向带宽”（双向总带宽除以 2）才是做通信预算和验收的基准：A100 看 300 GB/s，H100 看 450 GB/s，B200 看 900 GB/s。每次在报表、容量评估或性能评审里写带宽，都应显式注明“每方向”还是“双向合计”，避免把 900 GB/s 当单向天花板制造虚假的性能缺口。
 
 ![NVLink 各代每卡带宽：厂商数字是双向，预算用每方向](assets/13-nvlink/fig-03.svg)
 
-按五步闭环用这张表：
-
-- **定天花板**：查型号对应的每卡每方向带宽。
-- **测实际**：nvbandwidth 和 nccl-tests（第 6、7 章）。
-- **定位等待**：实测和每方向带宽差多少。
-- **消除或隐藏**：差距大时查链路状态和拓扑（第 4、5 章）。
-- **复测**：修复后再测一次。
-
-一个常见的误区是拿 900 GB/s 当作 H100 卡间单向传输的上限来估时间。现象是估出来的通信时间只有实测的一半，或者 nccl-tests 的结果看起来只到“一半效率”。原因是 900 GB/s 是 18 条链路两个方向的合计，每个方向只有 450 GB/s。改法是一律用每方向带宽做预算，并在文档和报表里写明口径。
-
-> 🔑 **本章要点**：一条 NVLink 每方向 25 GB/s，第三代用 4 对差分线，第四代只用 2 对。A100 有 12 条、合计 600 GB/s，H100 有 18 条、合计 900 GB/s，Blackwell 为 1,800 GB/s。这些都是两个方向的合计，算时间要除以 2。这一章是五步闭环的“定天花板”：用对口径。
-
 ## 第 3 章 · NVSwitch：让八张卡两两全速互连
 
-一张 H100 有 18 条链路，八张卡如果两两直连，每对卡只能分到两三条，带宽受限。NVSwitch 是一颗交换芯片，所有 GPU 的链路都接到交换芯片上，任意两张卡之间都能用满自己的全部 NVLink 带宽。本章讲 HGX 底座里的交换芯片，以及它带来的组播和规约加速。
+一张 H100 有 18 条 NVLink 链路。如果机箱里没有交换芯片、要把 8 张卡两两直接互联，每张卡的 18 条链路分摊给另外 7 张卡时，任意两卡之间最多只分到 2–3 条链路，单对卡间带宽上限仅 50–75 GB/s（还不及整卡 450 GB/s 能力的六分之一）。NVSwitch 把所有 GPU 的 NVLink 链路集中接入交换芯片，构成无阻塞的全互联网络，使任意两张卡之间都能打满各自的全部 NVLink 带宽[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。
 
-### 交换芯片和底座
+### 交换芯片规格与整机聚合口径
 
-Fabric Manager 用户指南这样描述 NVSwitch：它把多条 NVLink 连接起来，以 NVLink 的总速率提供 GPU 之间的全互连通信[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。H100 一代对应第三代 NVSwitch：每颗节点内的交换芯片有 64 个第四代 NVLink 端口，总交换吞吐 13.6 Tbit/s，上一代是 7.2 Tbit/s[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
+H100 配套的第三代 NVSwitch 单颗拥有 64 个 NVLink 4 端口，总交换吞吐达 13.6 Tbit/s（上一代为 7.2 Tbit/s）[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。对照两代 DGX 整机规格书：
 
-整机规格可以在 DGX 用户指南里查到。DGX H100 规格表的 NVSwitch 一栏写的是 4 个第四代 NVLink 交换，提供 900 GB/s 的 GPU 间带宽[[4]](https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html)，也就是每张卡都能以自己的全部 NVLink 带宽与任意另一张卡通信。DGX B200 是 2 个第五代 NVLink 交换，聚合带宽 14.4 TB/s[[5]](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html)。按每卡带宽乘以卡数核对：8 × 900 GB/s = 7.2 TB/s，和 NVLink 产品页给 NVLink 4 交换的总聚合带宽一致；8 × 1,800 GB/s = 14.4 TB/s，和 DGX B200 的数字一致[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)。
+- **DGX H100**：配备 4 颗 NVSwitch，每张 H100 的 18 条链路均匀分接到 4 颗交换芯片，提供每卡 900 GB/s 的全互联双向带宽[[4]](https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html)，8 卡聚合为 $`8 \times 900\;\text{GB/s} = 7.2\;\text{TB/s}`$[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)；
+- **DGX B200**：配备 2 颗第五代 NVSwitch，8 卡聚合带宽翻倍至 $`8 \times 1800\;\text{GB/s} = 14.4\;\text{TB/s}`$[[5]](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html)[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)。
 
-### 交换芯片里的组播和规约
+理解交换结构能省去一类常见的无效折腾：在带 NVSwitch 的 HGX/DGX 底座上，所有卡对经过的交换跳数和链路数完全对称，不存在“编号相邻的 GPU0–GPU1 比 GPU0–GPU7 更快”的现象；只有在无交换芯片的桥接卡、双路 4+4 混合底座或纯 PCIe 机器上，张量并行组才必须严格按物理拓扑邻近性划分。判断有没有交换芯片，先看第 4 章的 `topo -m` 矩阵。
 
-第三代 NVSwitch 还在硬件上加速集合通信：支持组播和 NVIDIA SHARP 网内规约，加速 all_gather、reduce_scatter 和广播原子操作[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。和不用这一功能的 NCCL 相比，片上组播和规约最多带来 2 倍吞吐，并显著降低小块集合通信的延迟[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。NCCL 里对应的功能叫 NVLS，第 8 章讲怎样确认它打开了。
+### 交换芯片内的组播与网内规约（SHARP）
+
+传统环形 all-reduce 需要把数据经由 GPU 显存和 SM 反复转发与累加，不仅消耗双倍链路流量，还会吃掉一部分 SM 算力周期。第三代 NVSwitch 在转发之外新增了硬件集合通信引擎：支持片上组播与 NVIDIA SHARP 网内规约，直接加速 `all_gather`、`reduce_scatter` 与广播原子操作[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。各张 GPU 只需把本卡分片发进交换芯片，规约计算直接在交换芯片内部完成并硬件组播回全部参与卡，官方给出的收益是最高 2 倍集合通信吞吐提升，同时大幅压低中小消息延迟并释放宝贵的 SM 算力[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。NCCL 中对应开关叫 NVLS，其启用条件与静默关闭陷阱在第 8 章详述。
 
 ![NVSwitch：任意两卡都用满自己的 NVLink](assets/13-nvlink/fig-04.svg)
 
-按五步闭环核对交换底座：
+## 第 4 章 · 读 `topo -m`：先确认每对卡走的是什么路
 
-- **定天花板**：每卡 NVLink 带宽乘以卡数，就是交换底座的聚合带宽。
-- **测实际**：任意两卡之间的点对点带宽是否一致（第 6 章）。
-- **定位等待**：个别卡对偏低，说明某些链路或交换端口有问题。
-- **消除或隐藏**：按 Fabric Manager 的降级策略处理（第 8 章）。
-- **复测**：所有卡对的带宽回到一致。
+规格书说的是出厂设计，机器实际连通状态必须上机核对。`nvidia-smi topo -m` 打印全机 GPU 与网卡两两之间的连接符号矩阵，并附带每张 GPU 的 CPU 与 NUMA 亲和性[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。
 
-一个常见的误区是以为八张卡里“相邻编号”的卡之间更快，把张量并行组按编号相邻来划。现象是在 HGX 底座上换了分组方式，带宽却没有变化，而在没有交换芯片的机器上，同样的分组却差别很大。原因是 NVSwitch 底座上任意两卡都经交换芯片全速互连，没有远近之分；没有交换芯片时才需要按拓扑分组。改法是先用 topo -m 判断有没有交换芯片，再决定分组是否要按拓扑排。
+### 矩阵里的连接符号
 
-> 🔑 **本章要点**：NVSwitch 让每张卡以全部 NVLink 带宽与任意另一张卡通信。第三代 NVSwitch 每颗有 64 个 NVLink4 端口、13.6 Tbit/s 吞吐，并在硬件上做组播和规约，最多 2 倍吞吐。DGX H100 的 GPU 间带宽 900 GB/s，8 卡聚合 7.2 TB/s；DGX B200 聚合 14.4 TB/s。这一章是五步闭环的“定天花板”：交换底座的上限等于每卡带宽乘卡数。
+对角线上的 `X` 代表设备自身；其余格子按由快到慢排列为六种连接符号[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)：
 
-## 第 4 章 · 读 topo -m：先确认每对卡走的是什么路
-
-规格表说的是机器应该怎样连，实际怎样连要在机器上看。`nvidia-smi topo -m` 打印一张矩阵，列出所有 GPU 和网卡两两之间的连接类型，以及每张 GPU 的 CPU 和内存亲和性[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。本章讲怎样读这张矩阵。
-
-### 矩阵里的标记
-
-矩阵对角线是 X，表示自己[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。其余格子是下面几种标记之一[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)，从快到慢排：
-
-| 标记 | nvidia-smi 文档的含义 | 对通信的影响 |
+| 标记 | `nvidia-smi` 文档的含义 | 对机内卡间通信的影响 |
 |---|---|---|
-| NV# | 经过 # 条绑定在一起的 NVLink | 最快；# 越大带宽越高 |
-| PIX | 经过一个 PCIe 交换芯片 | PCIe 带宽，不经过 CPU |
-| PXB | 经过多个 PCIe 交换芯片，不经过 PCIe 主桥 | PCIe 带宽，多一跳 |
-| PHB | 经过 PCIe 和一个 PCIe 主桥（通常是 CPU） | 流量过 CPU |
-| NODE | 经过 PCIe 和同一 NUMA 节点内 PCIe 主桥之间的互连 | 同一颗 CPU 内跨主桥 |
-| SYS | 经过 PCIe 和 NUMA 节点之间的 SMP 互连（如 QPI/UPI） | 跨 CPU，最慢 |
+| `NV#` | 经过 `#` 条绑定在一起的 NVLink（如 `NV12`、`NV18`） | 最快；`#` 越大带宽越高 |
+| `PIX` | 最多经过一个 PCIe 交换芯片 | 退回 PCIe 带宽，不过 CPU |
+| `PXB` | 经过多个 PCIe 交换芯片，不经过 PCIe 主桥 | PCIe 带宽，跳数增加 |
+| `PHB` | 经过 PCIe 和一个 PCIe 主桥（通常为 CPU 根复合体） | 流量进入 CPU |
+| `NODE` | 经过 PCIe 和同一 NUMA 节点内主桥间互连 | 同一 CPU 内跨主桥 |
+| `SYS` | 经过 PCIe 和跨 NUMA 节点的 SMP 互连（QPI/UPI/xGMI） | 跨 CPU，带宽最低且延迟最高 |
 
-HGX 这类有 NVSwitch 的八卡机，GPU 之间的格子应该全是 NV 加数字；GPU 和网卡之间则是 PIX、PXB 这类 PCIe 标记，这部分在 GPU-11 讲。GPU 之间出现 PIX、PHB 或 SYS，就说明这对卡之间的数据要走 PCIe，甚至跨 CPU。
+在 HGX/DGX 8 卡机上，所有 GPU-GPU 交叉格都应统一是 `NV#`（例如 H100 全互联为 `NV18`）；一旦任何一对 GPU 掉出 `NV#` 变成 `PIX`/`PHB`/`SYS`，或者 `#` 数值比同机其他卡对少，说明已有链路故障、降级或机型本身并非全互联。
 
-### 再看链路状态和 P2P
+### 补查链路在线状态、误码计数与 P2P 权限
 
-topo -m 只说明连接类型，链路是否都在工作要用 `nvidia-smi nvlink -s` 查每条链路的状态[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。程序这一侧，NVLink 对 CUDA 是透明的：NVLink 相连的两端之间的传输会自动走 NVLink 而不是 PCIe，但仍要调用 cudaDeviceEnablePeerAccess() 打开点对点访问，可以先用 cudaDeviceCanAccessPeer() 判断两卡之间能否点对点访问[[10]](https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html)。
+`topo -m` 展示的是逻辑连接类型，单条物理链路是否在线、单链路速率是否满血以及是否正在频繁发生链路重传，需要再配合两条 `nvidia-smi` 命令逐卡核对[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)：
+- **`nvidia-smi nvlink -s`**：逐条打印每张 GPU 全部 NVLink 通道（例如 H100 为 Link 0..17）的在线状态与当前协商速率，一眼揪出掉线或降速通道；
+- **`nvidia-smi nvlink -e`**：检查各条链路的 CRC 误码、重放（Replay）与恢复（Recovery）计数——即使链路名义上仍显示 Active，若重放计数在业务运行期间持续飙升，有效带宽也会显著抖动并最终演变为 Xid 故障。
+
+不能只在新机上架时跑一次 `topo -m` 就收工：运行期个别 NVLink 通道可能因硬件退化掉线，导致 `#` 缩小甚至整卡退回 PCIe，作业只表现为无声变慢。应当把 `topo -m`、`nvlink -s` 与 `nvlink -e` 同基线矩阵比对，纳入节点例行健康巡检。
+
+在应用编程侧，NVLink 对 CUDA 内存访问是透明的：只要两张卡之间存在 NVLink，点对点拷贝与访存会自动走 NVLink 而非 PCIe；但前提是程序先通过 `cudaDeviceCanAccessPeer()` 确认可达并调用 `cudaDeviceEnablePeerAccess()` 开启点对点访问[[10]](https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html)。
 
 ![topo -m：GPU 之间应该全是 NV#](assets/13-nvlink/fig-05.svg)
 
-按五步闭环检查拓扑：
-
-- **定天花板**：按机型规格，GPU 之间应该全是哪种标记。
-- **测实际**：topo -m 的实际矩阵和 nvlink -s 的链路状态。
-- **定位等待**：找出标记不是 NV# 的卡对，或者 # 比其他卡对小的卡对。
-- **消除或隐藏**：链路掉了就报修；机型本来就是部分互连，就按拓扑分组（第 5 章）。
-- **复测**：修复后矩阵恢复一致。
-
-一个常见的误区是只在新机器上架时看一次 topo -m。现象是运行一段时间后某对卡的 NV 数变少，或者变成 PCIe 标记，作业的通信变慢，却没人发现。原因是链路可能在运行中故障或降级，topo -m 的结果会随之变化。改法是把 topo -m 和 nvlink -s 加进节点的例行巡检，与基线矩阵比对。
-
-> 🔑 **本章要点**：topo -m 给出每对设备之间的连接类型：NV# 表示 # 条绑定的 NVLink，PIX、PXB、PHB、NODE、SYS 依次是越来越远的 PCIe 路径。NVSwitch 八卡机的 GPU 之间应全是 NV#。链路状态用 nvlink -s 查，程序要用 cudaDeviceEnablePeerAccess 打开点对点访问。这一章是五步闭环的“测实际”：先看清每对卡走的路。
-
 ## 第 5 章 · PCIe 回退：环上一跳慢，整个环都慢
 
-第 4 章说到，部分卡对之间可能走 PCIe。本章算一算这会让 all-reduce 慢多少，以及 NCCL 里怎样控制点对点传输走哪条路。
+一旦机器里只有部分卡对走 NVLink、其余卡对走 PCIe 或跨 NUMA `SYS`，或者被错误的环境变量关掉了 P2P，集合通信性能会呈断崖式下跌。
 
-### 一跳 PCIe 拖慢整个环
+### 一跳慢链路如何拖垮整个环形 All-Reduce
 
-环形 all-reduce 里，每张卡同时在给下一张卡发数据，每一步都要等最慢的那一跳完成。配套代码 sim_nvlink.py 的 ring 子命令按这个模型计算：8 卡全部走 NVLink 4 时，busbw 等于每方向的 450 GB/s；环上只要有一跳是 PCIe Gen5（按每方向约 63 GB/s 计），100 MB 消息、每步 5 µs 延迟时，8 卡的 busbw 只有 61.5 GB/s，algbw 是 35.1 GB/s。也就是说，一跳 PCIe 让整个环的带宽降到原来的七分之一左右。
+设环上共有 $`n`$ 张卡、消息大小为 $`S`$、环上**最慢一跳**的每方向带宽为 $`B`$、每步固定延迟为 $`\alpha`$，则 $`n`$ 卡环形 all-reduce 需要经历 $`2(n-1)`$ 步（$`n-1`$ 步 reduce-scatter 加 $`n-1`$ 步 all-gather），总耗时满足：
 
-这个模型只是下限估算，真实的 NCCL 会根据拓扑选择环的走法，尽量让慢链路少出现在环上。但只要机器不是全互连，就总有部分流量要经过慢链路。配套代码里还有一份合成的 nccl-tests 日志，模拟一跳退到 PCIe 的情况，busbw 是 52.4 GB/s；它不是实测数据，只用来练习判读。
+$$t_{\text{ring}} = \frac{2(n - 1)}{n} \cdot \frac{S}{B} + 2(n - 1)\alpha$$
 
-### NCCL 怎样决定走不走点对点
+因为每步所有卡同步推进，整条环只能迁就最慢的那一跳。用 [`../13-nvlink/sim_nvlink.py`](../13-nvlink/sim_nvlink.py) 分别跑一遍全 NVLink 4、混入一跳 PCIe Gen5 的环形模型，再解析混合拓扑样例 [`topo_sample_8gpu_hybrid.txt`](../13-nvlink/topo_sample_8gpu_hybrid.txt)：
 
-NCCL 的点对点（P2P）传输直接在 GPU 之间用 CUDA 访问，走 NVLink 或 PCIe[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。两个环境变量控制它：
+```bash
+python3 ../13-nvlink/sim_nvlink.py ring --gen nvlink4 --n 8
+python3 ../13-nvlink/sim_nvlink.py ring --n 8 --slowest pcie5 --alpha-us 5 --msg 1e8
+python3 ../13-nvlink/sim_nvlink.py topo-parse ../13-nvlink/topo_sample_8gpu_hybrid.txt
+```
 
-- **NCCL_P2P_LEVEL**：规定 NCCL 在多远的距离内使用 P2P 传输[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。取值和 topo -m 的标记对应：NVL 表示只在 NVLink 相连时用 P2P，PIX 表示在同一个 PCIe 交换芯片下也用，依次到 PXB、PHB 和 SYS；LOC 表示从不用[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。不设时 NCCL 自己选择。
-- **NCCL_P2P_DISABLE**：设为 1 时完全关闭 GPU 之间的直接通信[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
+```text
+# 1) 全 NVLink 4（450 GB/s 每方向，1 GB 消息，忽略延迟）
+ GPUs      size     algbw     busbw        time  busbw/B
+    8    1.0 GB     257.1     450.0     3889 us  100.0%
 
-这两个变量是排查工具，不是调优手段。在 NVSwitch 机器上设 NCCL_P2P_DISABLE=1，所有 GPU 之间的流量都会改走主机内存，带宽会明显下降。
+# 2) 环上仅一跳退回 PCIe Gen5 x16（63.015 GB/s，100 MB 消息，alpha=5 us/step）
+ GPUs      size     algbw     busbw        time  busbw/B
+    8  100.0 MB      35.1      61.5     2847 us   97.5%
+
+# 3) 混合拓扑解析（GPU0..3 与 GPU4..7 各自 NV18，跨组经 SYS）
+NV18     NVLink 直连 / NVSwitch（NV#）            24    42.9%
+SYS      跨 NUMA 节点（QPI/UPI/xGMI）              32    57.1%
+  ⚠ 混合拓扑：24 对走 NVLink，其余 32 对经 PCIe/SYS；
+    跨组 8 卡环形 all-reduce 将被最慢一跳拖低到 PCIe/SYS 量级。
+```
+
+环上只要混入一跳 PCIe Gen5，8 卡 `busbw` 就从 450 GB/s 暴跌到约 61.5 GB/s（降到约七分之一）。真实 NCCL 会根据拓扑尽量挑选少跨慢链路的环路和树形路径，但只要并非全互联，跨组流量依然会被慢链路卡住——若机器本身是两组 4 卡 NVLink 经 `SYS` 相连，高频张量并行就应控制在 4 卡组内，不要硬跨成 8 卡。
+
+### 别让排查环境变量残留在生产配置里
+
+NCCL 直接在 GPU 间通过 CUDA 做点对点传输（走 NVLink 或 PCIe），由两个常用环境变量控制[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)：
+
+- **`NCCL_P2P_LEVEL`**：规定允许走 P2P 的最大拓扑距离，取值直接对应 `topo -m` 符号——`NVL`（仅 NVLink）、`PIX`、`PXB`、`PHB`、`SYS`，以及 `LOC`（从不使用 P2P）；不设时由 NCCL 自动选择[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
+- **`NCCL_P2P_DISABLE`**：设为 `1` 时彻底关闭 GPU 间直接通信，强制经主机内存中转[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
+
+这两个变量只应用于故障定位对照，绝不能长期留在训练脚本或镜像默认环境里。排障结束后忘了清掉 `NCCL_P2P_DISABLE=1` 或 `NCCL_P2P_LEVEL=LOC`，就会出现“8 卡 NVSwitch 机器全链路正常、all-reduce 却永远只有几十 GB/s”的乌龙；生产作业启动前应检查进程环境并抽查 `NCCL_DEBUG=INFO` 日志确认走的是 P2P/NVLink 通道。
 
 ![环上一跳 PCIe：8 卡 busbw 从 450 掉到 61.5 GB/s](assets/13-nvlink/fig-06.svg)
 
-按五步闭环处理 PCIe 回退：
+## 第 6 章 · 测带宽：`nvbandwidth` 测链路，`nccl-tests` 测集合通信
 
-- **定天花板**：全 NVLink 时的 busbw，H100 是 450 GB/s。
-- **测实际**：nccl-tests 的 busbw，以及 NCCL_DEBUG=INFO 日志里选择的传输方式。
-- **定位等待**：busbw 落在 PCIe 量级时，对照 topo -m 找出慢的卡对。
-- **消除或隐藏**：修复链路；无法修复时，把通信量大的并行组放在 NVLink 相连的卡上。
-- **复测**：busbw 回到 NVLink 量级。
+`topo -m` 看的是连接关系，实际有效带宽必须靠实测验收。单机卡间验收由两个工具分工协作：`nvbandwidth` 测每对卡之间的原始点对点带宽，`nccl-tests` 测真实集合通信吞吐。
 
-一个常见的误区是在排查时设了 NCCL_P2P_DISABLE=1 或 NCCL_P2P_LEVEL=LOC，问题解决后忘了去掉。现象是一台 NVSwitch 机器的 all-reduce 一直只有几十 GB/s。原因是这些变量关掉了 GPU 之间的直接通信，流量全部经过主机。改法是把排查用的环境变量写进单独的调试配置，生产作业启动前检查环境里没有它们。
+### `nvbandwidth`：逐对排查卡间拷贝
 
-> 🔑 **本章要点**：环形 all-reduce 按最慢的一跳走：8 卡 H100 环上只要有一跳是 PCIe Gen5，模型给出的 busbw 就从 450 GB/s 降到约 61.5 GB/s。NCCL_P2P_LEVEL 按 topo -m 的距离决定在哪些卡对间用 P2P，NCCL_P2P_DISABLE=1 会完全关闭 P2P，只用于排查。这一章是五步闭环的“定位等待”：慢的那一跳决定一切。
+`nvbandwidth` 是 NVIDIA 官方维护的带宽基准工具，提供两类拷贝实现[[11]](https://github.com/NVIDIA/nvbandwidth)：
+- **CE 拷贝**：调用 `cudaMemcpy` 接口，由硬件拷贝引擎（Copy Engine）执行，不占用 SM 算力，贴近数据搬运或异步流水中的显存拷贝场景；
+- **SM 拷贝**：启动专用拷贝 kernel，由 SM 线程直接读写对端显存（Load/Store 语义），更贴近 NCCL 在 NVLink 上通过 SM 搬运与规约数据的真实路径。
 
-## 第 6 章 · 测带宽：nvbandwidth 测链路，nccl-tests 测集合通信
+同一对卡上 CE 与 SM 测出的数值常常不同（高代际 NVLink 上 SM 拷贝往往更能打满多条并发链路，而单 CE 引擎可能受单个 DMA 队列上限约束），留档基线时必须同时写明测试名（如 `device_to_device_memcpy_read_ce` 还是 `device_to_device_memcpy_read_sm`）和缓冲区大小。运行 `device_to_device` 套件会直接输出完整的 8×8 卡对带宽矩阵，与 `topo -m` 一一对应——凡是同为 `NV18` 的卡对，带宽应当高度均匀；如果矩阵里某一行、某一列或某一对格子明显偏低，就立刻把排查范围锁死到那张卡或对应的 Access NVLink 通道。
 
-topo -m 说明了路怎么走，路有多宽要实测。机内带宽有两个常用工具：nvbandwidth 测点对点的拷贝带宽，nccl-tests 测集合通信。本章讲它们各测什么、怎么跑。
+### `nccl-tests`：区分小消息延迟与大消息带宽
 
-### nvbandwidth：点对点和主机设备之间
+实际训练跑的是集合通信，因此上线前必须跑 `nccl-tests`（如 `all_reduce_perf`、`all_gather_perf`、`reduce_scatter_perf`）。它在指数递增的消息大小区间内循环测量，同时输出 out-of-place 与 in-place 的平均耗时、`algbw` 和 `busbw`[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。必须注意消息区间的物理含义[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)：
+- **小消息（如几 KiB 到 64 MiB 以下）**：耗时由软件发射、同步与每跳固定延迟 $`2(n-1)\alpha`$ 主导，算出的 `busbw` 远低于链路峰值，这一区间只用来观测延迟与 NVLS / Tree 算法对小包的收益，绝不能拿来判定链路降速；
+- **大消息（如 256 MiB 至 1 GiB 及以上）**：固定延迟占比退居次席，耗时与消息大小近似成正比，此时看到的 `busbw` 才真正反映链路稳态带宽。
 
-nvbandwidth 是 NVIDIA 的带宽测量工具，测各种 memcpy 模式在不同链路上的带宽[[11]](https://github.com/NVIDIA/nvbandwidth)。它实现了两种拷贝：CE 拷贝用 memcpy 接口，由拷贝引擎执行；SM 拷贝用 kernel，由 SM 执行[[11]](https://github.com/NVIDIA/nvbandwidth)。同一对卡，两种方式测出来的数可能不同，记录时要写明是哪一种。
+除了把单机 `all_reduce_perf` 日志存成基线，在排查“带宽低了一截但不像退回 PCIe”的问题时，还应把 `NCCL_DEBUG=INFO` 与 `NCCL_DEBUG_SUBSYS=INIT,GRAPH` 打开跑一次单档位（如 `-b 256M -e 256M`），重点核对三行信息：NCCL 选中的通道数（`nChannels`）、每条环路走的是 `P2P/NVLink` 还是 `SHM`（主机共享内存），以及是否启用了 NVLS。
 
-常用的跑法是 `nvbandwidth -p device_to_device`，跑所有设备到设备的测试项[[11]](https://github.com/NVIDIA/nvbandwidth)，得到一张 GPU 两两之间的带宽矩阵。拿它和 topo -m 对照：NV# 相同的卡对，带宽应该接近；某一格明显偏低，就是要查的那对卡。
+```bash
+# 1. 点对点卡间矩阵测试（区分 CE 拷贝引擎与 SM kernel 两种路径）
+nvbandwidth -p device_to_device
 
-### nccl-tests：集合通信
+# 2. 单机 8 卡 all_reduce 扫描（8 MiB 到 1 GiB，记录完整列格式供自动化验收）
+./build/all_reduce_perf -b 8M -e 1G -f 2 -g 8 | tee all_reduce_8gpu.log
 
-训练实际用的是集合通信，验收要看 nccl-tests。all_reduce_perf 这类程序对一组消息大小跑集合通信，输出平均时间和两种带宽：algbw 和 busbw[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。小消息时时间主要反映固定开销，也就是延迟；大消息时时间和消息大小成正比，这时看带宽才有意义[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。所以验收带宽要用足够大的消息，例如 nccl-tests 扫描范围里最大的几档，小消息单独看延迟。两种带宽的含义和换算在第 7 章讲。
+# 3. 排查回退或 NVLS 状态时附加日志开关（不要在测峰值带宽时长期开 INFO 刷屏）
+NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,GRAPH ./build/all_reduce_perf -b 256M -e 256M -g 8
+```
 
 ![两个工具分工：nvbandwidth 测卡对，nccl-tests 测集合通信](assets/13-nvlink/fig-07.svg)
 
-按五步闭环做带宽测试：
+## 第 7 章 · `algbw` 与 `busbw`：哪个数该和硬件比
 
-- **定天花板**：每卡每方向的 NVLink 带宽（第 2 章）。
-- **测实际**：nvbandwidth 的卡对矩阵，nccl-tests 大消息的 busbw。
-- **定位等待**：矩阵里偏低的格子对应哪对卡，集合通信是否被它拖慢。
-- **消除或隐藏**：按第 4、5、8 章查链路、拓扑和服务。
-- **复测**：在同样的消息大小和卡数下再测。
+`nccl-tests` 每一行同时给出 `algbw` 和 `busbw`。拿错数字对标硬件上限，是单机验收里最高频的误判之一。
 
-一个常见的误区是用小消息的 nccl-tests 结果判断 NVLink 带宽。现象是 busbw 只有几 GB/s 到几十 GB/s，被误判为链路有问题。原因是小消息时间主要是固定开销，带宽数字没有意义。改法是验收带宽时只看大消息那几行，小消息那几行用来看延迟。
+### 两个指标的推导与换算
 
-> 🔑 **本章要点**：nvbandwidth 测点对点拷贝带宽，分 CE（memcpy、拷贝引擎）和 SM（kernel）两种，device_to_device 一组测试给出卡对矩阵，可与 topo -m 对照。nccl-tests 测集合通信，小消息看延迟，大消息看带宽。这一章是五步闭环的“测实际”：链路和集合通信分开测。
+按照 `nccl-tests` 官方性能说明[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)：
+- **算法带宽（`algbw`）**：直接用消息字节数除以耗时，即 $`\text{algbw} = S / t`$。它用来反推业务里一次大小为 $`S`$ 的集合通信大概要花多久，但它的理论上限会随 rank 数 $`n`$ 变化，不能直接拿去和单卡链路带宽比较。
+- **总线带宽（`busbw`）**：在 `algbw` 上乘一个与算法对应的修正因子，消除 rank 数影响，使其直接反映瓶颈硬件的每方向带宽（可能是 NVLink、PCIe、UPI 或跨机网卡）。
 
-## 第 7 章 · algbw 与 busbw：哪个数该和硬件比
+以 $`n`$ 卡 all-reduce 为例：每个数据元素需要完成 $`n - 1`$ 次归约加法和 $`n`$ 次结果写回，合计在网络上传输 $`2(n - 1)`$ 份分片；每个 rank 对外每方向带宽为 $`B`$ 时，无延迟下的最短时间为 $`t = \frac{2(n - 1)}{n} \cdot \frac{S}{B}`$，整理即得：
 
-nccl-tests 每行输出两个带宽。algbw 能直接换算操作时间，busbw 能直接和硬件带宽比。本章按 nccl-tests 的文档推导两者的关系，再用一个 8 卡 H100 的例子看验收时怎样判读。
+$$\text{algbw} = \frac{S}{t}, \qquad \text{busbw}_{\text{allreduce}} = \text{algbw} \times \frac{2(n - 1)}{n}$$
 
-### 两个带宽的定义
+其他常见集合通信的修正因子同源推导如下[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)：
+- **`reduce_scatter` / `all_gather` / `all_to_all`**：修正因子为 $`(n - 1) / n`$；
+- **`broadcast` / `reduce`**：修正因子为 $`1`$。
 
-algbw 就是数据量除以时间：algbw = S/t[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。它适合估算一次大操作要多长时间，但对集合通信来说，它的理论峰值和硬件峰值不相等，而且随 rank 数变化[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。
+### 8 卡 H100 实例与自动化日志验收
 
-busbw 是在 algbw 上乘一个修正因子，用来反映 GPU 之间通信的实际速度，可以不管 rank 数多少直接和硬件峰值比较[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。以 all-reduce 为例：每个元素要经过 n − 1 次加法和 n 次赋值，共需要 2(n − 1) 次数据传输；每个 rank 对外的带宽是 B 时，最短时间 t = S × 2(n − 1) / (n × B)，所以 busbw = algbw × 2(n − 1)/n[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。其他集合通信的因子：reduce_scatter、all_gather、all-to-all 是 (n − 1)/n，broadcast 和 reduce 是 1[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。busbw 应该反映硬件瓶颈的速度，可能是 NVLink、PCIe、QPI 或网络[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。
+在 8 卡 H100（NVSwitch 全互联，每方向上限 $`B = 450\;\text{GB/s}`$）上，all-reduce 修正因子为 $`2 \times 7 / 8 = 1.75`$，因此：
+- **`busbw` 理论上限** = $`450\;\text{GB/s}`$；
+- **`algbw` 理论上限** = $`450 / 1.75 \approx 257.1\;\text{GB/s}`$。
 
-### 8 卡 H100 的例子
+如果拿 `algbw = 218.8 GB/s` 直接除以 450 GB/s，就会得出“效率只有 48.6%”的荒谬结论，而且卡数越多算出来的效率越低。正确做法是一律拿大消息的 `busbw` 和每方向天花板 450 GB/s 比（同时和同型号健康机型的实测基线比）。用 [`../13-nvlink/sim_nccl_check.py`](../13-nvlink/sim_nccl_check.py) 解析真实列格式的合成样例 [`nccl_test_h100_8gpu_good.log`](../13-nvlink/nccl_test_h100_8gpu_good.log)（注：样例标注为 `SYNTHETIC FIXTURE`，用于演示解析与验收逻辑，非真机实测）：
 
-8 卡 H100 经 NVSwitch 互连，瓶颈是每卡每方向 450 GB/s 的 NVLink，busbw 的上限就是 450 GB/s。8 卡 all-reduce 的修正因子是 2 × 7 / 8 = 14/8，algbw 的上限是 450 × 8 / 14 ≈ 257 GB/s。配套代码的 ring 模型在不计延迟时正好给出这两个数。
+```bash
+python3 ../13-nvlink/sim_nccl_check.py parse ../13-nvlink/nccl_test_h100_8gpu_good.log
+```
 
-配套代码还带了一份合成日志，模拟 8 卡 H100 全 NVLink 的结果：algbw 218.8、busbw 382.8 GB/s，是上限 450 GB/s 的 85.1%。仓库按 80% 以上 PASS、50% 到 80% WARN、50% 以下 FAIL 判定，README 写明这是仓库自定的阈值，不是厂商数字，上线前要换成自己机型的实测基线。
+```text
+检测到 GPU rank 数：8
+对标每方向天花板（nvlink4，8 卡）：450 GB/s
+
+      size   time(us)     algbw     busbw       效率         判定
+----------------------------------------------------------------
+     8 MiB       89.5     93.73    164.03    36.5%  FAIL(小消息)
+    64 MiB      365.4    183.66    321.40    71.4%  WARN(小消息)
+   256 MiB     1289.0    208.25    364.44    81.0%       PASS
+   1.0 GiB     4908.3    218.76    382.83    85.1%       PASS
+
+大消息（>= 256 MiB）验收总结：
+  结果：2 PASS，0 WARN，0 FAIL | busbw 范围：364.44 - 382.83 GB/s
+  ✓ PASS：大消息 busbw 达到每方向天花板 80% 以上（仓库约定线，生产请替换为同机型基线）。
+```
+
+可以看到，即便在健康节点上，8 MiB 和 64 MiB 因为固定延迟占比高、效率也只有 36.5% 与 71.4%；真正的带宽验收应看 256 MiB 及以上档位，且仓库默认的 80%/50% 仅作演示约定线，生产上线必须换成同机型的真机实测基线。对照同一目录里的退化合成样例 [`nccl_test_h100_8gpu_pcie_hybrid.log`](../13-nvlink/nccl_test_h100_8gpu_pcie_hybrid.log)，当环上哪怕只有一跳退回 PCIe Gen5 x16 时，1.0 GiB 档位的 `algbw` 从 218.76 GB/s 跌到 29.94 GB/s、`busbw` 从 382.83 GB/s 暴跌至 52.40 GB/s（仅占 450 GB/s 上限的 11.6%），一眼就能判定发生了跨组退回或 P2P 失效，顺着第 4、5、8 章的三步排查顺序即可快速定位根因。
 
 ![8 卡 H100 all-reduce：busbw 和 450 比，algbw 上限只有 257](assets/13-nvlink/fig-08.svg)
 
-按五步闭环判读 nccl-tests：
-
-- **定天花板**：busbw 的上限等于瓶颈链路的每方向带宽。
-- **测实际**：大消息的 busbw。
-- **定位等待**：busbw 和上限的比值；比值低时看是哪一级链路。
-- **消除或隐藏**：按第 4、5、8 章处理。
-- **复测**：和同机型的基线比，而不只和理论值比。
-
-一个常见的误区是拿 algbw 和 450 GB/s 比，得出“8 卡 all-reduce 只有一半多效率”的结论。现象是同样的机器，卡数越多，算出的效率越低。原因是 algbw 的上限随 rank 数变化，8 卡时只有 257 GB/s 左右。改法是用 busbw 和每方向链路带宽比，algbw 只用来估算操作时间。
-
-> 🔑 **本章要点**：algbw = S/t，用来估时间；busbw = algbw × 2(n − 1)/n（all-reduce），反映瓶颈链路的速度，和 rank 数无关，可以直接与硬件带宽比。8 卡 H100 经 NVSwitch 时 busbw 上限 450 GB/s，algbw 上限约 257 GB/s。这一章是五步闭环的“测实际”：用对比较的数。
-
 ## 第 8 章 · Fabric Manager 与 NVLS：NVSwitch 机器多出来的两件事
 
-PCIe 直连或 NVLink 桥接的机器，驱动装好就能用 NVLink。带 NVSwitch 的 HGX、DGX 多了一个系统服务 Fabric Manager（FM），和一个可选的集合通信加速 NVLS。前者没起来，作业起不来；后者没生效，作业能跑但少了一截性能。
+不带交换芯片的 PCIe 直连或 NVLink 桥接机器，装好驱动即可使用 NVLink。带 NVSwitch 的 HGX/DGX 节点额外多了两个必须盯紧的组件：系统守护进程 **Fabric Manager（FM）**，以及硬件网内规约加速 **NVLS**。前者没就绪时作业直接报初始化失败，后者被静默关闭时作业能跑但白丢一截带宽。
 
-### Fabric Manager：先把网织好
+### Fabric Manager：服务就绪与单卡 Fabric 注册
 
-FM 和 NVSwitch 驱动配合，初始化并训练 NVSwitch 之间的 NVLink 互连[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。它以 UNIX 守护进程运行，安装包会注册 nvidia-fabricmanager 系统服务，用 `sudo systemctl start nvidia-fabricmanager` 启动[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。B200、B300 一代起，FM 包还需要额外的 NVLSM 依赖[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。
+Fabric Manager 配合 NVSwitch 驱动完成交换网络的初始化、路由配置与运行期健康管理[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。它以 `nvidia-fabricmanager` 系统服务运行（B200/B300 起安装包还附带 NVLSM 依赖）[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。若 FM 尚未完成初始化就启动 CUDA 进程，CUDA 会直接报错 `cudaErrorSystemNotReady`[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。
 
-FM 没完成初始化就启动 CUDA 程序，CUDA 初始化会报 cudaErrorSystemNotReady[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。H100 一代起，NVLink 改在 GPU 和 NVSwitch 硬件层面训练，不再依赖 FM；但每块 GPU 还要向 fabric 注册，注册失败的 GPU 会失去 NVLink 点对点能力[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。注册状态可以这样查[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)：
+从 H100 一代起，物理层 NVLink 链路改由 GPU 与 NVSwitch 硬件自主训练，但**链路训练成功并不等于 GPU 已加入 NVLink fabric**——每张 GPU 仍必须向 fabric 完成注册，注册失败的卡会直接丧失 NVLink 点对点能力[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。因此只看 `nvidia-smi nvlink -s` 全部 Active 远远不够，节点就绪探针必须同时核对 `Fabric State`：
 
 ```bash
+# 1. 核对 Fabric Manager 服务状态（切勿在有业务运行时随意重启 FM）
+sudo systemctl status nvidia-fabricmanager --no-pager
+
+# 2. 逐卡确认 Fabric 注册完成（须全部为 Completed + Success）
 nvidia-smi -q -i 0 | grep -i -A 2 Fabric
-# 注册中      Fabric State : In Progress   Status : N/A
-# 注册成功    Fabric State : Completed     Status : Success
+# 注册中    Fabric State : In Progress   Status : N/A
+# 注册成功  Fabric State : Completed     Status : Success
 ```
 
-运维上有三点要记住。第一点，FM 对驱动版本有最低要求：HGX H100 要 525 系列，HGX B200、B300 要 570 系列[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。第二点，停掉 FM 会丢失 fabric 状态，重新启动后要把 NVLink fabric 里所有 GPU 重置一遍才能恢复[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)，所以不要在有作业时随手重启这个服务。第三点，FM 提供几种高可用（降级）模式，GPU、NVSwitch 或 NVLink 连接出故障时按策略处理[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)；其中 GPU 和 NVSwitch 之间的连接故障称为 Access NVLink 故障[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。
+围绕 FM 有三条运维硬约束必须记牢[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)：
+1. **驱动与 FM 版本严格匹配**：HGX H100 最低需 R525 系列，HGX B200/B300 最低需 R570 系列，且 FM 安装包的主次版本号必须与宿主机 NVIDIA 驱动严格一致——只升级驱动忘了同步升 FM，节点重启后服务会直接起不来；
+2. **严禁在线随手重启 FM**：停止 FM 会清空当前维护的 fabric 路由与状态，重新启动后必须把整个 NVLink fabric 内的全部 GPU 重置一遍才能恢复可用，等价于打断整机所有在跑训练与推理进程；
+3. **高可用降级策略与 Access NVLink 故障**：FM 提供多档高可用降级模式，当个别 GPU、NVSwitch 芯片或 GPU 与 NVSwitch 之间的连接（文档称为 Access NVLink 故障）失效时，可按预设策略自动隔离故障域并让剩余健康卡继续工作，或整机下线报修。集群平台侧在发现 `Fabric State` 异常或 Access NVLink 降级事件时，应第一时间将该节点打污点（cordon）移出调度池，避免把 8 卡训练任务派到半残节点上拖垮整组作业。
 
 ![NVSwitch 机器：作业之前先确认 fabric 就绪](assets/13-nvlink/fig-09.svg)
 
-### NVLS：让交换芯片参与规约
+### NVLS（NVLink SHARP）：为什么会悄悄关掉
 
-第三代 NVSwitch 起，交换芯片能用组播和 SHARP 网内规约给集合通信做硬件加速[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)，加速的操作包括 all_gather、reduce_scatter 和广播原子操作[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。NVIDIA 给出的收益是吞吐最多提升 2 倍，小数据块的集合通信延迟明显下降[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
+NCCL 通过 `NVLS` 调用第三代及以上 NVSwitch 的硬件组播与 SHARP 网内规约能力（要求 NVLink 4+ 交换系统与 Hopper 及以后 GPU）[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。环境变量 `NCCL_NVLS_ENABLE` 默认取值为 `2`（自动检测，不支持时静默回退而不报错）[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
 
-NCCL 里这项功能叫 NVLS（NVLink SHARP），需要第三代 NVSwitch 系统（NVLink4）和 Hopper 及以后的 GPU[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)，由 NCCL_NVLS_ENABLE 控制，默认值 2 表示不支持时不报错[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。有一个限制：同一个 communicator 里多个 rank 共用一块 GPU 时 NVLS 不兼容，默认值 2 下会被静默关闭[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。所以 busbw 和同机型基线差一截时，除了查链路，也要查 NVLS 是否真的启用，例如打开 NCCL_DEBUG 看初始化日志。
-
-按五步闭环处理 NVSwitch 机器：
-
-- **定天花板**：每卡每方向 NVLink 带宽，以及 NVLS 能否启用。
-- **测实际**：nccl-tests 的 busbw，开关 NVLS 各测一次。
-- **定位等待**：Fabric State 是否 Completed，FM 服务是否正常，NVLS 是否生效。
-- **消除或隐藏**：修 FM 或驱动版本，注册失败的卡按文档重置，避免同卡多 rank。
-- **复测**：所有卡 Fabric State 都是 Completed 后再测。
-
-一个常见的误区是在 H100 机器上看到 `nvidia-smi nvlink -s` 链路正常，就认为 NVLink 一定能用。现象是作业报 P2P 不可用或退回 PCIe。原因是 H100 一代起链路训练和 fabric 注册是两件事，链路训练成功不代表 GPU 已注册。改法是把 Fabric State 检查加进节点就绪检查，FM 服务异常的节点不接作业。
-
-> 🔑 **本章要点**：NVSwitch 机器多一个 Fabric Manager：没初始化完就起作业会报 cudaErrorSystemNotReady；H100 起还要看每卡 Fabric State 是否 Completed；停 FM 后要重置全部 GPU。NVLS 让交换芯片做组播和规约，官方口径最多 2 倍吞吐，同卡多 rank 时会被静默关闭。这一章是五步闭环的“定位等待”：先确认 fabric 就绪，再谈带宽。
+最容易踩的一个暗坑是：**同一个 communicator 里如果有多个 rank 共用同一块 GPU，NVLS 会不兼容并在默认值 `2` 下被静默关闭**[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。一旦发现 H100/B200 节点上的大消息或中小消息集合通信性能比同机型基线低了一大截，除排查物理链路外，务必打开 `NCCL_DEBUG=INFO` 检查日志中是否启用了 NVLS，并确认是否存在同卡多 rank 部署。
 
 ## 第 9 章 · NVLink 域的边界：8 卡、72 卡和 256 卡
 
-NVLink 域是能用 NVLink 直接互访的一组 GPU。域内走 NVLink，域外走网卡和网络。域有多大，决定了张量并行这类高频通信能铺多宽。本章只讲边界在哪里，跨机网络留给后面几篇。
+NVLink 域是指彼此之间能够直接通过 NVLink 寻址和高速互访的 GPU 集合。域内走数百至上千 GB/s 的 NVLink，跨域则要落回挂在 PCIe 上的网卡网络。域的规模直接决定了张量并行、专家并行这类高频通信维度能铺多宽。
 
-### 三种规模
+### 三种公开架构规模
 
-HGX、DGX H100 是 8 卡一个域，每卡 900 GB/s，交换聚合带宽 7.2 TB/s[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)。Hopper 一代还推出了 NVLink Switch System：用第二级 NVLink 交换机，把最多 32 个节点、256 块 GPU 以 2:1 收敛的胖树连起来[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)，all-to-all 带宽 57.6 TB/s[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。Blackwell 一代的 NVL72 把 72 块 GPU 放进一个域，NVLink 5 的交换聚合带宽是 130 TB/s[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)；GB300 NVL72 同样是 72 块 Blackwell Ultra GPU 和 36 块 Grace CPU，NVLink 带宽 130 TB/s[[12]](https://www.nvidia.com/en-us/data-center/gb300-nvl72/)。NVLink 6 的 NVL72 是 216 TB/s，属于初步规格[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)。
+汇总 NVIDIA 产品页、Hopper 技术博客与 GB300 NVL72 规格书中的三档 NVLink 域规模[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)[[12]](https://www.nvidia.com/en-us/data-center/gb300-nvl72/)：
 
-| 系统 | 域内 GPU 数 | 每卡 NVLink（双向） | 域的聚合带宽 |
+| 系统形态 | 域内 GPU 数 | 每卡 NVLink（双向） | 域聚合带宽（厂商峰值口径） |
 |---|---|---|---|
 | HGX / DGX H100 | 8 | 900 GB/s | 7.2 TB/s |
-| H100 + NVLink Switch System | 最多 256 | 900 GB/s | 57.6 TB/s（all-to-all） |
-| NVLink 5 NVL72（如 GB300 NVL72） | 72 | 1,800 GB/s | 130 TB/s |
-| NVLink 6 NVL72（初步） | 72 | 3,000 GB/s | 216 TB/s |
+| H100 + NVLink Switch System | 最多 256（32 节点，2:1 收敛胖树） | 900 GB/s | 57.6 TB/s（all-to-all） |
+| NVLink 5 NVL72（如 GB200 / GB300 NVL72） | 72（配 36 颗 Grace CPU） | 1,800 GB/s | 130 TB/s |
+| NVLink 6 NVL72（初步规格） | 72 | 3,000 GB/s | 216 TB/s |
 
-表中数字来自 NVIDIA 产品页和 Hopper 架构博客[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)，都是厂商口径的峰值。
+使用聚合数字时要格外清醒：NVL72 的 130 TB/s 是整柜 72 张卡双向带宽的加总（$`72 \times 1800\;\text{GB/s} \approx 129.6\;\text{TB/s}`$），不是单张 GPU 能拿到的通信带宽。估算单卡通信时间永远用“每卡每方向”数字（Blackwell 为 900 GB/s），聚合带宽只用于横向对比系统总交换能力。
 
 ![NVLink 域：8 卡、72 卡、最多 256 卡](assets/13-nvlink/fig-10.svg)
 
-### 边界对作业意味着什么
+### 域边界怎样约束并行切分
 
-域内和域外的带宽差得很远。8 卡 H100 每卡每方向 450 GB/s，而一条 PCIe Gen5 x16 每方向约 63 GB/s[[1]](https://en.wikipedia.org/wiki/PCI_Express)，跨机网卡通常也挂在 PCIe 上。所以排布并行策略时，通信最频繁的维度（例如张量并行）放在一个 NVLink 域内，跨域的维度用通信量小或能和计算重叠的方式。8 卡机上张量并行通常不超过 8，NVL72 上这个上限变大，这是机柜级 NVLink 域的主要用处。具体的并行切分在 [GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md) 讲，机柜级系统在 [GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md) 讲。
+域内与域外的带宽落差接近一个数量级：8 卡 H100 单卡每方向 NVLink 带宽达 450 GB/s，而 PCIe Gen5 x16 只有约 63 GB/s[[1]](https://en.wikipedia.org/wiki/PCI_Express)，单张 400 Gb/s InfiniBand 网卡有效带宽更是只有约 50 GB/s。拿大语言模型训练里的张量并行（TP）算一笔账就很直观：每一层 Transformer 的前向和反向都要各做两次紧耦合的 all-reduce / reduce-scatter + all-gather，计算几乎无法完全遮盖这段同步通信。把 TP=8 关在一台 8 卡 HGX H100 的 NVLink 域内，每张卡享受 450 GB/s 每方向全互联；一旦强行跨两台 8 卡机器做 TP=16，跨机那一跳立刻掉到网卡带宽量级，通信耗时暴涨近一个数量级，整条流水线随之被跨机同步拖死。
 
-一个常见的误区是把 NVL72 的 130 TB/s 当成每块 GPU 能拿到的带宽。现象是按 130 TB/s 估算单卡通信时间，结果比实测快很多。原因是 130 TB/s 是 72 块卡的聚合数，每卡是 1,800 GB/s 双向。改法是估算时一律用每卡每方向的数，聚合数只用来比较系统规模。
+因此设计分布式并行拓扑的铁律非常清晰：**通信频率最高、最难与计算重叠的维度（主要是张量并行 TP，以及 MoE 模型高频全互联的专家并行 EP）必须优先关在一个 NVLink 域内**；跨出 NVLink 域的维度则留给通信粒度大、可与反向计算异步重叠的数据并行（DP/ZeRO）或仅在阶段边界做点对点传递的流水线并行（PP）。这也正是传统 8 卡节点上 TP 通常止步于 8，而机柜级 NVL72 把单域从 8 卡扩到 72 卡、把 TP 和大规模 EP 完整装进同一张 NVLink 交换网的根本驱动力（并行切分详见 [GPU-21](./21-train-parallel.md)，机柜级 NVL72 硬件与调优详见 [GPU-27](./27-nvl72.md)）。
 
-> 🔑 **本章要点**：NVLink 域决定了高频通信能铺多宽：H100 机内 8 卡、NVLink Switch System 最多 256 卡、NVL72 是 72 卡。域的聚合带宽用来比规模，估算通信时间用每卡每方向带宽。这一章是五步闭环的“定天花板”：先知道域的边界在哪。
+## 第 10 章 · 上线前核对清单、代码练习与自测
 
-## 第 10 章 · 上线前核对清单与自测
-
-前九章沿五步闭环处理卡等卡的问题：第 1 章说明多卡作业为什么会卡在数据交换上，第 2、3 章给出 NVLink 和 NVSwitch 的带宽上限，第 4、5 章读拓扑、查 PCIe 回退，第 6、7 章测带宽并判读 busbw，第 8 章确认 fabric 就绪，第 9 章划出 NVLink 域的边界。本章把它们压成一张核对清单，再配上代码练习和自测题。
-
-### 📌 核对清单
+### 核对清单
 
 | 检查项 | 怎样查 | 通过的标志 |
 |---|---|---|
-| 带宽口径统一 | 厂商双向数除以 2 得到每卡每方向（第 2 章） | 估算和验收都用每方向的数 |
-| 拓扑符合机型 | `nvidia-smi topo -m` 对照机型说明（第 4 章） | GPU 两两之间都是 NV#，没有 SYS、PHB |
-| 链路全部在线 | `nvidia-smi nvlink -s`（第 4 章） | 每卡链路数和速率与机型一致 |
-| NCCL 没有退回 PCIe | NCCL_DEBUG 日志；检查 NCCL_P2P_DISABLE、NCCL_P2P_LEVEL（第 5 章） | 卡间走 P2P/NVLink，没有残留的禁用变量 |
-| 卡对带宽均匀 | `nvbandwidth -p device_to_device`（第 6 章） | 矩阵里同类卡对的带宽接近 |
-| 集合通信达标 | nccl-tests 大消息 busbw（第 7 章） | 接近同机型基线；8 卡 H100 上限 450 GB/s |
-| fabric 就绪 | `systemctl status nvidia-fabricmanager`；Fabric State（第 8 章） | 服务正常，每卡 Completed / Success |
-| NVLS 生效 | NCCL_DEBUG 日志；同卡不跑多 rank（第 8 章） | Hopper 及以后的 NVSwitch 机器上启用 |
-| 并行维度不跨域 | 张量并行规模对照 NVLink 域大小（第 9 章） | 高频通信留在域内 |
+| 带宽口径统一 | 厂商双向数除以 2 得每卡每方向（第 2 章） | 预算、脚本与验收报表一律标明每方向口径 |
+| 拓扑符合机型 | `nvidia-smi topo -m` 对照机型基线（第 4 章） | NVSwitch 节点 GPU 间全为 `NV#`，无 `SYS`/`PHB` |
+| 链路全部在线 | `nvidia-smi nvlink -s`（第 4 章） | 每卡在线链路数与单链路速率完整无降级 |
+| NCCL 未被变量强制回退 | 检查进程环境及 `NCCL_DEBUG=INFO` 日志（第 5 章） | 无残留 `NCCL_P2P_DISABLE` / `NCCL_P2P_LEVEL=LOC` |
+| 点对点卡对均匀 | `nvbandwidth -p device_to_device`（第 6 章） | 同类卡对的 CE/SM 带宽高度一致，无拖尾卡 |
+| 集合通信大消息达标 | `all_reduce_perf` >= 256 MiB 档位 `busbw`（第 7 章） | 贴近同机型实测基线（H100 理论天花板 450 GB/s） |
+| Fabric Manager 与单卡注册就绪 | `systemctl status nvidia-fabricmanager` + `nvidia-smi -q \| grep -A2 Fabric`（第 8 章） | 服务运行正常，8 张卡全部 `Completed` / `Success` |
+| NVLS 正常启用 | `NCCL_DEBUG=INFO` 日志；排查同卡多 rank（第 8 章） | Hopper/Blackwell NVSwitch 节点日志确认 NVLS 开启 |
+| 高频并行维度留在域内 | 核对 TP/EP 规模与机器 NVLink 域大小（第 9 章） | 8 卡机 TP <= 8，不把高频同步拉到域外网卡 |
 
 ### 代码练习
 
-zero-to-gpu/13-nvlink/ 下有 sim_nvlink.py、sim_nccl_check.py 和 test_nvlink.py，只需 Python 标准库。README 要求的 Python 版本比系统自带的 3.9.6 高，主编在 3.9.6 上也能跑通，11 条测试全部通过。代码有几处和本篇核实过的资料不一致，适合当作找错练习：
+进入 [`../13-nvlink/`](../13-nvlink/)，以下练习只需 Python 3.9+ 标准库即可直接运行：
 
-- `python3 sim_nvlink.py specs`：NVLink 6 一行写成每方向 1800、双向 3600 GB/s。NVIDIA 产品页给的是每卡 3,000 GB/s[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)，按双向口径每方向 1,500 GB/s，而且是初步规格。前五行的口径和第 2 章一致。
-- `python3 sim_nvlink.py ring --gen nvlink4 --n 8`：不计延迟时 8 卡 algbw 257.1、busbw 450 GB/s，和第 7 章按 nccl-tests 公式推出的上限一致[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。加上 `--slowest pcie5 --alpha-us 5 --msg 1e8` 后，8 卡 busbw 降到 61.5 GB/s，可以用来体会一跳 PCIe 拖慢整个环。
-- `python3 sim_nvlink.py topo-parse topo_sample_8gpu_hybrid.txt`：样例矩阵用数字 1 和 10 表示距离，解析出 24/56 对是 NVLink。真实的 `nvidia-smi topo -m` 输出是 NV#、PIX、SYS 这类符号[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)，这个解析器不能直接用于真机输出。
-- `python3 sim_nccl_check.py parse nccl_test_h100_8gpu_good.log`：两份日志是合成的，格式也做了简化，和真实 nccl-tests 的列不同；85.1% PASS、11.6% FAIL 这类结论只说明判定逻辑，不是测量值。PASS、WARN 的阈值是仓库自定的。
+1. **核对各代 NVLink 双向与每方向口径**：运行 `python3 sim_nvlink.py specs`，核对 NVLink 3/4/5/6 的每卡每方向上限（300 / 450 / 900 / 1500 GB/s，其中 NVLink 6 与 `common/specs.py` 同步并标注为初步规格）。
+2. **模拟一跳 PCIe 对 8 卡环形 All-Reduce 的拖累**：先运行 `python3 sim_nvlink.py ring --gen nvlink4 --n 8` 核对 8 卡 `algbw = 257.1 GB/s`、`busbw = 450.0 GB/s`；再加 `--slowest pcie5 --alpha-us 5 --msg 1e8` 观察 `busbw` 如何断崖跌至 61.5 GB/s，并改变 `--msg`（如 `1e6` vs `1e9`）感受小消息延迟主导与大消息带宽主导的分界。
+3. **解析真实 `topo -m` 符号矩阵并判定混合拓扑风险**：依次运行 `python3 sim_nvlink.py topo-parse topo_sample_8gpu_nvswitch.txt` 与 `python3 sim_nvlink.py topo-parse topo_sample_8gpu_hybrid.txt`，对比全 `NV18`（56/56）与混合 `NV18 + SYS`（24/56）的拓扑诊断结果。
+4. **用真实列格式日志演练 `nccl-tests` 自动验收并跑通单测**：运行 `python3 sim_nccl_check.py threshold`，再分别解析 `nccl_test_h100_8gpu_good.log` 与 `nccl_test_h100_8gpu_pcie_hybrid.log` 两份合成样例，观察小消息与大消息（>= 256 MiB）的不同判读逻辑；最后执行 `python3 test_nvlink.py` 确认全部 9 条单元测试通过。
 
 ### 自测题
 
-1. NVIDIA 说 H100 的 NVLink 是 900 GB/s。做通信时间估算时该用多少？为什么？
-2. 8 卡 H100 跑 all-reduce，nccl-tests 报 algbw 218.8 GB/s、busbw 382.8 GB/s。和硬件比该用哪个数？达到上限的多少？
-3. `nvidia-smi topo -m` 里两块卡之间是 SYS，这对 NCCL 意味着什么？NCCL_P2P_LEVEL 设成什么值会让它们不走 P2P？
-4. 一台 HGX H100 刚开机，作业立刻报 cudaErrorSystemNotReady。最可能是什么没就绪？怎样确认？
-5. 为什么停掉 nvidia-fabricmanager 是一件代价很大的事？
-6. NVL72 的 130 TB/s 和每卡 1,800 GB/s 是什么关系？估算张量并行的通信时间时该用哪个？
+**1. NVIDIA 标称 H100 的 NVLink 为 900 GB/s。做通信时间估算和对标 `busbw` 时该用多少？为什么？**
+
+答：用 **450 GB/s**。900 GB/s 是 18 条 NVLink 4 链路两个方向加起来的双向合计（每条双向 50 GB/s），每方向只有一半即 450 GB/s[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。环形 all-reduce 中每张卡同时发和收，单方向带宽才是瓶颈上限。
+
+**2. 8 卡 H100 跑 all-reduce，`nccl-tests` 报 `algbw = 218.8 GB/s`、`busbw = 382.8 GB/s`。和硬件天花板比该用哪个数？达到上限的多少？**
+
+答：用 **`busbw`（382.8 GB/s）** 和每方向天花板 450 GB/s 比较，约达到理论上限的 $`382.8 / 450 \approx 85.1\%`$[[8]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)。`algbw` 受因子 $`2(n-1)/n = 1.75`$ 影响，8 卡上限只有约 257.1 GB/s，只用来估算单次集合通信耗时。
+
+**3. `nvidia-smi topo -m` 里两块卡之间是 `SYS`，这对 NCCL 意味着什么？`NCCL_P2P_LEVEL` 设成什么值会让它们不走 P2P？**
+
+答：`SYS` 表示两卡之间的流量必须走 PCIe 并跨越 CPU NUMA 互连（QPI/UPI/xGMI）[[6]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。只要 `NCCL_P2P_LEVEL` 设在比 `SYS` 更近的级别（`LOC`、`NVL`、`PIX`、`PXB`、`PHB` 中任意一个），NCCL 就不会在这两卡间走 P2P，而改经主机内存中转[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
+
+**4. 一台 HGX H100 刚开机，作业立刻报 `cudaErrorSystemNotReady`。最可能是什么没就绪？怎样确认？**
+
+答：最可能是 Fabric Manager 未启动或尚未完成 fabric 初始化与单卡注册[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。用 `systemctl status nvidia-fabricmanager` 检查服务状态，并逐卡执行 `nvidia-smi -q -i <id> | grep -i -A 2 Fabric` 确认全部处于 `Fabric State : Completed` 且 `Status : Success`。
+
+**5. 为什么在线停掉 `nvidia-fabricmanager` 是一件代价很大的事？**
+
+答：停止 FM 会丢失当前维护的 fabric 状态，重新拉起后必须把整个 NVLink fabric 里的所有 GPU 全部重置一遍才能恢复可用[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)，等同于打断整机全部在跑作业。
+
+**6. NVL72 的 130 TB/s 和每卡 1,800 GB/s 是什么关系？估算张量并行的通信时间时该用哪个？**
+
+答：130 TB/s 是整柜 72 张 Blackwell GPU 双向 NVLink 带宽的聚合总和（$`72 \times 1.8\;\text{TB/s} \approx 129.6\;\text{TB/s}`$）[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)。估算单卡张量并行通信时间时必须用每卡每方向带宽 **900 GB/s**（即 1,800 GB/s 除以 2），聚合带宽只用于衡量整柜交换规模。
 
 ### 下一步
 
-到这里，单卡、显存、多卡互连的上限都有了。下一个问题是实际跑起来时时间花在哪里：怎样用 Nsight Systems 这类工具看清一次训练或推理的时间线，交给 GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）。
+到这里，单卡、显存、多卡互连的天花板与验收路径都已建立。下一个问题是作业实际跑起来时，时间究竟花在了算力、访存、主机搬运、通信还是空等上：怎样用 Nsight Systems、Nsight Compute 和 PyTorch Profiler 看清真实时间线，交给 GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）。
 
 ## 参考文献
 

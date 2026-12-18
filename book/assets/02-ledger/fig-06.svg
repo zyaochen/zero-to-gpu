@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 568" width="1200" height="568">
+<rect x="0" y="0" width="1200" height="568" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">Decode 线性层强度随批大小爬升：4-bit 比 BF16 早 4 倍过拐点</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">H100 SXM（d=4096, f=14336，理论拐点 295 FLOP/B）；权重只读一遍，token 数越多复用越高</text>
+<text x="40" y="140" font-size="12" fill="#646A73">算术强度（FLOP/B）</text>
+<line x1="90.6" y1="452" x2="909.1" y2="452" stroke="#C9CDD4" stroke-width="1"/>
+<text x="80.6" y="456" font-size="12" fill="#646A73" text-anchor="end">0</text>
+<line x1="90.6" y1="377" x2="909.1" y2="377" stroke="#EFF0F1" stroke-width="1"/>
+<text x="80.6" y="381" font-size="12" fill="#646A73" text-anchor="end">500</text>
+<line x1="90.6" y1="302" x2="909.1" y2="302" stroke="#EFF0F1" stroke-width="1"/>
+<text x="80.6" y="306" font-size="12" fill="#646A73" text-anchor="end">1,000</text>
+<line x1="90.6" y1="227" x2="909.1" y2="227" stroke="#EFF0F1" stroke-width="1"/>
+<text x="80.6" y="231" font-size="12" fill="#646A73" text-anchor="end">1,500</text>
+<line x1="90.6" y1="152" x2="909.1" y2="152" stroke="#EFF0F1" stroke-width="1"/>
+<text x="80.6" y="156" font-size="12" fill="#646A73" text-anchor="end">2,000</text>
+<text x="90.6" y="474" font-size="12" fill="#646A73" text-anchor="middle">1</text>
+<text x="207.6" y="474" font-size="12" fill="#646A73" text-anchor="middle">8</text>
+<text x="324.5" y="474" font-size="12" fill="#646A73" text-anchor="middle">32</text>
+<text x="441.4" y="474" font-size="12" fill="#646A73" text-anchor="middle">64</text>
+<text x="558.4" y="474" font-size="12" fill="#646A73" text-anchor="middle">128</text>
+<text x="675.3" y="474" font-size="12" fill="#646A73" text-anchor="middle">256</text>
+<text x="792.2" y="474" font-size="12" fill="#646A73" text-anchor="middle">512</text>
+<text x="909.1" y="474" font-size="12" fill="#646A73" text-anchor="middle">1024</text>
+<text x="499.9" y="498" font-size="12" fill="#646A73" text-anchor="middle">Decode 批大小（tokens）</text>
+<polyline points="90.6,451.4 207.6,447.2 324.5,433.5 441.4,416.4 558.4,385.8 675.3,335.8 792.2,265 909.1,183.2" fill="none" stroke="#34C724" stroke-width="2.5"/>
+<circle cx="90.6" cy="451.4" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="98.6" y="441.4" font-size="12" fill="#2EA121" font-weight="bold">4</text>
+<circle cx="207.6" cy="447.2" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="207.6" y="435.2" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">31.7</text>
+<circle cx="324.5" cy="433.5" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="324.5" y="421.5" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">123.1</text>
+<circle cx="441.4" cy="416.4" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="433.4" y="436.4" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="end">237</text>
+<circle cx="558.4" cy="385.8" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="550.4" y="375.8" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="end">441.1</text>
+<circle cx="675.3" cy="335.8" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="683.3" y="355.8" font-size="12" fill="#2EA121" font-weight="bold">774.9</text>
+<circle cx="792.2" cy="265" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="800.2" y="285" font-size="12" fill="#2EA121" font-weight="bold">1246.6</text>
+<circle cx="909.1" cy="183.2" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<polyline points="90.6,451.9 207.6,450.8 324.5,447.2 441.4,442.6 558.4,433.5 675.3,416.4 792.2,385.8 909.1,335.8" fill="none" stroke="#3370FF" stroke-width="2.5"/>
+<circle cx="90.6" cy="451.9" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<circle cx="207.6" cy="450.8" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<circle cx="324.5" cy="447.2" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<circle cx="441.4" cy="442.6" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="449.4" y="432.6" font-size="12" fill="#245BDB" font-weight="bold">62.7</text>
+<circle cx="558.4" cy="433.5" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="558.4" y="421.5" font-size="12" fill="#245BDB" font-weight="bold" text-anchor="middle">123.1</text>
+<circle cx="675.3" cy="416.4" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="675.3" y="438.4" font-size="12" fill="#245BDB" font-weight="bold" text-anchor="middle">237</text>
+<circle cx="792.2" cy="385.8" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="784.2" y="375.8" font-size="12" fill="#245BDB" font-weight="bold" text-anchor="end">441.1</text>
+<circle cx="909.1" cy="335.8" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<polyline points="90.6,407.8 207.6,407.8 324.5,407.8 441.4,407.8 558.4,407.8 675.3,407.8 792.2,407.8 909.1,407.8" fill="none" stroke="#F54A45" stroke-width="2.5"/>
+<circle cx="90.6" cy="407.8" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<circle cx="207.6" cy="407.8" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<circle cx="324.5" cy="407.8" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<circle cx="441.4" cy="407.8" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<circle cx="558.4" cy="407.8" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<circle cx="675.3" cy="407.8" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<circle cx="792.2" cy="407.8" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<circle cx="909.1" cy="407.8" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="921.1" y="184.2" font-size="13" fill="#2EA121" font-weight="bold">4-bit 权重（0.5 B）</text>
+<text x="921.1" y="200.2" font-size="12" fill="#2EA121">1,792</text>
+<text x="921.1" y="336.8" font-size="13" fill="#245BDB" font-weight="bold">BF16 权重（2 B）</text>
+<text x="921.1" y="352.8" font-size="12" fill="#245BDB">774.9</text>
+<text x="921.1" y="412.2" font-size="13" fill="#D83931" font-weight="bold">H100 BF16 拐点（295）</text>
+<text x="40" y="544" font-size="12" fill="#646A73" data-role="source">来源：Pope et al. (2023) Efficiently Scaling Transformer Inference；sim_roofline.py decode</text>
+</svg>

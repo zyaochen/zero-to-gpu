@@ -1,207 +1,231 @@
-"""在线 softmax 精度与分块切割：给定块大小和精度要求，推算注意力分块方案（CPU）。
+"""在线 softmax 精度、MUFU 指数开销、SRAM 分块与 IO 下界分析（CPU）。对应 GPU-08 第 2、6-8 章。
 
-对应 GPU-08 第 2 章：在线 softmax 是分块融合注意力的基石。
-
-核心算法（Milakov & Gimelshein 2019；Dao et al. 改进）：
-  设第 i 块的行最大为 m_i，行和为 l_i。一行 softmax：
-    exp(x_j) / (sum_k exp(x_k)) = exp(x_j - m_global) / l_global
-  不知道 m_global 时逐块计算：
-    m_new = max(m_old, m_i)
-    l_new = exp(m_old - m_new) * l_old + sum_j exp(S_ij - m_new)
-    O_new = exp(m_old - m_new) * O_old + exp(S - m_new) @ V_i
-
-  精度：数值稳定的两阶段归一化（online softmax），结果与一次性 softmax 相同。
-  但受硬件舍入限制：fp32 精度下误差 < 2e-7；fp16 下 < 1e-3。
+核心硬件与算法口径：
+  1. 在线 softmax（Milakov & Gimelshein 2019；Dao et al. 2022）：
+       - 对每条 Q 行，需对全部 N 个分数做 exp(S_ij - m) -> 共 N² × num_heads 次主 exp
+       - 另加每跨一个 KV 块做一次重缩放 exp(m_old - m_new) -> 共 N × (num_blocks - 1) × num_heads 次
+  2. MUFU（Special Function Unit）吞吐（NVIDIA Hopper / Blackwell 架构）：
+       - H100 SXM：132 SM × 16 exp/cycle/SM × 1.83 GHz ≈ 3,865 GExp/s
+       - B200：148 SM × 16 exp/cycle/SM × 1.85 GHz ≈ 4,381 GExp/s（Tensor Core 翻倍至 8192 ops/cycle/SM，MUFU 仍为 16 -> 512:1）
+       - 对 N=8192, d=128, 32 heads, B=256，H100 MUFU 纯 exp 耗时约 558 μs（占 1.11 ms 矩阵乘下限的 ~50%），
+         这正是 FA3 / FA4 必须把 softmax 与 GEMM 异步重叠、并在 FA4 中用多项式逼近替代部分 MUFU exp 的物理根因。
+  3. 片上共享内存（SMEM opt-in 上限）：
+       - H100 SXM (CC 9.0)：227 KiB/block（228 KiB/SM）；A100 SXM (CC 8.0)：163 KiB/block（164 KiB/SM）
+  4. IO 下界：
+       - 绝对输入输出下限（读 Q/K/V 各一遍 + 写 O 一遍）= 4 × N × d × dtype_bytes × num_heads
+       - FA1 定理 1 渐近下界 = Θ(N² d² / M)（当 M < N×d 时无法一次装下全部 K/V）
 
 子命令：
-  scaling    给定块大小和精度需求，计算重缩放因子（exp 计算量预估）
-  blocks     推荐的块分割方案（以 SRAM 容量和 exp 吞吐平衡）
-  io-lower   FlashAttention IO 下界分析
+  scaling    在线 softmax 重缩放次数与 MUFU exp 真实耗时分析
+  blocks     目标 GPU 真实 SMEM 容量下的最大块大小与各块大小权衡
+  io-lower   绝对 4Nd 下限、FA1 Θ(N²d²/M) 分块流量与标准三段式对比
 
 用法：
-  python3 sim_online_softmax.py scaling --seq-len 8192 --head-dim 128 --block-size 256
-  python3 sim_online_softmax.py blocks --seq-len 8192 --head-dim 128 --sram-kb 96 --gpu h100-sxm
-  python3 sim_online_softmax.py io-lower --seq-len 8192 --head-dim 128 --gpu h100-sxm
+  python3 sim_online_softmax.py scaling --seq-len 8192 --head-dim 128 --num-heads 32 --block-size 256 --gpu h100-sxm
+  python3 sim_online_softmax.py blocks --seq-len 8192 --head-dim 128 --num-heads 32 --gpu h100-sxm
+  python3 sim_online_softmax.py io-lower --seq-len 8192 --head-dim 128 --num-heads 32 --gpu h100-sxm
 """
 import argparse
+import math
 import os
 import sys
-import math
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from specs import get  # noqa: E402
+from sim_attn import blocked_attn_hbm, naive_attn_hbm  # noqa: E402
+
+# 各 GPU 片上 SMEM opt-in 上限（KiB）与 MUFU 规格（16 exp/cycle/SM，boost clock GHz）
+# 来源：NVIDIA H100/A100 白皮书 & FlashAttention-4 论文 (arXiv:2603.05451)
+GPU_MUFU_SPECS = {
+    'a100-sxm': {'smem_kb': 163, 'sm': 108, 'clock_ghz': 1.41, 'mufu_exp_per_sm_cycle': 16},
+    'h100-sxm': {'smem_kb': 227, 'sm': 132, 'clock_ghz': 1.83, 'mufu_exp_per_sm_cycle': 16},
+    'h800':     {'smem_kb': 227, 'sm': 132, 'clock_ghz': 1.83, 'mufu_exp_per_sm_cycle': 16},
+    'b200':     {'smem_kb': 227, 'sm': 148, 'clock_ghz': 1.85, 'mufu_exp_per_sm_cycle': 16},
+    'gb200':    {'smem_kb': 227, 'sm': 148, 'clock_ghz': 1.85, 'mufu_exp_per_sm_cycle': 16},
+}
 
 
-def online_softmax_stats(seq_len: int, head_dim: int, block_size: int) -> dict:
-    """给定块大小，分析在线 softmax 的重缩放成本。
+def get_mufu_spec(gpu_name: str) -> dict:
+    """获取指定 GPU 的 SMEM opt-in 上限与 MUFU 指数吞吐参数。"""
+    key = gpu_name.lower()
+    if key in GPU_MUFU_SPECS:
+        return dict(GPU_MUFU_SPECS[key])
+    gpu = get(gpu_name)
+    sm = gpu.sm if gpu.sm > 0 else 132
+    smem_kb = 163 if gpu.arch == 'Ampere' else 227
+    clock_ghz = 1.41 if gpu.arch == 'Ampere' else 1.83
+    return {'smem_kb': smem_kb, 'sm': sm, 'clock_ghz': clock_ghz, 'mufu_exp_per_sm_cycle': 16}
 
-    输入：
-      seq_len：序列长度（每个 token 一行）
-      head_dim：向量维度 d（softmax 后还需 @ V）
-      block_size：每个块的 tokens 数（对应 K/V 的行数）
 
-    输出：
-      num_blocks：总块数（以序列长度分块）
-      rescales_per_token：每个 token 经历的重缩放次数（决定 exp 计算量）
-      output_elements：softmax 输出元素数（N×d）
-      m_updates：行最大更新次数（每块一次）
-    """
-    num_blocks = (seq_len + block_size - 1) // block_size
-
-    # 每个 Q token（行）需要遍历所有 KV 块，重缩放 (num_blocks - 1) 次
-    # 首个块初始化 m、l，后续块每块都需要一次 exp(m_old - m_new)
+def online_softmax_stats(seq_len: int, head_dim: int, block_size: int, num_heads: int = 32) -> dict:
+    """分析在线 softmax 的块数、重缩放次数与总 exp 计算量。"""
+    num_blocks = math.ceil(seq_len / block_size)
     rescales_per_token = max(0, num_blocks - 1)
-    total_rescales = seq_len * rescales_per_token
-
-    output_elements = seq_len * head_dim
-
-    # 行最大更新：每个块都可能改变 m
-    m_updates = seq_len * num_blocks
+    rescale_exps_per_head = seq_len * rescales_per_token
+    softmax_exps_per_head = seq_len * seq_len  # N×N 分数矩阵每个元素做一次 exp(S_ij - m)
+    total_exps = (softmax_exps_per_head + rescale_exps_per_head) * num_heads
 
     return {
-        'num_blocks': num_blocks,
         'seq_len': seq_len,
         'head_dim': head_dim,
+        'num_heads': num_heads,
         'block_size': block_size,
+        'num_blocks': num_blocks,
         'rescales_per_token': rescales_per_token,
-        'total_rescales': total_rescales,
-        'output_elements': output_elements,
-        'm_updates': m_updates,
+        'total_rescales': rescale_exps_per_head * num_heads,
+        'softmax_exps': softmax_exps_per_head * num_heads,
+        'total_exps': total_exps,
+        'output_elements': seq_len * head_dim * num_heads,
+        'm_updates': seq_len * num_blocks * num_heads,
     }
 
 
-def exp_cost_estimate(seq_len: int, num_blocks: int, exp_tflops: float = 16.0) -> float:
-    """exp 计算的时间预估（H100 上 MUFU，每 SM 每时钟 16 次）。
+def exp_cost_estimate(
+    seq_len: int,
+    num_blocks: int,
+    num_heads: int = 32,
+    gpu_name: str = 'h100-sxm',
+) -> float:
+    """基于 GPU 真实 SM 数、时钟与 16 exp/cycle/SM 计算 MUFU 执行全部 exp 的理论耗时下限（微秒）。
 
-    H100 MUFU（Multi-Function Unit）峰值：每 SM 16 exp/time。
-    132 SM，3.67 GHz 时钟：峰值约 16 × 132 × 3.67 / 1e9 ≈ 79.7 GigaExp/s。
-
-    简化：exp 计算量（元素数）/ 吞吐 = 时间。
+    全注意力总 exp 次数 = (N² + N × (num_blocks - 1)) × num_heads。
+    H100 SXM 峰值 MUFU 吞吐 = 132 × 16 × 1.83 GHz = 3,864.96 GExp/s。
     """
-    # 在线 softmax：每个 token 需要 (num_blocks - 1) 次 exp（重缩放），每次标量 exp
-    # 加上 softmax 本体：exp(S - m) 共 N×block_size 次，sum 和 normalize 每个 token 一次
-    rescale_exps = seq_len * max(0, num_blocks - 1)
-    softmax_exps = seq_len * num_blocks  # 每块内的 exp(S_ij - m)，共 N 行
-    total_exps = rescale_exps + softmax_exps
-
-    # 按 exp/ns 换算时间（粗糙）
-    time_us = total_exps / (exp_tflops * 1e9) * 1e6
+    spec = get_mufu_spec(gpu_name)
+    mufu_gexp_per_s = spec['sm'] * spec['mufu_exp_per_sm_cycle'] * spec['clock_ghz']
+    total_exps = (seq_len * seq_len + seq_len * max(0, num_blocks - 1)) * num_heads
+    time_us = total_exps / (mufu_gexp_per_s * 1e9) * 1e6
     return time_us
 
 
-def cmd_scaling(args):
-    """分析重缩放成本。"""
-    stats = online_softmax_stats(args.seq_len, args.head_dim, args.block_size)
-    print(f"\n在线 softmax 重缩放分析")
-    print(f"  参数：N={stats['seq_len']}, d={stats['head_dim']}, block_size={stats['block_size']}")
-    print(f"  块数：{stats['num_blocks']}")
-    print(f"  每 token 重缩放次数：{stats['rescales_per_token']}")
-    print(f"  总重缩放操作数：{stats['total_rescales']}")
-    print(f"  行最大（m）更新：{stats['m_updates']}")
-    print(f"  输出元素数（N×d）：{stats['output_elements']}")
+def max_block_size_for_sram(sram_kb: int, head_dim: int, dtype_bytes: int = 2) -> int:
+    """求解单块 Q, K, V, O (各 B×d) + S (B×B) 装入 sram_kb KiB 共享内存的最大块大小 B。"""
+    sram_elems = (sram_kb * 1024) // dtype_bytes
+    # B² + 4 d B <= sram_elems
+    b = 4 * head_dim
+    disc = b * b + 4 * sram_elems
+    return int((-b + math.sqrt(disc)) / 2)
 
-    # exp 开销估计
-    exp_us = exp_cost_estimate(stats['seq_len'], stats['num_blocks'], exp_tflops=16)
-    print(f"\n  exp 计算成本（H100 MUFU, 16 exp/cycle）：{exp_us:.1f} μs")
-    print(f"  占总注意力时间比例（估计 ~5ms）：{100 * exp_us / 5000:.1f}%")
+
+def io_lower_analysis(
+    seq_len: int,
+    head_dim: int,
+    num_heads: int = 32,
+    gpu_name: str = 'h100-sxm',
+    sram_kb: int = None,
+    block_size: int = 256,
+    dtype_bytes: int = 2,
+) -> dict:
+    """对比标准三段式、FA2 分块流量、4Nd 绝对下限与 FA1 定理 1 Θ(N²d²/M) 项。"""
+    gpu = get(gpu_name)
+    spec = get_mufu_spec(gpu_name)
+    if sram_kb is None:
+        sram_kb = spec['smem_kb']
+
+    sram_bytes = sram_kb * 1024
+    m_elems = sram_bytes // dtype_bytes  # SRAM 可容纳 BF16 元素数
+
+    naive = naive_attn_hbm(seq_len, head_dim, num_heads, dtype_bytes)
+    blocked = blocked_attn_hbm(seq_len, head_dim, num_heads, block_size, dtype_bytes)
+
+    # 1) 绝对输入输出下限：读 Q, K, V 各一遍 + 写 O 一遍 = 4 × N × d × dtype_bytes × num_heads
+    io_4nd_bytes = 4 * seq_len * head_dim * dtype_bytes * num_heads
+    # 2) FA1 定理 1 渐近项 Θ(N² d² / M)（元素数 × dtype_bytes × num_heads，给出量级参考）
+    fa1_asymptotic_bytes = (seq_len * seq_len * head_dim * head_dim / m_elems) * dtype_bytes * num_heads
+
+    return {
+        'gpu': gpu.name,
+        'hbm_tbs': gpu.hbm_tbs,
+        'sram_kb': sram_kb,
+        'm_elems': m_elems,
+        'seq_len': seq_len,
+        'head_dim': head_dim,
+        'num_heads': num_heads,
+        'block_size': block_size,
+        'naive_gb': naive.hbm_total_gb,
+        'blocked_gb': blocked.hbm_total_gb,
+        'io_4nd_gb': io_4nd_bytes / 1e9,
+        'fa1_asymptotic_gb': fa1_asymptotic_bytes / 1e9,
+        'naive_time_ms': naive.time_us(gpu.hbm_tbs) / 1000.0,
+        'blocked_time_ms': blocked.time_us(gpu.hbm_tbs) / 1000.0,
+        'io_4nd_time_ms': (io_4nd_bytes / (gpu.hbm_tbs * 1e12)) * 1000.0,
+    }
+
+
+def cmd_scaling(args):
+    gpu = get(args.gpu)
+    spec = get_mufu_spec(args.gpu)
+    stats = online_softmax_stats(args.seq_len, args.head_dim, args.block_size, args.num_heads)
+    exp_us = exp_cost_estimate(args.seq_len, stats['num_blocks'], args.num_heads, args.gpu)
+    mufu_gexp_s = spec['sm'] * spec['mufu_exp_per_sm_cycle'] * spec['clock_ghz']
+    matmul_flops = 4 * args.seq_len * args.seq_len * args.head_dim * args.num_heads
+    matmul_us = matmul_flops / (gpu.bf16_tflops * 1e12) * 1e6
+
+    print(f'\n在线 softmax 与 MUFU exp 开销分析 ({gpu.name})')
+    print(f'  参数：N={stats["seq_len"]}, d={stats["head_dim"]}, heads={stats["num_heads"]}, block_size={stats["block_size"]}')
+    print(f'  块数：{stats["num_blocks"]}，每 token 重缩放：{stats["rescales_per_token"]} 次')
+    print(f'  总 exp 计算量：{stats["total_exps"] / 1e9:.3f} GExp'
+          f'（主 softmax {stats["softmax_exps"] / 1e9:.3f} G + 重缩放 {stats["total_rescales"] / 1e6:.2f} M）')
+    print(f'  MUFU 峰值吞吐：{mufu_gexp_s:.1f} GExp/s（{spec["sm"]} SM × {spec["mufu_exp_per_sm_cycle"]} exp/cyc × {spec["clock_ghz"]} GHz）')
+    print(f'  MUFU 纯 exp 耗时下限：{exp_us:.1f} μs（{exp_us / 1000:.2f} ms）')
+    print(f'  对比 Tensor Core 矩阵乘下限（{gpu.bf16_tflops:.0f} TFLOPS）：{matmul_us:.1f} μs（exp/GEMM = {100 * exp_us / matmul_us:.1f}%）')
 
 
 def cmd_blocks(args):
-    """推荐块大小。"""
-    # SRAM（共享内存）容量：给定 SRAM_KB，计算最大块大小
-    # Q 块 (block_size, head_dim)、K 块 (block_size, head_dim)、V 块 (block_size, head_dim)
-    # 分数矩阵 (block_size, block_size)、输出缓冲 (block_size, head_dim)
-    # 总：3 × block_size × head_dim + block_size² + block_size × head_dim (FP32/BF16: 4 或 2 字节)
+    gpu = get(args.gpu)
+    spec = get_mufu_spec(args.gpu)
+    sram_kb = args.sram_kb if args.sram_kb is not None else spec['smem_kb']
+    b_max = max_block_size_for_sram(sram_kb, args.head_dim, dtype_bytes=2)
 
-    sram_bytes = args.sram_kb * 1024
-    dtype_bytes = 2  # BF16
+    print(f'\n推荐块大小 ({gpu.name})')
+    print(f'  SRAM 上限：{sram_kb} KiB（默认取 GPU opt-in）')
+    print(f'  head_dim：{args.head_dim}，序列长度：{args.seq_len}，头数：{args.num_heads}')
+    print(f'  单块 Q/K/V/O+S 同驻最大块大小：{b_max}')
 
-    # 简化：SRAM 大约用来放 Q_block、K_block、V_block、S、output 缓冲
-    # block_size × d（Q）+ block_size × d（K）+ block_size × d（V）+
-    # block_size × block_size（S）+ block_size × d（O）
-    # = block_size × (4d + block_size) × dtype_bytes
-
-    # 解 block_size² + 4d × block_size - SRAM_bytes/dtype_bytes = 0
-    # 一元二次方程
-    a = 1
-    b = 4 * args.head_dim
-    c = -sram_bytes / dtype_bytes
-    discriminant = b * b - 4 * a * c
-    if discriminant < 0:
-        print(f"SRAM 不足（{args.sram_kb} KB 装不下 head_dim={args.head_dim} 的一个块）")
-        return
-    block_size_max = (-b + math.sqrt(discriminant)) / (2 * a)
-    block_size_max = int(block_size_max)
-
-    print(f"\n推荐块大小")
-    print(f"  SRAM：{args.sram_kb} KB")
-    print(f"  head_dim：{args.head_dim}")
-    print(f"  序列长度：{args.seq_len}")
-    print(f"\n  最大块大小（SRAM 限制）：{block_size_max}")
-
-    # 推荐块大小：256 或 512（权衡 SRAM 和重缩放开销）
-    for block_size in [64, 128, 256, 512]:
-        if block_size > block_size_max:
+    for block_size in [64, 128, 256]:
+        if block_size > b_max:
             continue
-        stats = online_softmax_stats(args.seq_len, args.head_dim, block_size)
-        exp_us = exp_cost_estimate(args.seq_len, stats['num_blocks'], exp_tflops=16)
-        print(f"\n  block_size={block_size}: {stats['num_blocks']} 块，重缩放 {stats['rescales_per_token']}x/token，exp ~{exp_us:.1f} μs")
+        stats = online_softmax_stats(args.seq_len, args.head_dim, block_size, args.num_heads)
+        exp_us = exp_cost_estimate(args.seq_len, stats['num_blocks'], args.num_heads, args.gpu)
+        acc = blocked_attn_hbm(args.seq_len, args.head_dim, args.num_heads, block_size)
+        print(f'  block_size={block_size:3d}: {stats["num_blocks"]:3d} 块，重缩放 {stats["rescales_per_token"]:3d}x/token，'
+              f'HBM {acc.hbm_total_gb:.2f} GB，MUFU exp {exp_us:.1f} μs')
 
 
 def cmd_io_lower(args):
-    """FlashAttention IO 下界分析（Dao et al. 2022）。
-
-    核心公式（FA1 论文定理 1）：
-      注意力的 IO 下界 = Θ(Nd + N²/M) 字节，其中 M = SRAM 大小（元素数）。
-      对于 M >> d，主要项是 O(N²/M)。
-
-    实例数字：H100 上 96 KB SRAM，N=8192, d=128：
-      下界约 5.6 MB（比标准的 16.25 GB 少 ~3000 倍）。
-    """
-    gpu = get(args.gpu)
-    sram_bytes = args.sram_kb * 1024
-    dtype_bytes = 2
-
-    M = sram_bytes // dtype_bytes  # SRAM 元素数（BF16）
-
-    # 下界公式：(Nd + N²/M) × dtype_bytes
-    io_lower = (args.seq_len * args.head_dim + args.seq_len * args.seq_len / M) * dtype_bytes
-
-    # 对比：标准写法和下界
-    naive_io = (2 * args.seq_len * args.head_dim +
-                3 * args.seq_len * args.seq_len) * dtype_bytes
-
-    print(f"\nFlashAttention IO 下界（Dao et al. 2022）")
-    print(f"  GPU：{gpu.name}, SRAM：{args.sram_kb} KB, N={args.seq_len}, d={args.head_dim}")
-    print(f"\n  标准三段式：{naive_io / 1e9:.2f} GB")
-    print(f"  IO 下界：  {io_lower / 1e9:.2f} GB")
-    print(f"  最多能改进：{naive_io / io_lower:.0f}x")
-
-    # 带宽下的时间
-    naive_time_us = (naive_io / (gpu.hbm_tbs * 1e12)) * 1e6
-    io_lower_time_us = (io_lower / (gpu.hbm_tbs * 1e12)) * 1e6
-    print(f"\n  @ {gpu.hbm_tbs} TB/s HBM 带宽：")
-    print(f"    标准：{naive_time_us:.1f} μs ({naive_time_us/1000:.2f} ms)")
-    print(f"    下界：{io_lower_time_us:.1f} μs ({io_lower_time_us/1000:.2f} ms)")
+    res = io_lower_analysis(
+        args.seq_len, args.head_dim, args.num_heads,
+        args.gpu, args.sram_kb, args.block_size,
+    )
+    print('\nFlashAttention IO 下界分析（Dao et al. 2022 定理 1）')
+    print(f'  GPU：{res["gpu"]}, SRAM：{res["sram_kb"]} KiB (M={res["m_elems"]:,} BF16), '
+          f'N={res["seq_len"]}, d={res["head_dim"]}, heads={res["num_heads"]}')
+    print(f'\n  标准三段式 (4Nd + 4N²)：       {res["naive_gb"]:6.2f} GB  (@ {res["hbm_tbs"]} TB/s: {res["naive_time_ms"]:.2f} ms)')
+    print(f'  FA2 分块 (B={res["block_size"]}):             {res["blocked_gb"]:6.2f} GB  (@ {res["hbm_tbs"]} TB/s: {res["blocked_time_ms"]:.2f} ms)')
+    print(f'  FA1 渐近下界量级 (N²d²/M)：   {res["fa1_asymptotic_gb"]:6.2f} GB  (Θ(N²d²/M))')
+    print(f'  绝对输入输出下限 (4Nd)：       {res["io_4nd_gb"]:6.2f} GB  (@ {res["hbm_tbs"]} TB/s: {res["io_4nd_time_ms"]:.3f} ms)')
+    print(f'  FA2 相对标准削减：{res["naive_gb"] / res["blocked_gb"]:.2f}x（距 4Nd 下限仍有 K/V 重读开销）')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-
     subparsers = parser.add_subparsers(dest='cmd', help='子命令')
 
-    # 为每个子命令添加相同的参数
-    for subparser in [subparsers.add_parser('scaling', help='重缩放成本分析'),
-                      subparsers.add_parser('blocks', help='推荐块大小'),
-                      subparsers.add_parser('io-lower', help='IO 下界分析')]:
-        subparser.add_argument('--seq-len', type=int, default=8192, help='序列长度')
-        subparser.add_argument('--head-dim', type=int, default=128, help='头维度')
-        subparser.add_argument('--block-size', type=int, default=256, help='块大小')
-        subparser.add_argument('--sram-kb', type=int, default=96, help='共享内存大小（KB）')
-        subparser.add_argument('--gpu', type=str, default='h100-sxm', help='GPU 型号')
+    for name, hlp in [
+        ('scaling', '在线 softmax 重缩放与 MUFU exp 耗时分析'),
+        ('blocks', '目标 GPU 真实 SMEM 约束下的块大小推荐'),
+        ('io-lower', 'IO 下界与分块流量对比'),
+    ]:
+        sp = subparsers.add_parser(name, help=hlp)
+        sp.add_argument('--seq-len', type=int, default=8192, help='序列长度（默认 8192）')
+        sp.add_argument('--head-dim', type=int, default=128, help='头维度（默认 128）')
+        sp.add_argument('--num-heads', type=int, default=32, help='注意力头数（默认 32）')
+        sp.add_argument('--block-size', type=int, default=256, help='块大小（默认 256）')
+        sp.add_argument('--sram-kb', type=int, default=None, help='共享内存大小 KiB（默认取目标 GPU opt-in）')
+        sp.add_argument('--gpu', type=str, default='h100-sxm', help='GPU 型号（默认 h100-sxm）')
 
     args = parser.parse_args()
-
     if args.cmd == 'scaling':
         cmd_scaling(args)
     elif args.cmd == 'blocks':

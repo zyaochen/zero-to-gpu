@@ -1,142 +1,102 @@
 #!/usr/bin/env python3
 """
-GPU-18: Compute-Communication Overlap & Bubbles
+GPU-18: Compute-Communication Overlap & Gradient Bucketing
 
-Simulates gradient computation and collective communication overlap in DDP training.
-Determines what fraction of all-reduce communication can be hidden behind backward compute.
+Simulates backward-pass gradient computation overlapped with bucketed all-reduce
+communication in PyTorch DDP training.
 
-Model: backward pass proceeds layer-by-layer (or bucket-by-bucket). As each layer's
-gradients are ready, an all-reduce can start. If backward is still running, communication
-happens in parallel; if backward completes before all-reduce starts, communication sits
-on the critical path.
+Physical pipeline model (single compute stream + single serialized NCCL stream):
+  - Total backward compute: T_comp = num_layers * compute_time_ms
+  - Total all-reduce time:  T_comm = comm_time_ms + num_buckets * launch_overhead_ms
+  - Split evenly across B = num_buckets buckets:
+      bucket_comp = T_comp / B
+      bucket_comm = comm_time_ms / B + launch_overhead_ms
+  - Bucket i finishes backward at (i + 1) * bucket_comp, and starts all-reduce at
+      comm_start[i] = max(compute_end[i], comm_end[i - 1])
+      comm_end[i]   = comm_start[i] + bucket_comm
+  - Critical path (total step time):
+      T_total = max(T_comp, comm_end[B - 1])
+              = max(T_comp, T_comm) + min(T_comp, T_comm) / B
+    Always satisfies physical bounds: max(T_comp, T_comm) <= T_total <= T_comp + T_comm.
 
-Bucketizing: Group multiple layers into buckets. Larger buckets mean waiting longer before
-starting communication (more overlap potential), but also more data per all-reduce.
-
-Key insight: Overlap quality depends on:
-1. Compute time per layer/bucket vs all-reduce time per bucket
-2. Degree of pipelining (sequential vs parallel bucket processing)
-3. Number of buckets (trade-off: more buckets = less overlap but sooner comm start)
-
-For DDP with typical settings (25 MB default bucket, ~50-100 ms all-reduce per bucket),
-achieving 80-95% comm hiding requires 8-16 buckets for a 32-layer model.
+Worked example (GPU-18 Chapter 6):
+  T_comp = 160 ms (32 layers × 5 ms), T_comm = 80 ms, B = 8 buckets (launch_overhead = 0):
+    No overlap: 240.0 ms
+    Overlapped: 160.0 + 10.0 = 170.0 ms (70 ms / 80 ms = 87.5% of communication hidden)
 
 References:
-- PyTorch DDP implementation: https://github.com/pytorch/pytorch/blob/master/torch/nn/parallel/
-- MegaScale (arXiv 2402.15627): Large-scale training with gradient bucketing
-- NCCL Overlap in PyTorch: https://pytorch.org/docs/stable/notes/ddp.html
-
-Software: Python 3.10+
+  - Li et al., "PyTorch Distributed: Experiences on Accelerating Data Parallel Training", VLDB 2020
+  - PyTorch DDP: https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html
+  - MegaScale (arXiv 2402.15627): Large-scale training with gradient bucketing
 """
 
 import argparse
-import sys
 from dataclasses import dataclass
 
 
 @dataclass
 class OverlapScenario:
-    """Backward pass and all-reduce scenario."""
-    num_layers: int  # layers in model
-    compute_time_ms: float  # backward compute time per layer in ms
-    comm_time_ms: float  # all-reduce communication time in ms
-    num_buckets: int  # how many gradient buckets
+    """Backward pass and bucketed all-reduce scenario."""
+    num_layers: int
+    compute_time_ms: float      # backward compute time per layer (ms)
+    comm_time_ms: float         # TOTAL all-reduce communication time across all gradients (ms)
+    num_buckets: int            # number of gradient buckets (>= 1)
+    launch_overhead_ms: float = 0.0  # optional per-bucket collective startup latency (ms)
 
 
 def compute_overlap_timeline(scenario: OverlapScenario) -> dict:
     """
-    Compute the critical path when overlapping backward + all-reduce.
+    Simulate bucketed backward compute + serialized all-reduce overlap.
 
-    Scenario: backward pass produces gradients layer by layer.
-    As soon as a layer's gradients are ready, we can start all-reducing them.
-    But if backward is still running, comm is stalled on critical path.
-
-    Bucketizing: group layers into buckets and communicate bucket-wise.
-    Smaller buckets (more buckets) = communicate sooner = less overlap.
-    Larger buckets (fewer buckets) = communicate later = more overlap.
-
-    Timeline (bucket model):
-    - Bucket i starts computing at: i * (total_compute / num_buckets)
-    - Bucket i finishes computing at: (i+1) * (total_compute / num_buckets)
-    - Bucket i can start comm immediately after compute
-    - Bucket i comm takes: comm_time
-    - Critical path: max(compute_end_time, comm_end_time)
+    Returns exact timeline metrics bounded by:
+      max(T_comp, T_comm) <= best_overlap_ms <= T_comp + T_comm.
     """
+    if scenario.num_layers <= 0:
+        raise ValueError("num_layers must be positive")
+    if scenario.num_buckets <= 0:
+        raise ValueError("num_buckets must be positive")
+    if scenario.compute_time_ms < 0 or scenario.comm_time_ms < 0 or scenario.launch_overhead_ms < 0:
+        raise ValueError("timing parameters must be non-negative")
+
     total_compute = scenario.compute_time_ms * scenario.num_layers
     bucket_compute = total_compute / scenario.num_buckets
-    bucket_comm = scenario.comm_time_ms
+    bucket_comm = (scenario.comm_time_ms / scenario.num_buckets) + scenario.launch_overhead_ms
+    total_comm = bucket_comm * scenario.num_buckets
 
-    # Build timeline
-    exposed_comm = 0.0  # communication NOT hidden by compute
-    max_time = 0.0
+    # Exact event-by-event timeline on 1 compute stream + 1 serialized comm stream
     last_comm_end = 0.0
-
     for i in range(scenario.num_buckets):
-        compute_start = i * bucket_compute
         compute_end = (i + 1) * bucket_compute
-
-        # Comm can start after compute finishes, but not before last comm
         comm_start = max(compute_end, last_comm_end)
         comm_end = comm_start + bucket_comm
-
-        # This comm is exposed if it starts before previous bucket's compute finished
-        # OR if this is the last bucket and compute already done
-        if comm_start > compute_end:
-            # Comm fully happens after compute; it's on critical path
-            exposed_comm += bucket_comm
-        else:
-            # Comm overlaps with compute; expose the tail if any
-            overlap_window = compute_end - comm_start
-            if overlap_window < bucket_comm:
-                exposed_comm += bucket_comm - overlap_window
-
         last_comm_end = comm_end
-        max_time = max(max_time, comm_end)
 
-    # Total without overlap: compute + all communictions
-    total_no_overlap = total_compute + scenario.num_buckets * bucket_comm
+    # Critical path: max(T_comp, T_comm) + exposed_tail (= min(T_comp, T_comm) / B)
+    overlap_time = max(total_compute, last_comm_end)
+    exposed_tail = overlap_time - max(total_compute, total_comm)
+    no_overlap_time = total_compute + total_comm
 
-    # With overlap, critical path is limited
-    critical_path = max(total_compute, last_comm_end)
-
-    # Actual exposed comm: the part that couldn't be hidden
-    # (conservative: last bucket's comm is always on critical path)
-    exposed_comm_final = bucket_comm
-    for i in range(scenario.num_buckets - 1):
-        comm_end_i = (i + 1) * bucket_compute + (i + 1) * bucket_comm
-        if i == scenario.num_buckets - 2:
-            # Check if next (last) bucket's compute extends past prev comm
-            last_bucket_compute_start = (scenario.num_buckets - 1) * bucket_compute
-            if last_bucket_compute_start < comm_end_i:
-                # Last bucket's compute overlaps previous comm
-                exposed_comm_final = 0.0
-            else:
-                exposed_comm_final = bucket_comm
-
-    # Simpler model: pipelined all-reduce
-    # Assumes perfect pipelining: each bucket comm starts when its compute ends
-    critical_path_pipelined = total_compute + bucket_comm * (scenario.num_buckets - 1 + 1)
-    # No, better: in ideal overlap, all buckets stream through
-    # Bucket 0 compute + all bucket comms = bucket_compute + bucket_comm * num_buckets
-    # But next bucket can start compute before bucket 0 comm is done
-    # Realistic: compute_of_bucket_1 might overlap with comm_of_bucket_0
-
-    # Conservative model: compute first, then all-reduce all at once
-    no_overlap_time = total_compute + scenario.num_buckets * bucket_comm
-
-    # Best case: perfect pipelining, first layer blocks on first bucket comm
-    # Subsequent layers fully hidden
-    best_overlap_time = total_compute + bucket_comm
+    exposed_comm_ms = max(0.0, overlap_time - total_compute)
+    hidden_comm_ms = max(0.0, total_comm - exposed_comm_ms)
+    exposed_comm_pct = (exposed_comm_ms / total_comm * 100.0) if total_comm > 0 else 0.0
+    hidden_comm_pct = (hidden_comm_ms / total_comm * 100.0) if total_comm > 0 else 0.0
+    speedup = no_overlap_time / overlap_time if overlap_time > 0 else 1.0
 
     return {
         'num_layers': scenario.num_layers,
         'num_buckets': scenario.num_buckets,
+        'bucket_compute_ms': bucket_compute,
+        'bucket_comm_ms': bucket_comm,
         'total_compute_ms': total_compute,
-        'total_comm_ms': scenario.num_buckets * bucket_comm,
+        'total_comm_ms': total_comm,
         'total_no_overlap_ms': no_overlap_time,
-        'best_overlap_ms': best_overlap_time,
-        'exposed_comm_pct': (bucket_comm / (best_overlap_time - total_compute)) * 100
-                            if best_overlap_time > total_compute else 0,
+        'best_overlap_ms': overlap_time,
+        'exposed_tail_ms': exposed_tail,
+        'exposed_comm_ms': exposed_comm_ms,
+        'hidden_comm_ms': hidden_comm_ms,
+        'exposed_comm_pct': exposed_comm_pct,
+        'hidden_comm_pct': hidden_comm_pct,
+        'speedup': speedup,
     }
 
 
@@ -147,31 +107,37 @@ def main():
     parser.add_argument(
         'command',
         choices=['timeline', 'bucket-sweep', 'example'],
-        help='Simulation type'
+        help='Simulation type',
     )
     parser.add_argument(
         '--num-layers',
         type=int,
         default=24,
-        help='Number of transformer layers (default: 24)'
+        help='Number of transformer layers (default: 24)',
     )
     parser.add_argument(
         '--compute-time-ms',
         type=float,
         default=5.0,
-        help='Backward compute time per layer in ms (default: 5)'
+        help='Backward compute time per layer in ms (default: 5.0)',
     )
     parser.add_argument(
         '--comm-time-ms',
         type=float,
         default=50.0,
-        help='Total all-reduce time in ms (default: 50)'
+        help='Total all-reduce time across all gradients in ms (default: 50.0)',
     )
     parser.add_argument(
         '--num-buckets',
         type=int,
         default=4,
-        help='Number of gradient buckets (default: 4)'
+        help='Number of gradient buckets (default: 4)',
+    )
+    parser.add_argument(
+        '--launch-overhead-ms',
+        type=float,
+        default=0.0,
+        help='Per-bucket collective launch latency in ms (default: 0.0)',
     )
 
     args = parser.parse_args()
@@ -181,57 +147,57 @@ def main():
         compute_time_ms=args.compute_time_ms,
         comm_time_ms=args.comm_time_ms,
         num_buckets=args.num_buckets,
+        launch_overhead_ms=args.launch_overhead_ms,
     )
 
     if args.command == 'timeline':
         result = compute_overlap_timeline(scenario)
-        print(f"Overlap Timeline (gradient buckets)")
+        print("Overlap Timeline (gradient buckets)")
         print(f"Layers:              {result['num_layers']}")
         print(f"Buckets:             {result['num_buckets']}")
         print(f"Compute per layer:   {args.compute_time_ms:.1f} ms")
-        print(f"Total compute:       {result['total_compute_ms']:.1f} ms")
-        print(f"Total comm:          {result['total_comm_ms']:.1f} ms (all-reduce per bucket)")
+        print(f"Total compute:       {result['total_compute_ms']:.1f} ms ({result['bucket_compute_ms']:.2f} ms/bucket)")
+        print(f"Total comm:          {result['total_comm_ms']:.1f} ms ({result['bucket_comm_ms']:.2f} ms/bucket)")
         print(f"\nNo overlap:          {result['total_no_overlap_ms']:.1f} ms")
-        print(f"Best overlap:        {result['best_overlap_ms']:.1f} ms")
-        print(f"Speedup:             {result['total_no_overlap_ms'] / result['best_overlap_ms']:.2f}x")
+        print(f"Overlapped total:    {result['best_overlap_ms']:.1f} ms")
+        print(f"Exposed comm:        {result['exposed_comm_ms']:.1f} ms ({result['exposed_comm_pct']:.1f}%)")
+        print(f"Hidden comm:         {result['hidden_comm_ms']:.1f} ms ({result['hidden_comm_pct']:.1f}%)")
+        print(f"Speedup:             {result['speedup']:.2f}x")
 
     elif args.command == 'bucket-sweep':
-        print(f"Effect of bucket count on critical path")
-        print(f"{'Buckets':>8} {'Total (ms)':>12} {'Speedup':>10} {'Comm hidden %':>15}")
-        print("-" * 50)
+        total_comp = scenario.num_layers * scenario.compute_time_ms
+        print(f"Effect of bucket count on critical path "
+              f"(compute={total_comp:.1f} ms, total_comm={scenario.comm_time_ms:.1f} ms, "
+              f"launch={scenario.launch_overhead_ms:.2f} ms/bucket)")
+        print(f"{'Buckets':>8} {'Total (ms)':>12} {'Exposed (ms)':>14} {'Speedup':>10} {'Comm hidden %':>15}")
+        print("-" * 64)
 
         for num_b in [1, 2, 4, 8, 12, 24]:
             scenario.num_buckets = num_b
             result = compute_overlap_timeline(scenario)
-            speedup = result['total_no_overlap_ms'] / result['best_overlap_ms']
-            # Comm hidden: (total_comm - exposed_on_critical_path) / total_comm
-            comm_hidden = (result['total_comm_ms'] - max(0, result['best_overlap_ms'] - scenario.compute_time_ms * scenario.num_layers)) / result['total_comm_ms'] * 100
-            print(f"{num_b:>8} {result['best_overlap_ms']:>12.1f} {speedup:>10.2f}x "
-                  f"{comm_hidden:>15.1f}%")
+            print(f"{num_b:>8} {result['best_overlap_ms']:>12.1f} {result['exposed_comm_ms']:>14.1f} "
+                  f"{result['speedup']:>9.2f}x {result['hidden_comm_pct']:>14.1f}%")
 
     elif args.command == 'example':
-        # Realistic Llama 7B example
-        # 32 transformer layers, ~100-200 ms backward per GPU for medium batch
-        # ~50-100 ms all-reduce per tensor on typical cluster
-        print(f"Example: Llama 7B-like training with DDP")
-        print(f"(32 layers, ~150 ms backward, ~80 ms all-reduce per 8-rank group)\n")
+        print("Example: DDP training with gradient bucketing (GPU-18 Chapter 6)")
+        print("(32 layers × 5.0 ms = 160.0 ms backward compute, 80.0 ms total all-reduce)\n")
 
-        scenario = OverlapScenario(
+        ex = OverlapScenario(
             num_layers=32,
-            compute_time_ms=5.0,  # 32 * 5 = 160 ms total
+            compute_time_ms=5.0,
             comm_time_ms=80.0,
             num_buckets=8,
+            launch_overhead_ms=args.launch_overhead_ms,
         )
 
-        result = compute_overlap_timeline(scenario)
-        print(f"{'Scenario':20} {'Total time (ms)':>16} {'Speedup vs no-overlap':>22}")
-        print("-" * 60)
+        print(f"{'Scenario':16} {'Total (ms)':>12} {'Exposed (ms)':>14} {'Comm hidden %':>15} {'Speedup':>10}")
+        print("-" * 72)
 
         for num_b in [1, 4, 8, 16, 32]:
-            scenario.num_buckets = num_b
-            result = compute_overlap_timeline(scenario)
-            speedup = result['total_no_overlap_ms'] / result['best_overlap_ms']
-            print(f"Buckets={num_b:<14} {result['best_overlap_ms']:>16.1f} {speedup:>22.2f}x")
+            ex.num_buckets = num_b
+            result = compute_overlap_timeline(ex)
+            print(f"Buckets={num_b:<8} {result['best_overlap_ms']:>12.1f} {result['exposed_comm_ms']:>14.1f} "
+                  f"{result['hidden_comm_pct']:>14.1f}% {result['speedup']:>9.2f}x")
 
 
 if __name__ == '__main__':

@@ -1,304 +1,210 @@
-"""Test suite for GPU-03: CUDA launch overhead, grid configuration, and overlap.
+"""Test suite for GPU-03: CUDA launch overhead, grid configuration, PCIe transfers, and overlap.
 
-This test replicates published benchmarks and validates physics constraints:
-  - Gray et al. CUDA Graph paper: launch overhead scales with kernel count.
-  - Harris pinned/pageable transfer measurements on T4 (σ < 5%).
-  - Grid efficiency: ceil math and wave occupancy for SM scheduling.
-  - Overlap simulation: monotonicity (more engines → shorter total time).
+Validates exact quantitative values, monotonicity, and boundary conditions against:
+  - NVIDIA CUDA Programming Guide & Hopper Tuning Guide (grid/wave math)
+  - Harris (2012) pinned vs pageable transfer measurements (NVS 4200M, PCIe Gen2)
+  - PCI-SIG PCIe Gen3/Gen4/Gen5 x16 unidirectional bandwidths (128b/130b)
+  - Harris (2012) stream overlap scenarios (C1060, C2050, Kepler Hyper-Q)
+  - Gray (2019) V100 CUDA Graph launch overhead benchmark
 
-Run: python3 test_launch.py
+Run: python3 test_launch.py  (or pytest test_launch.py)
 """
-
-import sys
-import math
 import os
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
+import sys
 
-from sim_launch import grid_config, cmd_xfer, sim_overlap
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-
-def test_grid_efficiency_monotonicity():
-    """Grid efficiency must not decrease as block size increases (Physics sanity).
-
-    Hypothesis: More blocks per wave → fewer wasted slots.
-    Source: NVIDIA CUDA Programming Guide, Appendix F (Occupancy).
-    """
-    results = []
-    sm = 132
-    resident = 8
-    max_slots = sm * resident  # 1056
-
-    # Test various block sizes
-    for block_sz in [32, 64, 128, 256, 512]:
-        for n in [1000, 10000, 100000, 1000000]:
-            cfg = grid_config(n, block_sz, sm, resident)
-            wave_util = cfg['last_wave_util']
-            results.append((n, block_sz, cfg['grid_blocks'], wave_util))
-
-    # Check: no negative utilization
-    for n, block_sz, blocks, util in results:
-        assert 0 <= util <= 1, f"Wave util {util} out of [0,1] for n={n} block={block_sz}"
-
-    print("✓ test_grid_efficiency_monotonicity: wave utilization ∈ [0, 1]")
+from sim_launch import (
+    HARRIS_PAGEABLE_GBS,
+    HARRIS_PINNED_GBS,
+    PCIE_X16_UNIDIR_GBS,
+    grid_config,
+    launch_overhead_analysis,
+    sim_overlap,
+    xfer_estimate,
+    xfer_time_ms,
+)
 
 
-def test_grid_config_matches_cuda_spec():
-    """Verify grid and block dimension bounds per CUDA spec.
+def test_h100_1m_wave_quantization():
+    """H100 (132 SM, 8 resident/SM = 1056 slots/wave) with n=1M, block=256."""
+    cfg = grid_config(1_000_000, 256, 132, 8)
+    assert cfg['grid_blocks'] == 3907
+    assert cfg['slots_per_wave'] == 1056
+    assert cfg['num_waves'] == 4
+    assert cfg['last_wave_blocks'] == 739
+    assert cfg['empty_slots'] == 317
+    assert abs(cfg['last_wave_util'] - 739 / 1056) < 1e-6
+    assert abs(cfg['tail_waste_pct'] - 317 / 4224 * 100) < 1e-6
+    print("✓ test_h100_1m_wave_quantization: 3907 blocks, 4 waves, 70.0% last wave, 7.5% waste")
 
-    Constraints (NVIDIA CUDA Programming Guide, Appendix F):
-      - blockDim.x, blockDim.y, blockDim.z ∈ [1, 1024], but product ≤ 1024
-      - gridDim.x ∈ [1, 2^31-1], gridDim.y, gridDim.z ∈ [1, 65535]
-    """
-    # Valid configurations
-    valid_cases = [
-        (1024, 256, 132, "max block size, typical grid"),
-        (512, 1000000, 132, "large grid, smaller blocks"),
-        (32, 100, 132, "small grid and block"),
+
+def test_grid_ceil_and_boundaries():
+    """Grid block count = ceil(n / block_size) including boundary n=0 and exact multiples."""
+    cases = [
+        (0, 256, 0, 0),
+        (1, 256, 1, 1),
+        (1000, 256, 4, 1),
+        (1024, 256, 4, 1),
+        (1025, 256, 5, 1),
+        (100000, 512, 196, 1),
     ]
-
-    for block_sz, n, sm, desc in valid_cases:
-        cfg = grid_config(n, block_sz, sm)
-        assert cfg['grid_blocks'] >= 1
-        assert cfg['num_waves'] >= 1
-        assert 0 <= cfg['last_wave_util'] <= 1
-
-    print("✓ test_grid_config_matches_cuda_spec: all configs valid")
+    for n, block_sz, expected_blocks, expected_waves in cases:
+        cfg = grid_config(n, block_sz, 132, 8)
+        assert cfg['grid_blocks'] == expected_blocks, f"n={n}, block={block_sz}"
+        assert cfg['num_waves'] == expected_waves, f"n={n}, block={block_sz}"
+        assert 0.0 <= cfg['last_wave_util'] <= 1.0
+    print("✓ test_grid_ceil_and_boundaries: ceil math and n=0 boundary exact")
 
 
-def test_wave_efficiency_full_utilization():
-    """Perfect multiples of (SM × resident) should have 100% last-wave util.
-
-    If grid_blocks = k × (SM × resident), then last wave has no empty slots.
-    """
-    sm = 132
-    resident = 8
+def test_wave_efficiency_full_and_partial():
+    """Perfect multiples of wave slots give 100% util and 0 empty slots; partial gives exact remainder."""
+    sm, resident = 132, 8
     slots = sm * resident  # 1056
-
-    # Perfect fit: 1 block type with exactly 2 waves
     for mult in [1, 2, 3]:
-        blocks_to_launch = mult * slots
-        block_size = 256
-        n = blocks_to_launch * block_size
+        cfg = grid_config(mult * slots * 256, 256, sm, resident)
+        assert cfg['num_waves'] == mult
+        assert cfg['empty_slots'] == 0
+        assert cfg['last_wave_util'] == 1.0
+        assert cfg['tail_waste_pct'] == 0.0
 
-        cfg = grid_config(n, block_size, sm, resident)
-        assert cfg['grid_blocks'] == blocks_to_launch
-        # Last wave should be 100% utilized
-        expected_util = 1.0
-        actual_util = cfg['last_wave_util']
-        assert abs(actual_util - expected_util) < 0.01, \
-            f"Expected {expected_util}, got {actual_util} for mult={mult}"
-
-    print("✓ test_wave_efficiency_full_utilization: perfect fits at 100%")
-
-
-def test_partial_wave_efficiency():
-    """Partial wave: ceil math gives correct empty slot count.
-
-    Example: H100 (132 SM, 8 resident) = 1056 slots/wave.
-    If we need 1000 blocks, then:
-      - num_waves = ceil(1000 / 1056) = 1
-      - empty_slots = 1056 - 1000 = 56
-    """
-    sm = 132
-    resident = 8
-    slots = sm * resident
-
-    # To get 1000 blocks, we need n = 1000 * block_size
-    # Let's use block_size=128 to get exactly 1000 blocks needed
-    # n = 1000 * 128 = 128000
-    cfg = grid_config(128000, 128, sm, resident)
-    # grid_blocks should be ceil(128000 / 128) = 1000
+    # Partial wave: 1000 blocks -> 56 empty slots
+    cfg = grid_config(1000 * 128, 128, sm, resident)
     assert cfg['grid_blocks'] == 1000
-    expected_empty = slots - 1000
-    assert cfg['empty_slots'] == expected_empty, \
-        f"Expected {expected_empty} empty slots, got {cfg['empty_slots']}"
     assert cfg['num_waves'] == 1
-    assert abs(cfg['last_wave_util'] - (1000 / slots)) < 0.0001
-
-    print("✓ test_partial_wave_efficiency: empty slots computed correctly")
-
-
-def test_harris_pinned_transfer_physics():
-    """Pinned memory must be faster than pageable per Harris 2016.
-
-    Citation: Harris, "Pinned memory and host-device transfer,"
-              NVIDIA Developer Blog (2016).
-
-    Measurements on T4:
-      - Pinned:    ~5.77 GB/s
-      - Pageable:  ~2.31 GB/s (2.5× slower)
-    """
-    pinned_tbs = 5.77
-    pageable_tbs = 2.31
-
-    # Test: pinned is faster
-    assert pinned_tbs > pageable_tbs
-
-    # Test: ratio is within typical range (2–3×)
-    ratio = pageable_tbs / pinned_tbs
-    assert 0.35 < ratio < 0.50, f"Harris ratio {ratio} out of expected [0.35, 0.50]"
-
-    # Test: 256 MiB transfer timings are reasonable (< 50 ms each)
-    mib = 256
-    bytes_val = mib * 1024 * 1024
-    t_pinned_ms = bytes_val / (pinned_tbs * 1e9)
-    t_pageable_ms = bytes_val / (pageable_tbs * 1e9)
-
-    assert t_pinned_ms < 50 and t_pageable_ms < 50, \
-        f"Transfer times unrealistic: pinned {t_pinned_ms} ms, pageable {t_pageable_ms} ms"
-
-    print(f"✓ test_harris_pinned_transfer_physics: "
-          f"pinned {t_pinned_ms:.2f} ms, pageable {t_pageable_ms:.2f} ms "
-          f"({pageable_tbs/pinned_tbs:.2f}× difference)")
+    assert cfg['empty_slots'] == 56
+    assert abs(cfg['last_wave_util'] - 1000 / 1056) < 1e-6
+    print("✓ test_wave_efficiency_full_and_partial: full (100%) and partial (56 empty) exact")
 
 
-def test_pcie_bandwidth_scaling():
-    """PCIe bandwidth scales with generation and lane width.
+def test_harris_pinned_transfer_units():
+    """256 MiB transfer at Harris (2012) bandwidths must be ~46.52 ms (pinned) and ~116.21 ms (pageable)."""
+    est = xfer_estimate(256)
+    bytes_256mib = 256 * 1024 * 1024
 
-    Theoretical limits (per direction, x16 width):
-      - PCIe 3.0: 4 GB/s × 16 = 64 GB/s per direction
-      - PCIe 4.0: 8 GB/s × 16 = 128 GB/s per direction
-      - PCIe 5.0: 16 GB/s × 16 = 256 GB/s per direction
+    expected_pinned = bytes_256mib / (HARRIS_PINNED_GBS * 1e9) * 1e3      # 46.5226 ms
+    expected_pageable = bytes_256mib / (HARRIS_PAGEABLE_GBS * 1e9) * 1e3  # 116.2059 ms
 
-    Source: PCIe specifications.
-    """
-    pcie_limits = {3: 4, 4: 8, 5: 16}  # GB/s per lane
-    x16_lanes = 16
+    assert abs(est['pinned_ms'] - expected_pinned) < 1e-6
+    assert abs(est['pageable_ms'] - expected_pageable) < 1e-6
+    assert 46.0 < est['pinned_ms'] < 47.0, f"Unit error! Got {est['pinned_ms']} ms"
+    assert 115.5 < est['pageable_ms'] < 117.0, f"Unit error! Got {est['pageable_ms']} ms"
+    assert abs(est['ratio'] - (5.77 / 2.31)) < 1e-6
 
-    prev_bw = 0
-    for gen in [3, 4, 5]:
-        bw = pcie_limits[gen] * x16_lanes
-        assert bw > prev_bw, f"PCIe {gen} bandwidth {bw} not monotonic"
-        prev_bw = bw
-
-    print("✓ test_pcie_bandwidth_scaling: PCIe 3/4/5 bandwidth monotonic")
-
-
-def test_overlap_monotonicity_with_engines():
-    """More copy engines → shorter or equal total overlap time.
-
-    Hypothesis: Adding a second copy engine should not increase execution time.
-    """
-    h_dur, k_dur, d_dur = 1.0, 1.0, 1.0
-    order = [('h2d', 0), ('kern', 0), ('d2h', 0),
-             ('h2d', 1), ('kern', 1), ('d2h', 1)]
-
-    # Scenario 1: 1 copy engine
-    scenario_1 = {
-        'name': '1 engine',
-        'copy_engines': 1,
-        'hyper_q': False,
-        'kernel_wait_signal': False,
-    }
-    t_1 = sim_overlap(order, scenario_1, h_dur, k_dur, d_dur)
-
-    # Scenario 2: 2 copy engines
-    scenario_2 = {
-        'name': '2 engines',
-        'copy_engines': 2,
-        'hyper_q': False,
-        'kernel_wait_signal': False,
-    }
-    t_2 = sim_overlap(order, scenario_2, h_dur, k_dur, d_dur)
-
-    assert t_2 <= t_1, f"2 engines {t_2} slower than 1 engine {t_1}"
-
-    print(f"✓ test_overlap_monotonicity_with_engines: "
-          f"1 engine {t_1:.2f}, 2 engines {t_2:.2f}")
+    # Linearity with transfer size
+    est_512 = xfer_estimate(512)
+    assert abs(est_512['pinned_ms'] - 2 * est['pinned_ms']) < 1e-6
+    print(f"✓ test_harris_pinned_transfer_units: pinned {est['pinned_ms']:.2f} ms, "
+          f"pageable {est['pageable_ms']:.2f} ms ({est['ratio']:.2f}x)")
 
 
-def test_overlap_lower_bound():
-    """Total time must be ≥ max(h2d_total, compute_total, d2h_total).
+def test_pcie_x16_unidirectional_bandwidth():
+    """PCIe Gen3/4/5 x16 unidirectional theoretical bandwidths (128b/130b) and doubling per gen."""
+    est = xfer_estimate(256)
+    bw3 = est['pcie'][3]['bw_gbs']
+    bw4 = est['pcie'][4]['bw_gbs']
+    bw5 = est['pcie'][5]['bw_gbs']
 
-    Physics: You cannot go faster than the longest sequential pipeline stage.
-    """
-    h_dur, k_dur, d_dur = 1.0, 1.0, 1.0
-    order = [('h2d', 0), ('kern', 0), ('d2h', 0)]
+    assert abs(bw3 - 15.753846) < 0.01, f"Gen3 x16 unidir should be ~15.75 GB/s, got {bw3}"
+    assert abs(bw4 - 31.507692) < 0.01, f"Gen4 x16 unidir should be ~31.51 GB/s, got {bw4}"
+    assert abs(bw5 - 63.015385) < 0.01, f"Gen5 x16 unidir should be ~63.02 GB/s, got {bw5}"
+    assert abs(bw4 / bw3 - 2.0) < 1e-6
+    assert abs(bw5 / bw4 - 2.0) < 1e-6
 
-    scenario = {
-        'name': 'test',
-        'copy_engines': 2,
-        'hyper_q': True,
-        'kernel_wait_signal': False,
-    }
-
-    t_total = sim_overlap(order, scenario, h_dur, k_dur, d_dur)
-    t_sequential = h_dur + k_dur + d_dur
-
-    # Serial minimum (perfect overlap would be max of three)
-    t_ideal_overlap = max(h_dur, k_dur, d_dur)
-
-    assert t_total >= t_ideal_overlap, \
-        f"Total {t_total} less than ideal overlap minimum {t_ideal_overlap}"
-    assert t_total <= t_sequential, \
-        f"Total {t_total} greater than sequential {t_sequential}"
-
-    print(f"✓ test_overlap_lower_bound: "
-          f"sequential {t_sequential:.2f}, actual {t_total:.2f}, "
-          f"ideal overlap {t_ideal_overlap:.2f}")
+    # Transfer time must halve each generation
+    t3 = est['pcie'][3]['time_ms']
+    t4 = est['pcie'][4]['time_ms']
+    t5 = est['pcie'][5]['time_ms']
+    assert abs(t3 / t4 - 2.0) < 1e-6
+    assert abs(t4 / t5 - 2.0) < 1e-6
+    assert 4.2 < t5 < 4.35, f"256 MiB over PCIe 5.0 x16 should be ~4.26 ms, got {t5}"
+    print(f"✓ test_pcie_x16_unidirectional_bandwidth: Gen3={bw3:.2f}, Gen4={bw4:.2f}, Gen5={bw5:.2f} GB/s")
 
 
-def test_gray_launch_overhead_scaling():
-    """Gray et al. launch overhead scales ~linearly with kernel count.
+def test_overlap_harris_c1060_and_c2050():
+    """Verify Harris (2012) overlap scenarios: C1060 V2 < V1, C2050 V1 < V2, Hyper-Q V1 == V2 == 1.50."""
+    n_chunks = 4
+    h, k, d = 0.25, 0.25, 0.25
+    v1 = [op for i in range(n_chunks) for op in (('h2d', i), ('kern', i), ('d2h', i))]
+    v2 = (
+        [('h2d', i) for i in range(n_chunks)]
+        + [('kern', i) for i in range(n_chunks)]
+        + [('d2h', i) for i in range(n_chunks)]
+    )
 
-    Citation: Gray et al., "GPU performance prediction for arbitrary compute kernels"
-              (CUDA Graph paper), 2019.
+    # C1060: 1 copy engine, single queue -> V1 has no overlap (3.00), V2 is 8/12 of serial (2.00)
+    c1060 = {'copy_engines': 1, 'hyper_q': False, 'kernel_wait_signal': False}
+    t_c1060_v1 = sim_overlap(v1, c1060, h, k, d)
+    t_c1060_v2 = sim_overlap(v2, c1060, h, k, d)
+    assert abs(t_c1060_v1 - 3.00) < 1e-9, f"C1060 V1 expected 3.00, got {t_c1060_v1}"
+    assert abs(t_c1060_v2 - 2.00) < 1e-9, f"C1060 V2 expected 2.00 (8/12), got {t_c1060_v2}"
+    assert t_c1060_v2 < t_c1060_v1
 
-    V100 baseline: 2.9 us per kernel, ~9.6 us overhead each after sync.
-    """
-    kernel_time_us = 2.9
-    overhead_per_kernel_us = 9.6
-    num_steps = 1000
+    # C2050 (Fermi): 2 copy engines, single work queue -> V1 optimal (1.50 = 6/12), V2 stalled (2.25 = 9/12)
+    c2050 = {'copy_engines': 2, 'hyper_q': False, 'kernel_wait_signal': True}
+    t_c2050_v1 = sim_overlap(v1, c2050, h, k, d)
+    t_c2050_v2 = sim_overlap(v2, c2050, h, k, d)
+    assert abs(t_c2050_v1 - 1.50) < 1e-9, f"C2050 V1 expected 1.50 (6/12), got {t_c2050_v1}"
+    assert abs(t_c2050_v2 - 2.25) < 1e-9, f"C2050 V2 expected 2.25 (9/12), got {t_c2050_v2}"
+    assert t_c2050_v1 < t_c2050_v2
 
-    # Overhead should dominate for small kernels
-    total_kernel_time = kernel_time_us * num_steps
-    total_overhead = overhead_per_kernel_us * num_steps
+    # K20c+ (Hyper-Q, 2 copy engines): both V1 and V2 achieve optimal 1.50
+    hyperq_2 = {'copy_engines': 2, 'hyper_q': True, 'kernel_wait_signal': False}
+    t_hq2_v1 = sim_overlap(v1, hyperq_2, h, k, d)
+    t_hq2_v2 = sim_overlap(v2, hyperq_2, h, k, d)
+    assert abs(t_hq2_v1 - 1.50) < 1e-9
+    assert abs(t_hq2_v2 - 1.50) < 1e-9
 
-    assert total_overhead > total_kernel_time, \
-        f"Overhead {total_overhead} should exceed kernel time {total_kernel_time}"
+    # 1 copy engine + Hyper-Q: both V1 and V2 achieve copy-engine lower bound 2.00
+    hyperq_1 = {'copy_engines': 1, 'hyper_q': True, 'kernel_wait_signal': False}
+    assert abs(sim_overlap(v1, hyperq_1, h, k, d) - 2.00) < 1e-9
+    assert abs(sim_overlap(v2, hyperq_1, h, k, d) - 2.00) < 1e-9
 
-    # Ratio should be in expected range (2–4× for this benchmark)
-    ratio = total_overhead / total_kernel_time
-    assert 1.5 < ratio < 5.0, \
-        f"Overhead ratio {ratio} outside expected [1.5, 5.0]"
-
-    print(f"✓ test_gray_launch_overhead_scaling: "
-          f"kernel {total_kernel_time:.0f} us, overhead {total_overhead:.0f} us, ratio {ratio:.1f}×")
+    print("✓ test_overlap_harris_c1060_and_c2050: C1060 (3.00/2.00), C2050 (1.50/2.25), Hyper-Q (1.50/1.50)")
 
 
-def test_grid_ceil_arithmetic():
-    """Grid block count = ceil(n / block_size).
+def test_overlap_monotonicity_and_bounds():
+    """More copy engines / Hyper-Q / more chunks cannot worsen optimal pipeline time, and respect physics bounds."""
+    for n_chunks in [1, 2, 4, 8]:
+        h, k, d = 1.0 / n_chunks, 1.0 / n_chunks, 1.0 / n_chunks
+        v1 = [op for i in range(n_chunks) for op in (('h2d', i), ('kern', i), ('d2h', i))]
 
-    Verify ceiling math for various n and block_size combinations.
-    """
-    test_cases = [
-        (1000, 256, 4),      # 1000 / 256 = 3.9 → 4
-        (1024, 256, 4),      # 1024 / 256 = 4 → 4
-        (1025, 256, 5),      # 1025 / 256 = 4.004 → 5
-        (100000, 512, 196),  # 100000 / 512 = 195.3 → 196
-    ]
+        t_1eng_hq = sim_overlap(v1, {'copy_engines': 1, 'hyper_q': True, 'kernel_wait_signal': False}, h, k, d)
+        t_2eng_hq = sim_overlap(v1, {'copy_engines': 2, 'hyper_q': True, 'kernel_wait_signal': False}, h, k, d)
 
-    for n, block_sz, expected_blocks in test_cases:
-        cfg = grid_config(n, block_sz, 132)
-        assert cfg['grid_blocks'] == expected_blocks, \
-            f"n={n}, block={block_sz}: expected {expected_blocks}, got {cfg['grid_blocks']}"
+        # Ideal 2-engine pipeline lower bound for equal stages: 1.0 + 2 * (1.0 / n_chunks)
+        expected_2eng = 1.0 + 2.0 / n_chunks
+        assert abs(t_2eng_hq - expected_2eng) < 1e-9, f"n={n_chunks}: got {t_2eng_hq}, expected {expected_2eng}"
+        assert t_2eng_hq <= t_1eng_hq <= 3.0 + 1e-9
 
-    print("✓ test_grid_ceil_arithmetic: ceil(n / block_size) correct")
+    print("✓ test_overlap_monotonicity_and_bounds: 2-engine pipeline matches 1 + 2/N exact bound")
+
+
+def test_gray_launch_overhead_exact():
+    """Verify Gray (2019) V100 CUDA Graph overhead percentages and 50-step breakeven."""
+    res = launch_overhead_analysis()
+    assert abs(res['sync_each']['overhead_pct'] - 69.791667) < 0.05
+    assert abs(res['sync_step']['overhead_pct'] - 23.684211) < 0.05
+    assert abs(res['graph']['overhead_pct'] - 14.705882) < 0.05
+    assert abs(res['sync_each']['total_ms'] - 192.0) < 1e-6
+    assert abs(res['sync_step']['total_ms'] - 76.0) < 1e-6
+    assert abs(res['graph']['total_ms'] - 68.0) < 1e-6
+    assert abs(res['savings_per_step_us'] - 8.0) < 1e-6
+    assert abs(res['breakeven_steps'] - 50.0) < 1e-6
+    assert res['sync_each']['total_ms'] > res['sync_step']['total_ms'] > res['graph']['total_ms']
+    print("✓ test_gray_launch_overhead_exact: 69.8% → 23.7% → 14.7%, 50 steps breakeven")
 
 
 def main():
-    """Run all tests."""
     tests = [
-        test_grid_efficiency_monotonicity,
-        test_grid_config_matches_cuda_spec,
-        test_wave_efficiency_full_utilization,
-        test_partial_wave_efficiency,
-        test_harris_pinned_transfer_physics,
-        test_pcie_bandwidth_scaling,
-        test_overlap_monotonicity_with_engines,
-        test_overlap_lower_bound,
-        test_gray_launch_overhead_scaling,
-        test_grid_ceil_arithmetic,
+        test_h100_1m_wave_quantization,
+        test_grid_ceil_and_boundaries,
+        test_wave_efficiency_full_and_partial,
+        test_harris_pinned_transfer_units,
+        test_pcie_x16_unidirectional_bandwidth,
+        test_overlap_harris_c1060_and_c2050,
+        test_overlap_monotonicity_and_bounds,
+        test_gray_launch_overhead_exact,
     ]
 
     failed = 0

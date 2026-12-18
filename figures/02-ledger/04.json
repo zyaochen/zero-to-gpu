@@ -1,0 +1,51 @@
+{
+  "type": "compare",
+  "title": "三类瓶颈的治疗路径相反：先用 batch 翻倍判类，再动手",
+  "subtitle": "将 batch 翻倍观察端到端时间比 t2/t1；开销、带宽、算力三类瓶颈对应不同诊断与优化手段",
+  "source": "来源：Horace He (2022) Making Deep Learning Go Brrrr；NVIDIA GPU Performance Background Guide",
+  "cards": [
+    {
+      "id": "①",
+      "title": "开销受限",
+      "subtitle": "固定成本压过计算与搬运",
+      "tone": "contrast",
+      "verdict": "减 kernel 数",
+      "rows": [
+        { "k": "batch 翻倍时间比", "v": "t2 / t1 ≈ 1.1", "tone": "contrast" },
+        { "k": "主要等待", "v": "launch / 调度 / 同步" },
+        { "k": "Roofline 位置", "v": "小数据，未画入折线" },
+        { "k": "优化手段", "v": "CUDA Graph、编译" },
+        { "k": "代表场景", "v": "小 batch / 逐元素链" }
+      ]
+    },
+    {
+      "id": "②",
+      "title": "带宽受限",
+      "subtitle": "浮点单元空等 HBM 搬运",
+      "tone": "risk",
+      "verdict": "减搬运字节",
+      "rows": [
+        { "k": "batch 翻倍时间比", "v": "t2 / t1 ≈ 1.5–2.0", "tone": "risk" },
+        { "k": "主要等待", "v": "W_mem（HBM 读写）" },
+        { "k": "Roofline 位置", "v": "强度 ＜ 拐点（295）" },
+        { "k": "优化手段", "v": "融合、降精度、分块" },
+        { "k": "代表场景", "v": "ReLU、Norm、decode" }
+      ]
+    },
+    {
+      "id": "③",
+      "title": "算力受限",
+      "subtitle": "矩阵单元饱和，存储有余量",
+      "tone": "good",
+      "primary": true,
+      "verdict": "吃满 Tensor Core",
+      "rows": [
+        { "k": "batch 翻倍时间比", "v": "t2 / t1 ≥ 2.0", "tone": "good" },
+        { "k": "主要等待", "v": "T_compute（矩阵单元）" },
+        { "k": "Roofline 位置", "v": "强度 ＞ 拐点（295）" },
+        { "k": "优化手段", "v": "Tensor Core、低精度" },
+        { "k": "代表场景", "v": "大 GEMM、长 prefill" }
+      ]
+    }
+  ]
+}

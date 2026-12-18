@@ -97,14 +97,10 @@ def compute_ring_timing(args: CollectiveArgs) -> dict:
     step_time_sec = alpha_sec + beta_sec_per_gb * chunk_gb
     total_time_sec = num_steps * step_time_sec
 
-    # Busbw (bus bandwidth): theoretical max if protocol used full link BW
-    # For all-reduce with n ranks, only 2(n-1)/n links are active on average
-    # (out of n possible pairs), so max aggregate = 2(n-1)/n * link_bw
-
-    # Algbw (algorithm bandwidth): actual achieved bandwidth
+    # Algbw (algorithm bandwidth): actual achieved bandwidth S / T_ring
     msg_gb = msg_bytes / 1e9
     algbw_gb_s = msg_gb / total_time_sec if total_time_sec > 0 else 0
-    # nccl-tests convention: busbw = algbw × 2(n-1)/n, comparable to the per-GPU link bandwidth
+    # nccl-tests convention: busbw = algbw * 2(n-1)/n, bounded above by link_bw
     busbw_gb_s = algbw_gb_s * 2 * (n - 1) / n
 
     return {
@@ -243,7 +239,7 @@ def main():
         # Scan message sizes
         print(f"Algorithm comparison across message sizes (protocol: {args.protocol}, ranks: {args.num_ranks})")
         print(f"{'Size (MB)':>12} {'Ring (ms)':>12} {'Tree (ms)':>12} {'Ring algbw':>12} {'Tree algbw':>12}")
-        print("-" * 62)
+        print("-" * 64)
 
         sizes_kb = [1, 10, 100, 1024, 10*1024, 100*1024, 1024*1024]
         for size_kb in sizes_kb:
@@ -253,15 +249,15 @@ def main():
             ring_result = compute_ring_timing(coll_args)
             tree_result = compute_tree_timing(coll_args)
 
-            print(f"{size_kb/1024:>12.1f} {ring_result['time_ms']:>12.2f} "
-                  f"{tree_result['time_ms']:>12.2f} {ring_result['algbw_gb_s']:>12.2f} "
+            print(f"{size_kb/1024:>12.3f} {ring_result['time_ms']:>12.4f} "
+                  f"{tree_result['time_ms']:>12.4f} {ring_result['algbw_gb_s']:>12.2f} "
                   f"{tree_result['algbw_gb_s']:>12.2f}")
 
     elif args.algorithm == 'compare':
         # Compare all algorithms and protocols at fixed message size
         print(f"Collective comparison at {args.msg_bytes/1024:.0f} KB, {args.num_ranks} ranks")
         print(f"{'Algorithm':>10} {'Protocol':>10} {'Time (ms)':>12} {'Algbw (GB/s)':>14} {'Busbw (GB/s)':>14}")
-        print("-" * 62)
+        print("-" * 64)
 
         for algo in ['ring', 'tree']:
             for proto in ['Simple', 'LL', 'LL128']:
@@ -273,7 +269,7 @@ def main():
                 else:
                     result = compute_tree_timing(coll_args)
 
-                print(f"{algo:>10} {proto:>10} {result['time_ms']:>12.2f} "
+                print(f"{algo:>10} {proto:>10} {result['time_ms']:>12.4f} "
                       f"{result['algbw_gb_s']:>14.2f} {result['busbw_gb_s']:>14.2f}")
 
     else:

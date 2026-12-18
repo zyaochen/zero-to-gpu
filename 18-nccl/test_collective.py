@@ -1,262 +1,211 @@
 #!/usr/bin/env python3
 """
-Test collective timing model against nccl-tests reference data.
+Unit tests for NCCL collective timing (sim_collective.py) and
+compute-communication overlap (sim_overlap.py).
 
-Verifies the busbw formula from nccl-tests matches our simulation.
+References:
+  - NVIDIA nccl-tests PERFORMANCE.md
+  - Hu et al., "Demystifying NCCL", arXiv 2507.04786 (2025)
+  - Li et al., "PyTorch Distributed", VLDB 2020
 
-Reference: nccl-tests/PERFORMANCE.md, Demystifying NCCL (arXiv 2507.04786)
+Run:
+  python3 test_collective.py
+  pytest test_collective.py
 """
 
-import sys
+import math
 import os
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'common'))
+import sys
 
-from sim_collective import compute_ring_timing, compute_tree_timing, CollectiveArgs
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE_DIR)
+sys.path.insert(0, os.path.join(BASE_DIR, '..', 'common'))
 
-
-def assert_sanity_check(msg_bytes, time_ms, bw_gb_s, label="", link_bw=50.0):
-    """
-    Sanity checks for collective timing.
-
-    Expected ranges per NCCL docs and measured data:
-    - 1 MB on 8 H100 NVLink (450 GB/s): ~18-50 µs (0.018-0.05 ms)
-    - 1 GB on 8 H100 NVLink: ~5 ms (with 1 µs alpha overhead)
-    - 1 MB cross-node (50 GB/s): ~51-200 µs (0.051-0.2 ms)
-    - 1 GB cross-node: ~50 ms
-    """
-    msg_mb = msg_bytes / 1024 / 1024
-
-    # Basic sanity: achieved BW should be >= 0
-    assert bw_gb_s >= 0, f"{label}: BW negative: {bw_gb_s}"
-
-    # Check timing is in expected ballpark based on link_bw
-    if msg_bytes == 1048576 and time_ms > 0:  # 1 MB message
-        if link_bw > 400:  # NVLink (450 GB/s nominal)
-            # Should be in low microseconds: 0.018-0.2 ms
-            assert 0.005 <= time_ms <= 0.2, \
-                f"{label}: 1MB NVLink time {time_ms:.3f}ms out of expected 0.005-0.2ms range"
-        elif link_bw > 40:  # Cross-node (50 GB/s nominal)
-            # Should be in tens of microseconds: 0.05-0.5 ms
-            assert 0.03 <= time_ms <= 0.5, \
-                f"{label}: 1MB cross-node time {time_ms:.3f}ms out of expected 0.03-0.5ms range"
-
-    if msg_bytes == 1073741824 and time_ms > 0:  # 1 GB message
-        if link_bw > 400:  # NVLink
-            # Should be ~5-10 ms
-            assert 4 <= time_ms <= 15, \
-                f"{label}: 1GB NVLink time {time_ms:.1f}ms out of expected 4-15ms range"
-        elif link_bw > 40:  # Cross-node
-            # Should be ~50-100 ms
-            assert 40 <= time_ms <= 150, \
-                f"{label}: 1GB cross-node time {time_ms:.1f}ms out of expected 40-150ms range"
+from sim_collective import compute_ring_timing, compute_tree_timing, CollectiveArgs, PROTOCOLS
+from sim_overlap import OverlapScenario, compute_overlap_timeline
 
 
 def test_ring_all_reduce_formula():
-    """
-    Test ring all-reduce against reference formula (nccl-tests).
-
-    nccl-tests formula (PERFORMANCE.md):
-    - busbw = 2 * (n-1) / n * link_bw (network utilization factor)
-    - algbw = S / (2*(n-1) * (alpha + beta * S/n)) where beta = 1/bw
-
-    For 8 ranks, 1MB message, 50 GB/s link, 1 µs alpha:
-    - busbw = 2*7/8 * 50 = 43.75 GB/s
-    - chunk = 1MB/8 = 128 KB
-    - time = 2*7 * (1µs + 128KB/50GB/s)
-           = 14 * (1µs + 2.56µs) = ~50.84 µs
-
-    References:
-    - nccl-tests: https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md
-    - Demystifying NCCL (arXiv 2507.04786)
-    """
+    """Exact verification of alpha-beta ring timing and nccl-tests busbw formula."""
     args = CollectiveArgs(
         algorithm='ring',
         protocol='Simple',
         num_ranks=8,
-        msg_bytes=1024*1024,
+        msg_bytes=1024 * 1024,
         link_bw=50.0,
         alpha_us=1.0,
     )
-
     result = compute_ring_timing(args)
 
-    # nccl-tests PERFORMANCE.md: busbw = algbw * 2(n-1)/n
+    assert result['num_steps'] == 14
+    assert math.isclose(result['chunk_bytes'], 1024 * 1024 / 8, rel_tol=1e-9)
+
+    # Exact time: 14 * (1e-6 + (1048576 / 8) / 50e9) seconds = 0.050700 ms
+    expected_time_ms = 14 * (1e-6 + (1048576 / 8) / 50e9) * 1000.0
+    assert math.isclose(result['time_ms'], expected_time_ms, rel_tol=1e-6)
+
+    # nccl-tests PERFORMANCE.md: busbw = algbw * 2*(n-1)/n, strictly <= link_bw
     expected_busbw = result['algbw_gb_s'] * 2 * 7 / 8
-    assert abs(result['busbw_gb_s'] - expected_busbw) < 0.01, \
-        f"Busbw mismatch: {result['busbw_gb_s']} vs {expected_busbw}"
+    assert math.isclose(result['busbw_gb_s'], expected_busbw, rel_tol=1e-6)
+    assert result['busbw_gb_s'] <= args.link_bw
 
-    # Verify timing structure
-    assert result['num_steps'] == 2 * 7, "Ring should have 2*(n-1) steps"
-    assert result['chunk_bytes'] == 1024*1024 / 8, "Chunk should be msg/n"
-
-    # Sanity check: timing should be in expected range
-    assert_sanity_check(result['msg_bytes'], result['time_ms'], result['algbw_gb_s'],
-                        label="Ring 1MB cross-node (50 GB/s)", link_bw=50.0)
-
-    print("✓ Ring all-reduce formula test passed")
-    return True
+    # NVLink 450 GB/s, 8 ranks, 1 MB Simple -> ~0.01808 ms, busbw ~101.51 GB/s (never > 450!)
+    nv_args = CollectiveArgs(
+        algorithm='ring',
+        protocol='Simple',
+        num_ranks=8,
+        msg_bytes=1024 * 1024,
+        link_bw=450.0,
+        alpha_us=1.0,
+    )
+    nv_res = compute_ring_timing(nv_args)
+    assert math.isclose(nv_res['time_ms'], 0.018078, rel_tol=1e-3)
+    assert math.isclose(nv_res['busbw_gb_s'], 101.51, rel_tol=1e-2)
+    assert nv_res['busbw_gb_s'] <= 450.0
+    assert math.isclose(nv_res['efficiency'], nv_res['busbw_gb_s'] / 450.0, rel_tol=1e-6)
 
 
 def test_tree_depth():
-    """Test tree depth calculation matches binary tree."""
-    import math
-
-    args = CollectiveArgs(
-        algorithm='tree',
-        protocol='Simple',
-        num_ranks=8,
-        msg_bytes=1024*1024,
-        link_bw=50.0,
-        alpha_us=1.0,
-    )
-
-    result = compute_tree_timing(args)
-
-    # For 8 ranks (2^3), tree depth should be 3, so 2*3=6 steps
-    expected_depth = math.ceil(math.log2(8))
-    assert result['tree_depth'] == expected_depth, \
-        f"Tree depth mismatch: {result['tree_depth']} vs {expected_depth}"
-
-    assert result['num_steps'] == 2 * expected_depth, \
-        f"Tree steps should be 2*depth: {result['num_steps']} vs {2*expected_depth}"
-
-    print("✓ Tree depth test passed")
-    return True
+    """Binary tree depth is ceil(log2(n)) and total steps = 2 * depth."""
+    for n, expected_depth in [(2, 1), (4, 2), (8, 3), (16, 4), (64, 6)]:
+        args = CollectiveArgs(
+            algorithm='tree', protocol='Simple', num_ranks=n,
+            msg_bytes=1024 * 1024, link_bw=50.0, alpha_us=1.0,
+        )
+        res = compute_tree_timing(args)
+        assert res['tree_depth'] == expected_depth
+        assert res['num_steps'] == 2 * expected_depth
+        assert res['busbw_gb_s'] <= args.link_bw
 
 
 def test_ring_vs_tree_crossover():
-    """
-    Verify tree and ring have different characteristics.
-    Tree has fewer steps but per-node bandwidth is still limited.
-    """
-    # Small message: 1 KB
+    """Tree strictly beats Ring on small messages (latency); Ring beats Tree on large messages (2(n-1)/n vs 2)."""
     args_small = CollectiveArgs(
-        algorithm='ring',
-        protocol='Simple',
-        num_ranks=8,
-        msg_bytes=1024,
-        link_bw=50.0,
-        alpha_us=1.0,
+        algorithm='ring', protocol='Simple', num_ranks=8,
+        msg_bytes=1024, link_bw=50.0, alpha_us=1.0,
     )
-
     ring_small = compute_ring_timing(args_small)
     tree_small = compute_tree_timing(args_small)
 
-    # Tree has fewer steps (log n vs 2*(n-1)), so should have lower time
-    assert tree_small['num_steps'] < ring_small['num_steps'], \
-        f"Tree should have fewer steps: {tree_small['num_steps']} vs {ring_small['num_steps']}"
-
-    # Large message: 256 MB
-    args_large = CollectiveArgs(
-        algorithm='ring',
-        protocol='Simple',
-        num_ranks=8,
-        msg_bytes=256*1024*1024,
-        link_bw=50.0,
-        alpha_us=1.0,
+    assert tree_small['num_steps'] < ring_small['num_steps']
+    assert tree_small['time_ms'] < ring_small['time_ms'], (
+        f"Tree ({tree_small['time_ms']:.4f} ms) must be strictly faster than "
+        f"Ring ({ring_small['time_ms']:.4f} ms) for 1 KB message"
     )
+    # 6 hops vs 14 hops -> tree should be > 2x faster at 1 KB
+    assert ring_small['time_ms'] / tree_small['time_ms'] > 2.0
 
+    args_large = CollectiveArgs(
+        algorithm='ring', protocol='Simple', num_ranks=8,
+        msg_bytes=256 * 1024 * 1024, link_bw=50.0, alpha_us=1.0,
+    )
     ring_large = compute_ring_timing(args_large)
     tree_large = compute_tree_timing(args_large)
 
-    print(f"Small msg: Ring {ring_small['time_ms']:.2f}ms vs Tree {tree_small['time_ms']:.2f}ms")
-    print(f"Large msg: Ring {ring_large['time_ms']:.2f}ms vs Tree {tree_large['time_ms']:.2f}ms")
+    # Ring bandwidth term is 2*(n-1)/n = 1.75 * S/B vs double-binary-tree 2.0 * S/B
+    assert ring_large['time_ms'] < tree_large['time_ms'], (
+        f"Ring ({ring_large['time_ms']:.2f} ms) should beat Tree ({tree_large['time_ms']:.2f} ms) at 256 MB"
+    )
 
-    print("✓ Ring vs tree crossover test passed")
-    return True
 
+def test_protocol_efficiency_and_ordering():
+    """Verify protocol efficiencies (Simple=1.0, LL128=120/128, LL=0.5) and latency/BW crossover."""
+    assert PROTOCOLS['Simple'][0] == 1.0
+    assert math.isclose(PROTOCOLS['LL128'][0], 120 / 128, rel_tol=1e-9)
+    assert PROTOCOLS['LL'][0] == 0.5
 
-def test_protocol_overhead():
-    """Small messages favour LL (lowest latency), large messages favour Simple (full bandwidth).
-
-    LL carries 4 B of data per 8 B store, so at large sizes it moves data at about half the rate of Simple;
-    LL128 sits in between (120 of every 128 B). See NCCL docs on NCCL_PROTO and arXiv 2507.04786.
-    """
     def t(proto, size):
-        a = CollectiveArgs(algorithm='ring', protocol=proto, num_ranks=8, msg_bytes=size, link_bw=50.0, alpha_us=5.0)
+        a = CollectiveArgs(
+            algorithm='ring', protocol=proto, num_ranks=8,
+            msg_bytes=size, link_bw=50.0, alpha_us=5.0,
+        )
         return compute_ring_timing(a)['time_ms']
 
     small, large = 8 * 1024, 256 * 1024 * 1024
-    assert t('LL', small) < t('LL128', small) < t('Simple', small), 'LL should win on small messages'
-    assert t('Simple', large) < t('LL128', large) < t('LL', large), 'Simple should win on large messages'
+    assert t('LL', small) < t('LL128', small) < t('Simple', small)
+    assert t('Simple', large) < t('LL128', large) < t('LL', large)
+
     ratio = t('LL', large) / t('Simple', large)
-    assert 1.8 < ratio < 2.1, f'LL should be ~2x slower than Simple at 256 MB, got {ratio:.2f}'
-    print(f"8 KB: LL {t('LL', small):.4f} ms, Simple {t('Simple', small):.4f} ms; 256 MB: LL/Simple = {ratio:.2f}")
-    print("✓ Protocol overhead test passed")
-    return True
+    assert 1.95 < ratio < 2.05, f"Expected LL/Simple ~2.0 at 256 MB, got {ratio:.3f}"
 
 
 def test_scaling_with_ranks():
-    """More ranks = more steps for ring, but potentially higher aggregate BW."""
-    args = CollectiveArgs(
-        algorithm='ring',
-        protocol='Simple',
-        num_ranks=2,
-        msg_bytes=1024*1024,
-        link_bw=50.0,
-        alpha_us=1.0,
-    )
-
+    """Ring latency grows linearly with ranks, lowering small/medium-message algbw."""
     results = {}
-    for n in [2, 4, 8, 16]:
-        args.num_ranks = n
+    for n in [2, 4, 8, 16, 64]:
+        args = CollectiveArgs(
+            algorithm='ring', protocol='Simple', num_ranks=n,
+            msg_bytes=1024 * 1024, link_bw=50.0, alpha_us=1.0,
+        )
         results[n] = compute_ring_timing(args)
 
-    # Verify algbw drops as ranks increase (more steps)
-    for n in [2, 4, 8]:
-        assert results[n]['algbw_gb_s'] > results[n*2]['algbw_gb_s'], \
-            f"Algbw should decrease with more ranks: {results[n]['num_ranks']} vs {results[n*2]['num_ranks']}"
-
-    scaling_str = ', '.join(f'{n}r:{results[n]["algbw_gb_s"]:.1f}GB/s' for n in sorted(results.keys()))
-    print(f"Scaling: {scaling_str}")
-    print("✓ Scaling with ranks test passed")
-    return True
+    for a, b in [(2, 4), (4, 8), (8, 16), (16, 64)]:
+        assert results[a]['algbw_gb_s'] > results[b]['algbw_gb_s']
+        assert results[a]['time_ms'] < results[b]['time_ms']
 
 
 def test_nvlink_vs_cross_node():
-    """
-    Sanity check: NVLink ring all-reduce should be ~10x faster than cross-node.
+    """NVLink (450 GB/s) is strictly faster than 400G cross-node (50 GB/s) at 1 MB and 1 GB."""
+    for size, min_speedup in [(1024 * 1024, 2.5), (1024 * 1024 * 1024, 8.5)]:
+        nv = compute_ring_timing(CollectiveArgs('ring', 'LL128', 8, size, link_bw=450.0, alpha_us=1.0))
+        xn = compute_ring_timing(CollectiveArgs('ring', 'LL128', 8, size, link_bw=50.0, alpha_us=1.0))
+        speedup = xn['time_ms'] / nv['time_ms']
+        assert speedup > min_speedup, f"Size {size}: expected speedup > {min_speedup}x, got {speedup:.2f}x"
 
-    Scenario:
-    - 8 H100s, 1MB, NVLink 450 GB/s, alpha=1µs: ~0.018 ms
-    - 8 GPUs across nodes, 1MB, 50 GB/s cross-node, alpha=1µs: ~0.051 ms
-    - Ratio should be ~2.8x at least (from pure bandwidth ratio 450/50 = 9x)
-    """
-    args_nvlink = CollectiveArgs(
-        algorithm='ring',
-        protocol='LL128',
-        num_ranks=8,
-        msg_bytes=1024*1024,
-        link_bw=450.0,  # H100 NVLink4 intra-node
-        alpha_us=1.0,
-    )
 
-    args_cross = CollectiveArgs(
-        algorithm='ring',
-        protocol='LL128',
-        num_ranks=8,
-        msg_bytes=1024*1024,
-        link_bw=50.0,  # 400G cross-node
-        alpha_us=1.0,
-    )
+def test_overlap_book_worked_example():
+    """GPU-18 Ch 6 example: 160 ms backward + 80 ms total comm + 8 buckets -> 170 ms (87.5% hidden)."""
+    sc = OverlapScenario(num_layers=32, compute_time_ms=5.0, comm_time_ms=80.0, num_buckets=8)
+    res = compute_overlap_timeline(sc)
 
-    result_nvlink = compute_ring_timing(args_nvlink)
-    result_cross = compute_ring_timing(args_cross)
+    assert math.isclose(res['total_compute_ms'], 160.0, rel_tol=1e-9)
+    assert math.isclose(res['total_comm_ms'], 80.0, rel_tol=1e-9)
+    assert math.isclose(res['total_no_overlap_ms'], 240.0, rel_tol=1e-9)
+    assert math.isclose(res['best_overlap_ms'], 170.0, rel_tol=1e-9)
+    assert math.isclose(res['exposed_comm_ms'], 10.0, rel_tol=1e-9)
+    assert math.isclose(res['hidden_comm_pct'], 87.5, rel_tol=1e-9)
+    assert math.isclose(res['speedup'], 240.0 / 170.0, rel_tol=1e-9)
 
-    # NVLink should be significantly faster
-    speedup = result_cross['time_ms'] / result_nvlink['time_ms']
-    assert speedup > 2.0, \
-        f"NVLink should be >2x faster than cross-node: {speedup:.1f}x"
 
-    # Sanity checks for both
-    assert_sanity_check(result_nvlink['msg_bytes'], result_nvlink['time_ms'],
-                        result_nvlink['algbw_gb_s'], label="NVLink", link_bw=450.0)
-    assert_sanity_check(result_cross['msg_bytes'], result_cross['time_ms'],
-                        result_cross['algbw_gb_s'], label="Cross-node", link_bw=50.0)
+def test_overlap_physical_bounds_and_monotonicity():
+    """For all regimes (compute-bound, balanced, comm-bound), max(Tc,Tk) <= T_total <= Tc + Tk."""
+    regimes = [
+        (32, 5.0, 80.0),   # compute-bound: T_comp=160, T_comm=80
+        (20, 5.0, 100.0),  # balanced:      T_comp=100, T_comm=100
+        (16, 5.0, 160.0),  # comm-bound:    T_comp=80,  T_comm=160
+    ]
+    for layers, comp_per_layer, total_comm in regimes:
+        t_comp = layers * comp_per_layer
+        prev_time = float('inf')
+        for b in [1, 2, 4, 8, 16, 32]:
+            res = compute_overlap_timeline(
+                OverlapScenario(num_layers=layers, compute_time_ms=comp_per_layer,
+                                comm_time_ms=total_comm, num_buckets=b)
+            )
+            t_tot = res['best_overlap_ms']
+            assert math.isclose(res['total_comm_ms'], total_comm, rel_tol=1e-9), \
+                "Total comm must NOT multiply by num_buckets!"
+            assert max(t_comp, total_comm) <= t_tot <= t_comp + total_comm + 1e-9, (
+                f"Physical bound violated: T_comp={t_comp}, T_comm={total_comm}, B={b}, T_total={t_tot}"
+            )
+            expected = max(t_comp, total_comm) + min(t_comp, total_comm) / b
+            assert math.isclose(t_tot, expected, rel_tol=1e-9)
+            assert 1.0 <= res['speedup'] <= 2.0
+            if b == 1:
+                assert math.isclose(t_tot, t_comp + total_comm, rel_tol=1e-9)
+                assert math.isclose(res['hidden_comm_pct'], 0.0, abs_tol=1e-9)
+            assert t_tot < prev_time, "More buckets (with 0 launch overhead) must strictly reduce total time"
+            prev_time = t_tot
 
-    print(f"NVLink vs Cross-node: {result_nvlink['time_ms']:.3f}ms vs {result_cross['time_ms']:.3f}ms ({speedup:.1f}x)")
-    print("✓ NVLink vs cross-node sanity test passed")
-    return True
+
+def test_overlap_launch_overhead_tradeoff():
+    """With non-zero per-bucket startup latency, excessive bucketing degrades step time."""
+    t_b1 = compute_overlap_timeline(OverlapScenario(32, 5.0, 80.0, 1, launch_overhead_ms=1.5))['best_overlap_ms']
+    t_b8 = compute_overlap_timeline(OverlapScenario(32, 5.0, 80.0, 8, launch_overhead_ms=1.5))['best_overlap_ms']
+    t_b64 = compute_overlap_timeline(OverlapScenario(32, 5.0, 80.0, 64, launch_overhead_ms=1.5))['best_overlap_ms']
+
+    assert t_b8 < t_b1, "Moderate bucketing should beat single bucket"
+    assert t_b64 > t_b8, "Excessive tiny buckets should suffer accumulated launch latency"
 
 
 def main():
@@ -264,22 +213,24 @@ def main():
         test_ring_all_reduce_formula,
         test_tree_depth,
         test_ring_vs_tree_crossover,
-        test_protocol_overhead,
+        test_protocol_efficiency_and_ordering,
         test_scaling_with_ranks,
         test_nvlink_vs_cross_node,
+        test_overlap_book_worked_example,
+        test_overlap_physical_bounds_and_monotonicity,
+        test_overlap_launch_overhead_tradeoff,
     ]
-
-    print("Running NCCL collective simulation tests...\n")
-
+    print("Running NCCL collective & overlap simulation tests...\n")
     passed = 0
-    for test_fn in tests:
+    for fn in tests:
         try:
-            if test_fn():
-                passed += 1
+            fn()
+            print(f"PASS  {fn.__name__}")
+            passed += 1
         except AssertionError as e:
-            print(f"✗ {test_fn.__name__} failed: {e}")
+            print(f"FAIL  {fn.__name__}: {e}")
         except Exception as e:
-            print(f"✗ {test_fn.__name__} error: {e}")
+            print(f"ERROR {fn.__name__}: {type(e).__name__}: {e}")
 
     print(f"\n{passed}/{len(tests)} tests passed")
     return 0 if passed == len(tests) else 1

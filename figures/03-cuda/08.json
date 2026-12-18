@@ -1,0 +1,40 @@
+{
+  "type": "table",
+  "title": "同步错在 launch 即报，异步错拖到下一次检查才冒头",
+  "subtitle": "CUDA 按主机线程维护错误状态，未用 cudaGetLastError 清零前会被后续所有 API 重复返回",
+  "source": "来源：NVIDIA CUDA Programming Guide — Error Handling；Compute Sanitizer 文档",
+  "columns": [
+    "错误阶段 / 场景",
+    "典型原因",
+    "首次暴露时机",
+    "检查与定位手段"
+  ],
+  "rows": [
+    [
+      "同步配置错误",
+      "grid / block 维度超限、非法参数",
+      "launch 后立刻报出",
+      "launch 后紧跟 cudaGetLastError()"
+    ],
+    [
+      { "text": "异步执行错误", "tone": "risk", "bold": true },
+      "越界访存、非法地址、共享内存竞争",
+      { "text": "后续同步或下一次 API 调用", "tone": "risk", "bold": true },
+      "CUDA_LAUNCH_BLOCKING=1 锁定行号"
+    ],
+    [
+      "残留错误状态",
+      "先前异步错误未重置",
+      "此后每个 API 重复报同一错",
+      "cudaGetLastError() 读取并重置"
+    ],
+    [
+      { "text": "开发期根因定位", "tone": "good", "bold": true },
+      "精确定位出错线程、越界字节与源码行",
+      "小输入复现即可",
+      "compute-sanitizer + nvcc -lineinfo"
+    ]
+  ],
+  "highlight_row": 1,
+  "tone": "risk"
+}

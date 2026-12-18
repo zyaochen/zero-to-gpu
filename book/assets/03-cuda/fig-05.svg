@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 466" width="1200" height="466">
+<rect x="0" y="0" width="1200" height="466" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">多 stream 切块把拷贝藏进计算：串行 9t 压到重叠 5t</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">同一 stream 内严格按序；分到非阻塞 stream 且使用 pinned 内存，拷贝引擎与 SM 才能并发</text>
+<rect x="40" y="129" width="14" height="14" rx="3" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5"/>
+<text x="62" y="141" font-size="13" fill="#646A73">H2D 异步拷贝</text>
+<rect x="178.5" y="129" width="14" height="14" rx="3" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5"/>
+<text x="200.5" y="141" font-size="13" fill="#646A73">Kernel 计算</text>
+<rect x="306.1" y="129" width="14" height="14" rx="3" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="328.1" y="141" font-size="13" fill="#646A73">D2H 异步拷贝 / 串行基线</text>
+<line x1="725.9" y1="186" x2="725.9" y2="366" stroke="#34C724" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="725.9" y="180" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">多 stream 完工 (5t)</text>
+<line x1="1101.3" y1="186" x2="1101.3" y2="366" stroke="#F54A45" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="1101.3" y="180" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">单 stream 完工 (9t)</text>
+<text x="242.6" y="214" font-size="14" fill="#1F2329" text-anchor="end">默认 stream 0（串行基线）</text>
+<rect x="257.6" y="192" width="279.6" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="397.4" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">H2D</text>
+<rect x="539.1" y="192" width="279.6" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="678.9" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">Kernel 计算</text>
+<rect x="820.7" y="192" width="279.6" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="960.5" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">D2H</text>
+<text x="242.6" y="258" font-size="14" fill="#1F2329" text-anchor="end">非阻塞 Stream 1（块 1）</text>
+<rect x="257.6" y="236" width="91.9" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="303.5" y="257.5" font-size="13" fill="#D46B08" text-anchor="middle">H2D 1</text>
+<rect x="351.4" y="236" width="91.9" height="34" rx="6" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="span"/>
+<text x="397.4" y="257.5" font-size="13" fill="#245BDB" text-anchor="middle">K1</text>
+<rect x="445.3" y="236" width="91.9" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="491.2" y="257.5" font-size="13" fill="#646A73" text-anchor="middle">D2H 1</text>
+<text x="242.6" y="302" font-size="14" fill="#1F2329" text-anchor="end">非阻塞 Stream 2（块 2）</text>
+<rect x="351.4" y="280" width="91.9" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="397.4" y="301.5" font-size="13" fill="#D46B08" text-anchor="middle">H2D 2</text>
+<rect x="445.3" y="280" width="91.9" height="34" rx="6" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5" data-role="span"/>
+<text x="491.2" y="301.5" font-size="13" fill="#245BDB" text-anchor="middle">K2</text>
+<rect x="539.1" y="280" width="91.9" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="585.1" y="301.5" font-size="13" fill="#646A73" text-anchor="middle">D2H 2</text>
+<text x="242.6" y="346" font-size="14" fill="#1F2329" text-anchor="end">非阻塞 Stream 3（块 3）</text>
+<rect x="445.3" y="324" width="91.9" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="491.2" y="345.5" font-size="13" fill="#D46B08" text-anchor="middle">H2D 3</text>
+<rect x="539.1" y="324" width="91.9" height="34" rx="6" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5" data-role="span"/>
+<text x="585.1" y="345.5" font-size="13" fill="#245BDB" text-anchor="middle">K3</text>
+<rect x="633" y="324" width="91.9" height="34" rx="6" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<text x="678.9" y="345.5" font-size="13" fill="#646A73" text-anchor="middle">D2H 3</text>
+<polyline points="256.6,376 1119.3,376" fill="none" stroke="#8F959E" stroke-width="1.5"/>
+<polygon points="1119.3,370 1129.3,376 1119.3,382" fill="#8F959E"/>
+<line x1="256.6" y1="372" x2="256.6" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="256.6" y="396" font-size="12" fill="#646A73" text-anchor="middle">0</text>
+<line x1="350.4" y1="372" x2="350.4" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="350.4" y="396" font-size="12" fill="#646A73" text-anchor="middle">1</text>
+<line x1="444.3" y1="372" x2="444.3" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="444.3" y="396" font-size="12" fill="#646A73" text-anchor="middle">2</text>
+<line x1="538.1" y1="372" x2="538.1" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="538.1" y="396" font-size="12" fill="#646A73" text-anchor="middle">3</text>
+<line x1="632" y1="372" x2="632" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="632" y="396" font-size="12" fill="#646A73" text-anchor="middle">4</text>
+<line x1="725.9" y1="372" x2="725.9" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="725.9" y="396" font-size="12" fill="#646A73" text-anchor="middle">5</text>
+<line x1="819.7" y1="372" x2="819.7" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="819.7" y="396" font-size="12" fill="#646A73" text-anchor="middle">6</text>
+<line x1="913.6" y1="372" x2="913.6" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="913.6" y="396" font-size="12" fill="#646A73" text-anchor="middle">7</text>
+<line x1="1007.4" y1="372" x2="1007.4" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="1007.4" y="396" font-size="12" fill="#646A73" text-anchor="middle">8</text>
+<line x1="1101.3" y1="372" x2="1101.3" y2="376" stroke="#8F959E" stroke-width="1.5"/>
+<text x="1101.3" y="396" font-size="12" fill="#646A73" text-anchor="middle">9</text>
+<text x="1137.3" y="380.5" font-size="12" fill="#646A73">t</text>
+<text x="40" y="442" font-size="12" fill="#646A73" data-role="source">来源：NVIDIA CUDA Programming Guide — Asynchronous Execution；Harris (2012) Overlap Data Transfers</text>
+</svg>

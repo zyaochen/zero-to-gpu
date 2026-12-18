@@ -1,175 +1,151 @@
-"""单测：PCIe 带宽模型与拓扑解析。对应 GPU-11 第 1-3 章。
+"""单元测试：PCIe 编码/TLP 解析带宽模型与 nvidia-smi topo -m 符号拓扑解析。对应 GPU-11。
 
-复现的公开数字：
-  [1] PCIe Gen5 x16 单向 63 GB/s = 64 GT/s × 16 lane / 8 bits/byte
-      来源：PCI-SIG PCIe 5.0 规范表 1-1
-  [2] PCIe Gen4 x16 双向 64 GB/s = 32 GT/s × 16 lane / 8 bits/byte × 2
-      来源：NVIDIA GPU 产品页
-  [3] H100 SXM pinned H2D 实测 ~50-53 GB/s（PCIe Gen4 x16）
-      来源：NVIDIA Nsight Systems 基准、Neugebauer et al. OSDI 2016
-  [4] PCIe 128b/130b 编码效率 98.46%（Gen5）
-      来源：PCI-SIG 白皮书
-  [5] PCIe 8b/10b 编码效率 80%（Gen4）
-      来源：PCI Express 规范
-
-物理卫生检查：
-  - 带宽单调性：Gen5 ≥ Gen4，x16 ≥ x8 ≥ x4
-  - H2D ≤ 单向峰值
-  - D2H ≤ H2D（往返延迟）
-  - 距离关系：PXB < PHB < NODE < SYS
+验证要点：
+  1. PCIe Gen3 / Gen4 / Gen5 均采用 128b/130b（非 8b/10b！），每方向编码后峰值：
+     Gen3 x16 = 15.754 GB/s，Gen4 x16 = 31.508 GB/s，Gen5 x16 = 63.015 GB/s。
+  2. PCIe Gen6 采用 PAM4 FLIT（236B TLP / 256B），单向远高于 Gen5。
+  3. 解析 TLP 载荷效率 MPS/(MPS+H) 与 DLLP 开销的单调性及物理上限。
+  4. 真实 nvidia-smi topo -m 符号排序（NV# < PIX < PXB < PHB < NODE < SYS）与解析。
 """
-import sys
 import os
+import sys
+import tempfile
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import sim_pcie_bw
 import sim_topo
-import tempfile
 
 
-def test_pcie_gen5_single_direction():
-    """[1] PCIe Gen5 x16 单向 63 GB/s"""
-    # 64 GT/s × 16 / 8 = 128 GBps 双向，单向 64 GBps（未编码）
-    # 编码后 64 × 128/130 ≈ 63.1 GBps
-    peak = sim_pcie_bw.peak_bw_single('gen5', 16)
-    assert 62 < peak < 65, f'Gen5 x16 单向应约 63 GB/s，得 {peak:.1f}'
-    print(f'✓ PCIe Gen5 x16 单向峰值: {peak:.1f} GB/s [1]')
+def test_pcie_encoding_schemes():
+    """Gen3/Gen4/Gen5 全部使用 128b/130b（~98.46%），绝非 8b/10b；Gen6 使用 PAM4 FLIT。"""
+    expected_128_130 = 128 / 130
+    for gen in ('gen3', 'gen4', 'gen5'):
+        spec = sim_pcie_bw.PCIE_SPECS[gen]
+        assert spec['encoding'] == '128b/130b', f'{gen} 应使用 128b/130b，得 {spec["encoding"]}'
+        assert abs(spec['encoding_eff'] - expected_128_130) < 1e-9
+
+    gen6 = sim_pcie_bw.PCIE_SPECS['gen6']
+    assert 'FLIT' in gen6['encoding']
+    assert abs(gen6['encoding_eff'] - 236 / 256) < 1e-9
 
 
-def test_pcie_gen4_bidirectional():
-    """[2] PCIe Gen4 x16 双向 64 GB/s"""
-    # 32 GT/s × 16 / 8 × 2 = 64 GBps
-    peak = sim_pcie_bw.peak_bw('gen4', 16)
-    assert 63 < peak < 65, f'Gen4 x16 双向应 64 GB/s，得 {peak:.1f}'
-    print(f'✓ PCIe Gen4 x16 双向峰值: {peak:.1f} GB/s [2]')
+def test_pcie_encoded_single_direction_peaks():
+    """核对 GPU-11 第 1 章公开规格表（每方向、已扣编码）。"""
+    assert abs(sim_pcie_bw.peak_bw_single('gen3', 16) - 15.754) < 0.01
+    assert abs(sim_pcie_bw.peak_bw_single('gen4', 16) - 31.508) < 0.01
+    assert abs(sim_pcie_bw.peak_bw_single('gen5', 16) - 63.015) < 0.01
+    assert abs(sim_pcie_bw.peak_bw_single('gen6', 16) - 118.0) < 0.01
+
+    # 双向等于 2 倍单向
+    assert abs(sim_pcie_bw.peak_bw('gen5', 16) - 2 * sim_pcie_bw.peak_bw_single('gen5', 16)) < 1e-9
 
 
-def test_h100_h2d_realistic():
-    """[3] H100 pinned H2D 模型预测（Gen4 x16）"""
-    # Gen4 x16: 32 GT/s × 16 / 8 = 32 GBps 原始单向
-    # 扣编码 8b/10b: 32 × 0.8 = 25.6 GB/s
-    # 扣 MPS 256B 开销 (0.83 eff): 25.6 × 0.83 = 21.2 GB/s
-    # 扣 ACK 往返 (10%): 21.2 × 0.9 = 19.1 GB/s
-    # 实测会在 18-20 GB/s 范围（±6% 系统变异）
-    h2d_effective = sim_pcie_bw.h2d_effective_bw('gen4', 16, mps=256)
-    assert 17 < h2d_effective < 21, f'Gen4 x16 H2D 应 18-20 GB/s，得 {h2d_effective:.1f}'
-    print(f'✓ H100 H2D 有效带宽（模型）: {h2d_effective:.1f} GB/s [3]')
+def test_tlp_payload_efficiency_and_effective_bw():
+    """解析 TLP 载荷比 MPS/(MPS+24) 随 MPS 单调递增，且有效带宽严格低于编码后峰值。"""
+    eff64 = sim_pcie_bw.tlp_payload_efficiency('gen5', 64)
+    eff256 = sim_pcie_bw.tlp_payload_efficiency('gen5', 256)
+    eff512 = sim_pcie_bw.tlp_payload_efficiency('gen5', 512)
+    assert abs(eff256 - 256 / 280) < 1e-9
+    assert eff64 < eff256 < eff512 < 1.0
 
+    # Gen5 x16 MPS=256B, DLLP=9%: 63.015 * (256/280) * 0.91 ≈ 52.43 GB/s
+    h2d_g5 = sim_pcie_bw.h2d_effective_bw('gen5', 16, mps=256)
+    assert 50.0 < h2d_g5 < 55.0, f'Gen5 x16 有效载荷上限应约 52.4 GB/s，得 {h2d_g5:.2f}'
 
-def test_gen5_h2d_realistic():
-    """Gen5 x16 pinned H2D 模型预测"""
-    # Gen5 x16: 64 GT/s × 16 / 8 = 64 GBps 原始单向
-    # 扣编码 128b/130b: 64 × 128/130 = 63.08 GB/s
-    # 扣 MPS 256B 开销 (0.83 eff): 63.08 × 0.83 = 52.4 GB/s
-    # 扣 ACK 往返 (10%): 52.4 × 0.9 = 47.1 GB/s
-    # 实测会在 44-50 GB/s 范围（±6% 系统变异）
-    h2d_effective = sim_pcie_bw.h2d_effective_bw('gen5', 16, mps=256)
-    assert 43 < h2d_effective < 51, f'Gen5 x16 H2D 应 44-50 GB/s，得 {h2d_effective:.1f}'
-    print(f'✓ Gen5 x16 H2D 有效带宽（模型）: {h2d_effective:.1f} GB/s')
+    # Gen4 x16 使用 128b/130b 后约为 Gen5 的一半（~26.2 GB/s，而非旧版错用 8b/10b 算出的 19.1 GB/s）
+    h2d_g4 = sim_pcie_bw.h2d_effective_bw('gen4', 16, mps=256)
+    assert abs(h2d_g5 / h2d_g4 - 2.0) < 1e-9, 'Gen5 相对 Gen4 同编码下应严格翻倍'
+    assert 25.0 < h2d_g4 < 28.0
 
 
 def test_bandwidth_monotonicity():
-    """物理卫生：带宽单调性（越新越快，越宽越快）"""
-    # Gen4 vs Gen5
-    gen4_peak = sim_pcie_bw.peak_bw_single('gen4', 16)
-    gen5_peak = sim_pcie_bw.peak_bw_single('gen5', 16)
-    assert gen5_peak > gen4_peak, f'Gen5 {gen5_peak} 应 > Gen4 {gen4_peak}'
-    print(f'✓ Gen5 {gen5_peak:.1f} > Gen4 {gen4_peak:.1f} GB/s')
+    """代际单调性（Gen6 > Gen5 > Gen4 > Gen3）与宽度单调性（x16 > x8 > x4 > x1）。"""
+    peaks = [sim_pcie_bw.peak_bw_single(g, 16) for g in ('gen3', 'gen4', 'gen5', 'gen6')]
+    assert peaks[0] < peaks[1] < peaks[2] < peaks[3]
 
-    # 宽度 Gen5
-    for gen in ['gen4', 'gen5']:
-        peak_x1 = sim_pcie_bw.peak_bw_single(gen, 1)
-        peak_x4 = sim_pcie_bw.peak_bw_single(gen, 4)
-        peak_x16 = sim_pcie_bw.peak_bw_single(gen, 16)
-        assert peak_x16 > peak_x4 > peak_x1, f'{gen} 宽度单调性失败'
-    print(f'✓ 宽度单调性正确')
+    for gen in ('gen3', 'gen4', 'gen5', 'gen6'):
+        w_peaks = [sim_pcie_bw.peak_bw_single(gen, w) for w in (1, 2, 4, 8, 16)]
+        assert w_peaks == sorted(w_peaks) and w_peaks[0] < w_peaks[-1]
+        for w in (1, 4, 8, 16):
+            assert sim_pcie_bw.h2d_effective_bw(gen, w) < sim_pcie_bw.peak_bw_single(gen, w)
 
 
-def test_h2d_leq_peak():
-    """物理卫生：H2D 有效带宽 ≤ 单向峰值"""
-    for gen in ['gen4', 'gen5']:
-        for width in [1, 4, 8, 16]:
-            peak = sim_pcie_bw.peak_bw_single(gen, width)
-            h2d = sim_pcie_bw.h2d_effective_bw(gen, width)
-            assert h2d <= peak, f'{gen} x{width}: H2D {h2d} 不应超过峰值 {peak}'
-    print(f'✓ H2D 有效带宽 ≤ 单向峰值')
+def test_pageable_analytical_model():
+    """可分页内存带宽受制于主机 memcpy 与 PCIe 链路，始终 <= pinned 带宽。"""
+    pinned = sim_pcie_bw.h2d_effective_bw('gen5', 16, mps=256)
+    pipe = sim_pcie_bw.pageable_h2d_analytical_bw(pinned, host_memcpy_gbs=30.0, pipelined=True)
+    serial = sim_pcie_bw.pageable_h2d_analytical_bw(pinned, host_memcpy_gbs=30.0, pipelined=False)
+    assert serial < pipe <= pinned
 
 
-def test_d2h_leq_h2d():
-    """物理卫生：D2H ≤ H2D（往返延迟增加）"""
-    for gen in ['gen4', 'gen5']:
-        for width in [1, 4, 8, 16]:
-            h2d = sim_pcie_bw.h2d_effective_bw(gen, width)
-            d2h = sim_pcie_bw.d2h_effective_bw(gen, width)
-            assert d2h <= h2d, f'{gen} x{width}: D2H {d2h} 不应超过 H2D {h2d}'
-    print(f'✓ D2H ≤ H2D（往返延迟）')
+def test_topo_symbol_order_and_nccl_levels():
+    """符号排序：NV# < PIX < PXB < PHB < NODE < SYS，并核对 NCCL_P2P_LEVEL 判定。"""
+    ranks = [sim_topo.symbol_rank(s) for s in ('NV18', 'PIX', 'PXB', 'PHB', 'NODE', 'SYS')]
+    assert ranks == [0, 1, 2, 3, 4, 5]
+
+    assert sim_topo.is_within_level('NV18', 'NVL') is True
+    assert sim_topo.is_within_level('PIX', 'NVL') is False
+    assert sim_topo.is_within_level('PIX', 'PXB') is True
+    assert sim_topo.is_within_level('PXB', 'PXB') is True
+    assert sim_topo.is_within_level('PHB', 'PXB') is False
+    assert sim_topo.is_within_level('SYS', 'SYS') is True
+    assert sim_topo.is_within_level('NV18', 'LOC') is False
 
 
-def test_topo_distance_order():
-    """物理卫生：距离关系 PXB < PHB < NODE < SYS"""
-    dist_levels = [10, 20, 30, 40]
-    for i, d in enumerate(dist_levels):
-        assert d in sim_topo.TOPO_DISTANCES, f'未知距离 {d}'
-    print(f'✓ 拓扑距离等级正确：{dist_levels}')
-
-
-def test_topo_parse_sample():
-    """解析示例矩阵"""
-    # 创建临时矩阵文件
-    sample_matrix = """GPU 0   GPU 1   GPU 2   GPU 3   GPU 4   GPU 5   GPU 6   GPU 7
-X       1       1       1       10      10      10      10
-1       X       1       1       10      10      10      10
-1       1       X       1       10      10      10      10
-1       1       1       X       10      10      10      10
-10      10      10      10      X       1       1       1
-10      10      10      10      1       X       1       1
-10      10      10      10      1       1       X       1
-10      10      10      10      1       1       1       X
-"""
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
-        f.write(sample_matrix)
+def test_topo_parse_dgx_h100_and_pcie_samples():
+    """解析真实符号格式矩阵（含 NIC 列、CPU/NUMA 亲和列与 Legend）。"""
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, encoding='utf-8') as f:
+        f.write(sim_topo.sample_dgx_h100())
         fname = f.name
-
     try:
         devices, matrix = sim_topo.parse_topo_matrix(fname)
-        assert len(devices) > 0, '应解析出设备列表'
-        assert len(matrix) == 8, '应解析出 8×8 矩阵'
-        assert matrix[0][1] == 1, '设备 0-1 应距离 1'
-        assert matrix[0][4] == 10, '设备 0-4 应距离 10'
-        print(f'✓ 拓扑矩阵解析正确：{len(devices)} 设备，矩阵 {len(matrix)}x{len(matrix[0])}')
+        assert len(devices) == 12  # 8 GPU + 4 NIC
+        assert len(matrix) == 12 and all(len(r) == 12 for r in matrix)
+        # DGX H100 所有 GPU 之间都是 NV18（不是 PCIe！）
+        for i in range(8):
+            for j in range(8):
+                expected = 'X' if i == j else 'NV18'
+                assert matrix[i][j] == expected, f'DGX H100 GPU{i}-GPU{j} 应为 {expected}，得 {matrix[i][j]}'
+        # GPU0 与 NIC0 为 PIX，与 NIC2 为 SYS
+        assert matrix[0][8] == 'PIX'
+        assert matrix[0][10] == 'SYS'
     finally:
         os.unlink(fname)
 
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, encoding='utf-8') as f:
+        f.write(sim_topo.sample_pcie_dual_socket())
+        fname2 = f.name
+    try:
+        devs2, mat2 = sim_topo.parse_topo_matrix(fname2)
+        assert len(devs2) == 8
+        assert mat2[0][1] == 'PIX'
+        assert mat2[0][2] == 'PXB'
+        assert mat2[0][3] == 'PHB'
+        assert mat2[0][4] == 'SYS'
+    finally:
+        os.unlink(fname2)
 
-def test_encoding_loss():
-    """[4] PCIe 编码效率"""
-    # Gen5: 128b/130b = 0.9846
-    gen5_eff = sim_pcie_bw.PCIE_SPECS['gen5']['encoding_eff']
-    assert 0.98 < gen5_eff < 0.99, f'Gen5 编码效率应约 98.46%，得 {gen5_eff*100:.1f}%'
-    print(f'✓ PCIe Gen5 128b/130b 编码效率: {gen5_eff*100:.1f}% [4]')
 
-    # Gen4: 8b/10b = 0.8
-    gen4_eff = sim_pcie_bw.PCIE_SPECS['gen4']['encoding_eff']
-    assert gen4_eff == 0.8, f'Gen4 编码效率应 80%，得 {gen4_eff*100:.1f}%'
-    print(f'✓ PCIe Gen4 8b/10b 编码效率: {gen4_eff*100:.0f}% [5]')
+def run_all():
+    tests = [
+        test_pcie_encoding_schemes,
+        test_pcie_encoded_single_direction_peaks,
+        test_tlp_payload_efficiency_and_effective_bw,
+        test_bandwidth_monotonicity,
+        test_pageable_analytical_model,
+        test_topo_symbol_order_and_nccl_levels,
+        test_topo_parse_dgx_h100_and_pcie_samples,
+    ]
+    print('运行 GPU-11 PCIe 与符号拓扑测试...\n')
+    for fn in tests:
+        fn()
+        print(f'✓ {fn.__name__}')
+    print()
+    print('=' * 50)
+    print(f'全部 {len(tests)} 条测试通过 ✓')
+    print('=' * 50)
 
 
 if __name__ == '__main__':
-    try:
-        test_pcie_gen5_single_direction()
-        test_pcie_gen4_bidirectional()
-        test_h100_h2d_realistic()
-        test_gen5_h2d_realistic()
-        test_bandwidth_monotonicity()
-        test_h2d_leq_peak()
-        test_d2h_leq_h2d()
-        test_topo_distance_order()
-        test_topo_parse_sample()
-        test_encoding_loss()
-        print('\n' + '=' * 60)
-        print('所有测试通过 ✓')
-        print('=' * 60)
-    except AssertionError as e:
-        print(f'\n❌ 测试失败: {e}', file=sys.stderr)
-        sys.exit(1)
+    run_all()

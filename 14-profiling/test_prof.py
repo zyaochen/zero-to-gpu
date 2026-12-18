@@ -1,225 +1,174 @@
-"""Profiling parser 测试。对应 GPU-14 第 2、3、5、6 章。
+"""14-profiling CPU 测试（无需 GPU）。
 
-复现文献数字：
-  1. GPU-Util 现象来自 NVIDIA 官方工具文档（Nsight Systems 用户指南）
-  2. SOL 指标对应 NVIDIA Nsight Compute 指标定义（nccompute metrics.csv）
-  3. Roofline 拐点计算源自 Roofline Model 论文（Williams et al., 2009）
-     H100 拐点 = 989 TFLOPS / (3.35 TB/s) ≈ 295 FLOP/byte
+覆盖：
+  1. nsys cuda_gpu_trace 的区间并集、真实空隙（next_start - prev_end）与重叠流处理
+  2. ncu 五分类（LAUNCH / MEM / TENSOR / COMPUTE / LATENCY）及与 Roofline 一致性
+  3. 按精度选 Roofline 脊点（H100 SXM：BF16 ~295.2、FP8 ~590.7、FP32 = 20.0 FLOP/byte；支持多 GPU 型号）
+  4. GPU-Util 不被 int() 截断为 0、占空比模型与按墙钟跨度逆推时间线
+  5. gpu_workload.py 四段真实 CUDA 负载定义完备
+
+运行方式：python3 test_prof.py  或  pytest test_prof.py
 """
+import contextlib
 import csv
+import io
+import json
 import os
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sim_prof_parse import parse_nsys_kernels, analyze_nsys, parse_ncu_metrics, classify_kernel
-from sim_gpu_util import scenario_gpu_util
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import sim_prof_parse as sp
+import sim_gpu_util as su
+import gpu_workload as gw
 
 
-def test_nsys_parsing():
-    """测试 nsys CSV 解析：时间线、间隙识别。"""
-    # 创建临时 CSV
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=['Name', 'Duration (ns)', 'Grid X', 'Grid Y', 'Grid Z',
-                       'Block X', 'Block Y', 'Block Z', 'Registers Per Thread',
-                       'Static Shared Memory (bytes)', 'Dynamic Shared Memory (bytes)',
-                       'Device', 'Context', 'Stream', 'Correlation ID'],
-        )
-        writer.writeheader()
-        writer.writerow({
-            'Name': 'kernel_a',
-            'Duration (ns)': '1000000',  # 1 ms
-            'Grid X': 128, 'Grid Y': 1, 'Grid Z': 1,
-            'Block X': 256, 'Block Y': 1, 'Block Z': 1,
-            'Registers Per Thread': 64, 'Static Shared Memory (bytes)': 4096,
-            'Dynamic Shared Memory (bytes)': 0, 'Device': 'H100',
-            'Context': 0, 'Stream': 0, 'Correlation ID': 1,
-        })
-        writer.writerow({
-            'Name': 'kernel_b',
-            'Duration (ns)': '1000000',  # 1 ms
-            'Grid X': 128, 'Grid Y': 1, 'Grid Z': 1,
-            'Block X': 256, 'Block Y': 1, 'Block Z': 1,
-            'Registers Per Thread': 64, 'Static Shared Memory (bytes)': 4096,
-            'Dynamic Shared Memory (bytes)': 0, 'Device': 'H100',
-            'Context': 0, 'Stream': 0, 'Correlation ID': 2,
-        })
-        writer.writerow({
-            'Name': 'memcpy_htod',
-            'Duration (ns)': '500000',  # 0.5 ms
-            'Grid X': 0, 'Grid Y': 0, 'Grid Z': 0,
-            'Block X': 0, 'Block Y': 0, 'Block Z': 0,
-            'Registers Per Thread': 0, 'Static Shared Memory (bytes)': 0,
-            'Dynamic Shared Memory (bytes)': 0, 'Device': 'H100',
-            'Context': 0, 'Stream': 0, 'Correlation ID': 3,
-        })
-        csv_file = f.name
+def test_nsys_sample_interval_union_and_gaps():
+    trace = sp.parse_nsys_kernels(os.path.join(HERE, 'sample_nsys_kernels.csv'))
+    # 10_000_000 .. 17_200_000 ns -> 7.200 ms（不是数秒）
+    assert trace['timeline_ns'] == 7_200_000.0
+    assert trace['busy_ns'] == 6_559_300.0
+    assert trace['idle_ns'] == 640_700.0
+    # 真实空闲时间与各段 next_start - prev_end 空隙之和精确相等
+    assert abs(sum(trace['gaps_ns']) - trace['idle_ns']) < 1e-6
+    assert abs(max(trace['gaps_ns']) - 332_200.0) < 1e-6
+    large_gaps = [g for g in trace['gaps_ns'] if g > 100_000.0]
+    assert len(large_gaps) == 2
+
+
+def test_nsys_overlapping_streams_interval_union():
+    """多 stream 重叠执行时，busy_ns 必须取区间并集，GPU 忙占比不得超过 100%。"""
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False, newline='') as f:
+        w = csv.DictWriter(f, fieldnames=['Start (ns)', 'Duration (ns)', 'Stream', 'Grid X', 'Name'])
+        w.writeheader()
+        w.writerow({'Start (ns)': 0, 'Duration (ns)': 1000, 'Stream': 7, 'Grid X': 64, 'Name': 'gemm_a'})
+        w.writerow({'Start (ns)': 500, 'Duration (ns)': 1000, 'Stream': 14, 'Grid X': 0, 'Name': 'memcpy_HtoD'})
+        w.writerow({'Start (ns)': 2000, 'Duration (ns)': 500, 'Stream': 7, 'Grid X': 64, 'Name': 'gemm_b'})
+        path = f.name
 
     try:
-        kernels, memcpy_ns, timeline_ns = parse_nsys_kernels(csv_file)
-
-        # 断言 1: 解析成功
-        assert 'kernel_a' in kernels, 'kernel_a not found'
-        assert 'kernel_b' in kernels, 'kernel_b not found'
-        assert len(kernels['kernel_a']) == 1, 'kernel_a count mismatch'
-
-        # 断言 2: 时间累加正确
-        assert memcpy_ns == 500000, f'memcpy 计算错误: {memcpy_ns}'
-        kernel_total = sum(sum(d) for d in kernels.values())
-        assert kernel_total == 2000000, f'kernel 总时间计算错误: {kernel_total}'
-
-        # 断言 3: GPU-Util 计算（3.5ms / 3.5ms = 100%）
-        stats = analyze_nsys(kernels, memcpy_ns, timeline_ns)
-        assert stats['gpu_util'] == 100.0, f'GPU-Util 应为 100%，得 {stats["gpu_util"]}'
-
-        print('✓ test_nsys_parsing passed')
-
+        trace = sp.parse_nsys_kernels(path)
+        # [0, 1500] union [2000, 2500] => timeline=2500, busy=2000, idle=500, gap=[500]
+        assert trace['timeline_ns'] == 2500.0
+        assert trace['busy_ns'] == 2000.0
+        assert trace['idle_ns'] == 500.0
+        assert trace['gaps_ns'] == [500.0]
+        assert trace['busy_ns'] < trace['kernel_sum_ns'] + trace['memcpy_total_ns']
     finally:
-        os.unlink(csv_file)
+        os.unlink(path)
 
 
-def test_ncu_five_classification():
-    """测试五分类：MEM、COMPUTE、LATENCY、TENSOR、LAUNCH。"""
-    # 测试数据：五种典型 kernel
-    test_cases = [
-        # 高显存占用 → MEM
-        {
-            'name': 'high_memory_kernel',
-            'sol_compute': 40, 'sol_memory': 85, 'sm_occupancy': 75,
-            'mem_throughput': 2800, 'stall_mem_dep': 45, 'stall_exec_dep': 5,
-            'stall_lg': 5, 'stall_icache': 2, 'stall_tcache': 3,
-            'gpu_time_ns': 1000000,
-            'expected_category': 'MEM',
-        },
-        # 高计算占用、高占用率 → COMPUTE
-        {
-            'name': 'compute_kernel',
-            'sol_compute': 72, 'sol_memory': 35, 'sm_occupancy': 85,
-            'mem_throughput': 1500, 'stall_mem_dep': 15, 'stall_exec_dep': 25,
-            'stall_lg': 10, 'stall_icache': 5, 'stall_tcache': 10,
-            'gpu_time_ns': 1000000,
-            'expected_category': 'COMPUTE',
-        },
-        # 低占用率 → LATENCY
-        {
-            'name': 'latency_bound',
-            'sol_compute': 45, 'sol_memory': 40, 'sm_occupancy': 35,
-            'mem_throughput': 1200, 'stall_mem_dep': 50, 'stall_exec_dep': 10,
-            'stall_lg': 5, 'stall_icache': 2, 'stall_tcache': 3,
-            'gpu_time_ns': 1000000,
-            'expected_category': 'LATENCY',
-        },
-        # 高计算、高带宽 → TENSOR
-        {
-            'name': 'tensor_core_kernel',
-            'sol_compute': 68, 'sol_memory': 42, 'sm_occupancy': 88,
-            'mem_throughput': 2600, 'stall_mem_dep': 20, 'stall_exec_dep': 15,
-            'stall_lg': 8, 'stall_icache': 3, 'stall_tcache': 4,
-            'gpu_time_ns': 1000000,
-            'expected_category': 'TENSOR',
-        },
-    ]
-
-    for tc in test_cases:
-        cat, reason = classify_kernel(tc)
-        assert cat == tc['expected_category'], \
-            f"分类错误: {tc['name']} 预期 {tc['expected_category']}, 得 {cat}"
-        print(f'✓ test_ncu_five_classification: {tc["name"]} → {cat}')
-
-
-def test_roofline_ridge_h100():
-    """测试 Roofline 脊点计算（H100 SXM 公开数据）。
-
-    源数据：
-      - H100 SXM 峰值: 989 TFLOPS (BF16 稠密)
-      - H100 SXM 显存带宽: 3.35 TB/s
-      - 脊点 = 989 * 10^12 FLOPS / (3.35 * 10^12 bytes/s) ≈ 295 FLOP/byte
-
-    出处：NVIDIA 官方规格页（核对于 2026-11-02）
-    """
-    ridge_h100 = 989 / 3.35  # TFLOPS / (TB/s) = FLOP/byte
-    assert 290 < ridge_h100 < 300, f'H100 脊点计算错误: {ridge_h100}'
-    print(f'✓ test_roofline_ridge_h100: ridge={ridge_h100:.1f} FLOP/byte')
-
-
-def test_gpu_util_misleading():
-    """测试 GPU-Util 假象：1 个 SM 占用显示 100% GPU-Util。
-
-    来源：NVIDIA Nsight Systems 文档
-    """
-    # 1 kernel × 1 SM (1/132 of H100) 应显示 100% GPU-Util
-    # 但真实 SM Activity 仅 0.76%
-    num_kernels = 1
-    sm_occupancy = 1.0 / 132  # 1 SM out of 132
-    total_sm = 132
-
-    active_sms = int(num_kernels * sm_occupancy * total_sm)
-    gpu_util_pct = 100.0 if active_sms > 0 else 0.0
-    sm_activity = (active_sms / total_sm * 100)
-
-    assert gpu_util_pct == 100.0, '单 SM kernel 应显示 100% GPU-Util'
-    assert 0.7 < sm_activity < 0.9, f'单 SM Activity 应约 0.76%，得 {sm_activity}'
-    print(f'✓ test_gpu_util_misleading: 1 SM → {gpu_util_pct}% GPU-Util, {sm_activity:.2f}% real SM Activity')
-
-
-def test_stall_reason_monotonicity():
-    """测试 Stall Reason 数据合理性：各类 stall 总和不超 100%。"""
-    test_cases = [
-        {'stall_mem_dep': 40, 'stall_exec_dep': 15, 'stall_lg': 20, 'stall_icache': 5, 'stall_tcache': 10},
-        {'stall_mem_dep': 60, 'stall_exec_dep': 5, 'stall_lg': 10, 'stall_icache': 3, 'stall_tcache': 2},
-    ]
-
-    for tc in test_cases:
-        total = sum(tc.values())
-        assert total <= 100, f'Stall Reason 总和超 100%: {total}'
-    print('✓ test_stall_reason_monotonicity passed')
-
-
-def test_parse_ncu_metrics():
-    """测试 ncu metrics.csv 解析。"""
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as f:
-        writer = csv.DictWriter(f, fieldnames=[
-            'Kernel Name', 'GPU Time (ns)', 'SOL - Compute (%)', 'SOL - Memory (%)',
-            'Memory Throughput (GB/s)', 'Achieved SM Occupancy (%)',
-            'Stall Reason - LG Throttle (%)', 'Stall Reason - Instruction Cache Miss (%)',
-            'Stall Reason - Execution Dependency (%)', 'Stall Reason - Memory Dependency (%)',
-            'Stall Reason - Texture Cache Miss (%)',
-        ])
-        writer.writeheader()
-        writer.writerow({
-            'Kernel Name': 'test_kernel',
-            'GPU Time (ns)': '2000000',
-            'SOL - Compute (%)': '65.5',
-            'SOL - Memory (%)': '42.3',
-            'Memory Throughput (GB/s)': '2400',
-            'Achieved SM Occupancy (%)': '82.5',
-            'Stall Reason - LG Throttle (%)': '10',
-            'Stall Reason - Instruction Cache Miss (%)': '3',
-            'Stall Reason - Execution Dependency (%)': '12',
-            'Stall Reason - Memory Dependency (%)': '35',
-            'Stall Reason - Texture Cache Miss (%)': '5',
-        })
-        csv_file = f.name
+def test_nsys_rejects_missing_start_column():
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False, newline='') as f:
+        w = csv.DictWriter(f, fieldnames=['Name', 'Duration (ns)'])
+        w.writeheader()
+        w.writerow({'Name': 'gemm', 'Duration (ns)': 1000})
+        path = f.name
 
     try:
-        data = parse_ncu_metrics(csv_file)
-        assert len(data) == 1, 'Should parse 1 kernel'
-        assert data[0]['name'] == 'test_kernel'
-        assert data[0]['sol_compute'] == 65.5
-        assert data[0]['sm_occupancy'] == 82.5
-        print('✓ test_parse_ncu_metrics passed')
+        raised = False
+        try:
+            sp.parse_nsys_kernels(path)
+        except ValueError:
+            raised = True
+        assert raised, '缺少 Start (ns) 列应抛出 ValueError'
     finally:
-        os.unlink(csv_file)
+        os.unlink(path)
+
+
+def test_ncu_five_categories_and_sample_consistency():
+    # 验证 sample_ncu_metrics.csv 的四个核各归其类、无分类/Roofline 矛盾
+    sample = sp.parse_ncu_metrics(os.path.join(HERE, 'sample_ncu_metrics.csv'))
+    cats = {k['name']: sp.classify_kernel(k)[0] for k in sample}
+    assert cats['ampere_bf16_s16816gemm_bf16_128x128'] == 'TENSOR'
+    assert cats['fp32_sgemm_cublas_kernel'] == 'COMPUTE'
+    assert cats['elementwise_scale_bf16_kernel'] == 'MEM'
+    assert cats['low_occ_dep_chain_fp32_kernel'] == 'LATENCY'
+
+    # 验证 LAUNCH 类别可达
+    tiny_launch = {
+        'name': 'tiny_add_kernel', 'precision': 'BF16', 'launch_count': 2000,
+        'gpu_time_ns': 1500.0, 'sol_compute': 5.0, 'sol_memory': 8.0,
+        'tensor_pipe': 0.0, 'sm_occupancy': 12.0,
+    }
+    assert sp.classify_kernel(tiny_launch)[0] == 'LAUNCH'
+
+
+def test_precision_aware_roofline_ridge():
+    # H100 SXM：BF16 = 989 / 3.35 ≈ 295.22，FP8 = 1979 / 3.35 ≈ 590.75，FP32 = 67 / 3.35 = 20.0
+    _, _, r_bf16 = sp.ridge_flop_per_byte('h100-sxm', 'BF16')
+    _, _, r_fp8 = sp.ridge_flop_per_byte('h100-sxm', 'FP8')
+    _, _, r_fp32 = sp.ridge_flop_per_byte('h100-sxm', 'FP32')
+    _, _, r_a100_bf16 = sp.ridge_flop_per_byte('a100-sxm', 'BF16')
+
+    assert abs(r_bf16 - 989.0 / 3.35) < 0.01
+    assert abs(r_fp8 - 1979.0 / 3.35) < 0.01
+    assert abs(r_fp32 - 20.0) < 0.01
+    assert abs(r_a100_bf16 - 312.0 / 2.039) < 0.01
+    assert r_fp8 > r_bf16 > r_a100_bf16 > r_fp32
+
+
+def test_gpu_util_no_zero_truncation_and_duty_cycle():
+    # 1 kernel × 1 SM on H100 -> 100% GPU-Util, ~0.76% SM Activity
+    m1 = su.compute_gpu_util_metrics(num_kernels=1, sm_occupancy=1.0 / 132, gpu='h100-sxm', duty_cycle=1.0)
+    assert m1['active_sms'] == 1
+    assert m1['gpu_util_pct'] == 100.0
+    assert abs(m1['sm_activity_pct'] - 100.0 / 132) < 1e-6
+
+    # 极小 sm_occupancy 不能因 int() 截断成 0 SM / 0% GPU-Util
+    m2 = su.compute_gpu_util_metrics(num_kernels=2, sm_occupancy=0.001, gpu='h100-sxm', duty_cycle=1.0)
+    assert m2['active_sms'] >= 1
+    assert m2['gpu_util_pct'] == 100.0
+
+    # 占空比 20%（微核 2 us + 发射间隙 8 us）
+    m3 = su.compute_gpu_util_metrics(num_kernels=1, sm_occupancy=1.0, gpu='h100-sxm', duty_cycle=0.20)
+    assert abs(m3['gpu_util_pct'] - 20.0) < 1e-6
+    assert abs(m3['sm_activity_pct'] - 20.0) < 1e-6
+
+
+def test_gpu_util_timeline_wall_clock():
+    events = [
+        {'timestamp_ns': 0, 'duration_ns': 1_000_000, 'sm_count': 1},
+        {'timestamp_ns': 2_000_000, 'duration_ns': 1_000_000, 'sm_count': 1},
+    ]
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
+        json.dump(events, f)
+        path = f.name
+
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = su.timeline_analysis(path, total_sm=132)
+        assert abs(r['wall_ms'] - 3.0) < 1e-6
+        assert abs(r['gpu_util_pct'] - 200.0 / 3.0) < 1e-6
+        assert abs(r['avg_active_sms'] - 2.0 / 3.0) < 1e-6
+    finally:
+        os.unlink(path)
+
+
+def test_gpu_workload_runners_defined():
+    assert set(gw.RUNNERS.keys()) == {'1', '2', '3', '4'}
+    assert set(gw.WORKLOAD_META.keys()) == {'1', '2', '3', '4'}
+    for fn in gw.RUNNERS.values():
+        assert callable(fn)
+
+
+def main():
+    tests = [
+        test_nsys_sample_interval_union_and_gaps,
+        test_nsys_overlapping_streams_interval_union,
+        test_nsys_rejects_missing_start_column,
+        test_ncu_five_categories_and_sample_consistency,
+        test_precision_aware_roofline_ridge,
+        test_gpu_util_no_zero_truncation_and_duty_cycle,
+        test_gpu_util_timeline_wall_clock,
+        test_gpu_workload_runners_defined,
+    ]
+    for fn in tests:
+        fn()
+    print(f'PASS ({len(tests)} tests)')
 
 
 if __name__ == '__main__':
-    print('Running profiling tests...\n')
-    test_nsys_parsing()
-    test_parse_ncu_metrics()
-    test_ncu_five_classification()
-    test_roofline_ridge_h100()
-    test_gpu_util_misleading()
-    test_stall_reason_monotonicity()
-    print('\n✓ All tests passed!')
+    main()

@@ -22,7 +22,7 @@
 
 ### 总览图
 
-![图](assets/02-ledger/fig-01.jpg)
+![H100 SXM 屋顶线：拐点左侧等带宽，右侧才拼算力](assets/02-ledger/fig-01.svg)
 
 ### 📎 与系列其他文档的分工
 
@@ -114,7 +114,7 @@ ReLU、GELU、LayerNorm、Dropout，这些算子虽然计算逻辑简单，但�
 
 <b>收益递减律。</b>多数情况下，前 20% 的优化工作能获得 80% 的收益。手工优化 CUDA kernel 的后续工作往往收益递减，甚至因为代码复杂度增加、寄存器压力、缓存一致性问题而反向优化。所以实践中要权衡投入和产出。矩阵乘接近实测上限（H100 BF16 的 MAMF 约为峰值的 86%）就到头了，继续抠 kernel 不如换算法，或交给编译器（如 Triton）。
 
-![图](assets/02-ledger/fig-02.jpg)
+![常见算子强度跨四个数量级：只有大矩阵乘和长 prefill 过拐点](assets/02-ledger/fig-02.svg)
 
 > 💡 <b>常见误区。</b>强度是看错账的常见原因。一个算子的全局强度高，不代表它不受带宽制约，片上强度低也会构成瓶颈。另一个误区是混淆 FLOPS（浮点数操作数）和有效 FLOPS。一个 kernel 的算术吞吐可能很高，但如果在重复计算或搬运多余数据，有效 FLOPS（结果产出速率）会很低。Roofline 的两条线都是硬约束，超越不了；选错了方向，优化效果反而恶化。
 
@@ -148,7 +148,7 @@ GPU 上不止有 Tensor Core。FP32 的标量单元或 SIMD 单元吞吐远低�
 
 具体对标时，查一下硬件规格说明书（如 H100 的 datasheet）找出不同单元的峰值。小批量或序列短的情况下，逐元素算子的开销相对较大（kernel launch 延迟占比高），所以优先考虑融合，不要为每个算子独立发起 kernel。如果逐元素算子无法融合（比如在复杂的控制流中），至少要用 BF16 或 FP8，不要用 FP32 白白浪费吞吐。
 
-![图](assets/02-ledger/fig-03.jpg)
+![峰值打折与单元切换：实测线和 FP32 屋顶都远低于标称](assets/02-ledger/fig-03.svg)
 
 > 💡 <b>常见误区。</b>很多人看到测出的吞吐与厂商数字差距很大，就觉得硬件有问题。这是正常现象。厂商数字通常是在理想的 access pattern、完美的缓存命中率、理想的功耗限制下的峰值，实际应用难以达到。另一个误区是只关注算力线、忽视带宽线。Roofline 两条线都是硬约束，超越不了；理解它们的交点（拐点）位置，才能正确判断优化方向。
 
@@ -198,7 +198,7 @@ GPU 上不止有 Tensor Core。FP32 的标量单元或 SIMD 单元吞吐远低�
 >
 > 如果数据搬运成为瓶颈，Tensor Core 再多也无法提升性能，甚至因为更多 Tensor Core 空转而增加热量和功耗。高性能 kernel 的设计首先要确保瓶颈不是带宽；如果是，增加 Tensor Core 个数反而会浪费功耗预算。
 
-![图](assets/02-ledger/fig-04.jpg)
+![三类瓶颈的治疗路径相反：先用 batch 翻倍判类，再动手](assets/02-ledger/fig-04.svg)
 
 > 🔑 **本章要点**：三类瓶颈（开销、带宽、算力）的治疗路径截然不同，判断错了方向就反效果。batch 翻倍法是快速定位瓶颈的实用工具，通过观察时间增长率推断当前的制约条件。融合四个逐元素算子的完整案例展示了如何从带宽受限优化到接近拐点。本章消掉的是对“优化”的盲目假设，建立了“定位才能优化”的因果链条。
 
@@ -238,7 +238,7 @@ GPU 上不止有 Tensor Core。FP32 的标量单元或 SIMD 单元吞吐远低�
 >
 > 编译器的融合和 schedule 往往比人的直觉更好，特别是对新的硬件特性（比如 Hopper 的 TMA、Tensor Memory Accelerator）。编译器能尝试更多的分块组合、自动调优超参数、考虑全局的数据流和缓存。而手写 kernel 往往是一个特定问题的最优解，泛化性差。
 
-![图](assets/02-ledger/fig-05.jpg)
+![融合 4 个逐元素算子：显存搬运和理论下限同降 4 倍](assets/02-ledger/fig-05.svg)
 
 > 🔑 **本章要点**：融合通过消除中间结果的显存往返，减少搬运字节，提升应用的算术强度。同时融合摊销固定的 kernel launch 开销，对小算子特别有效。融合有手写、Triton、自动编译三种方式，各有权衡。本章消掉或隐藏的是无效的显存往返和 launch 开销。
 
@@ -286,7 +286,7 @@ decode 阶段的线性层计算 y = W^T x，其中 W 是权重矩阵（通常 d_
 
 但实际推理往往采用 batch 处理，同时生成 256 个 token 的情形是常见的。此时运算量翻 256 倍变成约 30 GFLOP，但权重 W 只需读一次，搬运只多了约 8%：权重 117 MB + 256 份输入 2 MiB + 256 份输出 7 MiB ≈ 127 MB。强度变成约 237 FLOP/字节，接近但仍低于拐点 295，时间 37.9 µs，几乎和 1 个 token 一样。batch 到 512，强度 441.1，越过拐点，变成算力受限；batch 到 1024，强度 774.9。sim_roofline.py decode 的输出显示：用 2 字节权重格式越过拐点需约 512 个 token，用 4 bit（0.5 字节）权重格式只需 128 个 token。这就解释了为什么 decode 的 batch size 对吞吐影响这么大：单个 token 的请求内存延迟很长，但 batch 聚合后能快速转换为算力受限，显著提升 GPU 利用率。
 
-![图](assets/02-ledger/fig-06.jpg)
+![Decode 线性层强度随批大小爬升：4-bit 比 BF16 早 4 倍过拐点](assets/02-ledger/fig-06.svg)
 
 ### 7.2 prefill 注意力的强度与成本
 
@@ -298,7 +298,7 @@ prefill 阶段计算自注意力 Q K^T V，其中 Q、K、V 都是 n×d 的矩�
 
 decode 时每生成一个新 token，都要从 KV cache（过去所有 token 的 K 和 V）计算注意力权重。假设上下文有 32K token，KV cache 的大小是 32K × 128（head_dim） × 2（K 和 V） × 字节数。若用 FP8 压缩，每个注意力头约 8 MiB；一个 Transformer block 有 8 个 KV 头，总 64 MiB；一个 32 层模型就是 2 GB 左右。每生成一个 token，要把这 2 GB 都读一遍，用来计算注意力权重。运算量很小（矩阵-向量乘和 softmax），所以强度约 1 FLOP/字节（见 code_outputs.md sim_roofline.py attn），完全是内存延迟主导。[[23]](https://arxiv.org/abs/2309.06180)
 
-![图](assets/02-ledger/fig-07.jpg)
+![Decode 注意力强度恒定：上下文翻倍，KV 搬运与耗时同翻倍](assets/02-ledger/fig-07.svg)
 
 新的优化技术是 PagedAttention，把 KV cache 分页存储到物理页而不是连续的虚拟显存，减少内存碎片和拷贝开销（这属于”隐藏等待”）。[[23]](https://arxiv.org/abs/2309.06180) GQA（grouped query attention）让多个 query 头共享少数 KV 头，比如 32 个 query 头共用 8 个 KV 头，相当于把 KV 搬运量减到 1/4，但这改变了模型结构，需要单独训练。这两个手段都不改变强度（仍是 1 FLOP/字节），但降低了显存占用或搬运字节，属于”消除等待”的一部分。更根本的优化是减少 KV 维度本身（蒸馏层数、量化到 1 bit）或改变存储排列（提高缓存友好度）。KV 从 FP8 进一步降到 4 bit，能把 KV cache 显存占用和搬运字节再减一半，但精度损失需要在离线评估（BLEU、ROUGE）上验证是否可接受。同一张卡，KV cache 越小，能容纳的并发请求越多，吞吐越高，这是提升 decode batch size 的关键。
 
@@ -320,7 +320,7 @@ MFU 是虚拟指标，分子必须明确定义为”有效”运算（不含重�
 
 一个容易犯的错误是用峰值算力（989 TFLOPS）直接除，但实际应该用”能达到的最好成绩”（约 786 TFLOPS，即实测 MSMF），拐点才对得上，MFU 才不会虚高。量实际 MFU 时，用 wall-clock time 计算：收集一整个训练周期（包括数据加载、forward、backward、通信、优化器更新）的端到端时间 T，以及这个周期里有多少个 token 被处理（N token），计算 MFU = (N × flops_per_token) / (card_peak_flops × T)。如果发现 MFU 低于预期（比如应该 40% 但实测 30%），用 ncu 和 nsys 对标：nsys 的时间线看是否有 kernel 间的空隙（W_host），ncu 的 warp 占用率看是否 Tensor Core 经常空闲（W_mem），这样才能定位具体的等待项。
 
-![图](assets/02-ledger/fig-08.jpg)
+![8B 稠密训练 MFU 随吞吐线性增长：达 50% 需每卡 8,098 tok/s](assets/02-ledger/fig-08.svg)
 
 ### 8.2 注意力成本与通信开销
 

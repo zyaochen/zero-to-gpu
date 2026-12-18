@@ -18,7 +18,7 @@
 - <b>pinned 内存更快，但要复用。</b>Harris 在 PCIe Gen2 的老笔记本上测得 pinned 5.77 GB/s、可分页 2.31 GB/s，约 2.5 倍；256 MiB 分别约 46.5 ms 和 116 ms（第 1、7 章）。[[7]](https://developer.nvidia.com/blog/how-optimize-data-transfers-cuda-cc/)
 - <b>短 kernel 先删同步，再上 CUDA Graph。</b>V100 上 2.9 µs 的 kernel，每次都同步时含开销 9.6 µs，每步只同步一次降到 3.8 µs，CUDA Graph 降到 3.4 µs，建图约 50 步回本（第 8 章）。[[8]](https://developer.nvidia.com/blog/cuda-graphs/)
 
-![图](assets/03-cuda/fig-01.jpg)
+![kernel launch 立即返回，同步点才让主机等 GPU 清空队列](assets/03-cuda/fig-01.svg)
 
 <b>📎 与系列其他文档的分工</b>：GPU-01（[GPU-01｜硬件｜GPU 架构：SM、存储层级与延迟隐藏](./01-arch.md)）讲 warp 驻留与访存延迟隐藏，本篇讲主机与设备之间的交互；GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）给出 Roofline 和理论时间，本篇用实测工具定位主机侧的等待；GPU-04（[GPU-04｜硬件｜访存与归约：合并访存、共享内存与 warp 归约](./04-memory.md)）处理 kernel 内部等显存的时间；GPU-15（[GPU-15｜单机｜PyTorch 运行时](./15-runtime.md)）深入 PyTorch 运行时的开销和调用链，本篇第 10 章只对上 CUDA 概念。
 
@@ -190,7 +190,7 @@ Harris 的例子用 cudaMallocManaged 分配统一内存。kernel 第一次碰�
 
 ### 尾效应：最后一波在等谁
 
-![图](assets/03-cuda/fig-04.jpg)
+![3907 块排 4 波，末波仅 70.0% 有活，空出 317 个块位](assets/03-cuda/fig-04.svg)
 
 一波的结束时间由这一波里最慢的块决定。最后一波只有 70% 的块位在干活，其余资源空着等它跑完。4 波总共 4 × 1056 = 4224 个块位，空 317 个，占 7.5%；对这种每块都很短、彼此差不多的访存型 kernel，7.5% 大致就是尾巴能浪费的时间上限。
 
@@ -259,7 +259,7 @@ CUDA 编程指南的说法是，stream 像一个工作队列，程序往里面�
 
 所以多 stream 只是“允许”并发，能不能真的并发还取决于硬件：两个 stream 的 H2D 拷贝要抢同一个拷贝引擎，两个 kernel 要抢同一批 SM。第 7 章会看到，拷贝引擎的数量直接决定了切块重叠的效果。
 
-![图](assets/03-cuda/fig-05.jpg)
+![多 stream 切块把拷贝藏进计算：串行 9t 压到重叠 5t](assets/03-cuda/fig-05.svg)
 
 ### 默认 stream 会打断并发
 
@@ -385,7 +385,7 @@ Graph 把一串操作（kernel、内存拷贝、memset、事件、主机回调�
 
 捕获得到的图还要经过 cudaGraphInstantiate 实例化。Gray 的说明是，实例化会预先创建并初始化所有 kernel 的工作描述符，让它们之后能以最快速度反复发射；之后每次 cudaGraphLaunch 一次性提交整张图，省掉逐个提交的开销[[8]](https://developer.nvidia.com/blog/cuda-graphs/)。
 
-![图](assets/03-cuda/fig-07.jpg)
+![先删同步再上 CUDA Graph：单 kernel 从 9.6 降至 3.4 µs](assets/03-cuda/fig-07.svg)
 
 建图不是免费的。Gray 的实验里，建图加实例化约 400 µs；每个 kernel 从 3.8 µs 降到 3.4 µs，每步 20 个 kernel 省 20 × 0.4 = 8 µs，所以要跑约 400 ÷ 8 = 50 步才能回本[[8]](https://developer.nvidia.com/blog/cuda-graphs/)。实验一共跑 1000 步，建图成本被摊薄；如果一张图只用几次，就是净亏。
 
@@ -421,7 +421,7 @@ CUDA 运行时为每个主机线程维护一个错误状态，默认是 cudaSucc
 
 kernel 执行期间的错误要等下一次检查错误状态时才报出来，可能是 cudaGetLastError、cudaPeekAtLastError，也可能是任何一个返回 cudaError_t 的 API[[27]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html)。还有一点容易踩坑：运行时 API 返回错误时不清除错误状态，所以 kernel 非法访存这样的异步错误，会被此后每一个运行时 API 返回，直到调用 cudaGetLastError 清掉为止[[27]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html)。日志里一连串 API 都报同一个错，源头往往是更早的某个 kernel。
 
-![图](assets/03-cuda/fig-08.jpg)
+![同步错在 launch 即报，异步错拖到下一次检查才冒头](assets/03-cuda/fig-08.svg)
 
 ### 检查放在哪里
 

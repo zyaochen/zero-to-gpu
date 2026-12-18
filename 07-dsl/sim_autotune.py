@@ -1,53 +1,52 @@
 """Triton Autotune 与持久化 kernel（CPU 估算）。对应 GPU-07 第 3-4 章。
 
-核心指标：
-  1. 瓦片大小与共享内存：大瓦片提升算力利用率，但共享内存容量有限
-  2. 配置过滤：autotune 必须过滤掉超出 SMEM 限制的配置
-  3. 持久化策略：一个线程块处理多个 k 瓦片，减少线程块启动开销
-  4. Reset-to-zero 成本：原地更新 kernel 需要额外的内存屏障
+核心指标与真实硬件约束：
+  1. 共享内存上限（NVIDIA Compute Capability）：
+       - 静态默认：48 KiB/block
+       - RTX 4090 (CC 8.9)：99 KiB/block opt-in（100 KiB/SM）
+       - A100 (CC 8.0)：163 KiB/block opt-in（164 KiB/SM）
+       - H100 (CC 9.0)：227 KiB/block opt-in（228 KiB/SM）
+  2. 持久化 kernel 网格：只启动 min(num_sms, tiles_m × tiles_n) 个常驻线程块，
+     每个线程块在片上循环领取多个输出瓦片（H100 132 SM 处理 4096 瓦片 -> 网格缩减 31.03x）。
+  3. Autotune 过滤：按目标 GPU 真实 opt-in SMEM 上限过滤全部候选配置（不做人为截断）。
 
 子命令：
-  smem-usage     瓦片大小 -> 共享内存用量
-  persistent-grid 持久化 kernel 的网格大小和 k 循环次数
-  autotune-sweep 完整自动调优过程（理想情况）
+  smem-usage      瓦片大小与缓冲级数 -> 共享内存用量与各卡适配情况
+  persistent-grid 持久化 kernel 网格大小（min(SM, tiles)）与每 SM 领取瓦片数
+  autotune-sweep  给定 GPU 真实 SMEM 上限下的候选配置过滤
+  reset-to-zero   原地累加矩阵清零的 HBM 带宽耗时估算
 
 用法：
   python3 sim_autotune.py smem-usage --block-m 128 --block-n 128 --block-k 32 --dtype f32
-  python3 sim_autotune.py persistent-grid --m 4096 --n 4096 --k 4096 --block-m 64 --block-n 64
-  python3 sim_autotune.py autotune-sweep --gpu h100-sxm --m 512 --n 512 --k 512
+  python3 sim_autotune.py persistent-grid --gpu h100-sxm --m 4096 --n 4096 --k 4096 --block-m 64 --block-n 64
+  python3 sim_autotune.py autotune-sweep --gpu h100-sxm --m 4096 --n 4096 --k 4096
+  python3 sim_autotune.py reset-to-zero --gpu h100-sxm --m 4096 --n 4096
 """
 import argparse
+import math
 import os
 import sys
-from typing import List, Dict
+from typing import Dict
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
-from specs import GPUS, get
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from specs import GPUS, get  # noqa: E402
+from sim_dsl import DTYPE_BYTES, SMEM_OPTIN_KB, SMEM_STATIC_DEFAULT_KB, gpu_smem_optin_kb  # noqa: E402
 
-# 共享内存容量（H100 SXM）
-SMEM_PER_BLOCK_BYTES = 96 * 1024  # 96 KB 默认，支持扩展到 192 KB
+SMEM_RTX4090_OPTIN_KB = 99
+SMEM_A100_OPTIN_KB = 163
+SMEM_H100_OPTIN_KB = 227
+CUDA_SMEM_RESERVED_BYTES = 1024  # CUDA 每 block 保留 1 KiB
 
 
-def smem_usage(block_m: int, block_n: int, block_k: int, dtype: str) -> Dict:
-    """
-    计算矩阵乘 kernel 的共享内存用量。
-
-    双缓冲：
-      - A 矩阵块 (BM, BK): 2 × BM × BK × dtype_bytes
-      - B 矩阵块 (BK, BN): 2 × BK × BN × dtype_bytes
-
-    来源：Triton GEMM tutorial，https://triton-lang.org/main/getting-started/tutorials/09-persistent-matmul.html
-    """
-    dtype_bytes = {'f32': 4, 'f16': 2, 'bf16': 2, 'f64': 8}[dtype]
-
-    # 双缓冲 A 和 B
-    smem_a = 2 * block_m * block_k * dtype_bytes
-    smem_b = 2 * block_k * block_n * dtype_bytes
-    total_smem = smem_a + smem_b
-
-    # 额外 overhead: 同步、工作队列等（估算 2KB）
-    overhead = 2 * 1024
-    total_with_overhead = total_smem + overhead
+def smem_usage(block_m: int, block_n: int, block_k: int, dtype: str, num_stages: int = 2) -> Dict:
+    """计算矩阵乘 kernel 多级缓冲共享内存用量（含 1 KiB CUDA 保留），并校验各卡上限。"""
+    dtype_bytes = DTYPE_BYTES[dtype]
+    smem_a = num_stages * block_m * block_k * dtype_bytes
+    smem_b = num_stages * block_k * block_n * dtype_bytes
+    subtotal = smem_a + smem_b
+    total_bytes = subtotal + CUDA_SMEM_RESERVED_BYTES
+    total_kb = total_bytes / 1024.0
 
     return {
         'block_m': block_m,
@@ -55,223 +54,214 @@ def smem_usage(block_m: int, block_n: int, block_k: int, dtype: str) -> Dict:
         'block_k': block_k,
         'dtype': dtype,
         'dtype_bytes': dtype_bytes,
+        'num_stages': num_stages,
         'smem_a_bytes': smem_a,
         'smem_b_bytes': smem_b,
-        'smem_subtotal': total_smem,
-        'overhead_bytes': overhead,
-        'total_bytes': total_with_overhead,
-        'total_mb': total_with_overhead / (1024 * 1024),
-        'fits_default_96kb': total_with_overhead <= 96 * 1024,
-        'fits_max_192kb': total_with_overhead <= 192 * 1024,
+        'smem_subtotal': subtotal,
+        'reserved_bytes': CUDA_SMEM_RESERVED_BYTES,
+        'total_bytes': total_bytes,
+        'total_kb': total_kb,
+        'fits_static_48kb': total_bytes <= SMEM_STATIC_DEFAULT_KB * 1024,
+        'fits_rtx4090_99kb': total_bytes <= SMEM_RTX4090_OPTIN_KB * 1024,
+        'fits_a100_163kb': total_bytes <= SMEM_A100_OPTIN_KB * 1024,
+        'fits_h100_227kb': total_bytes <= SMEM_H100_OPTIN_KB * 1024,
     }
 
 
-def persistent_grid(m: int, n: int, k: int, block_m: int, block_n: int) -> Dict:
-    """
-    持久化 kernel：一个线程块循环处理多个 k 瓦片，而不是启动多个块。
+def persistent_grid(
+    m: int,
+    n: int,
+    k: int,
+    block_m: int,
+    block_n: int,
+    gpu_name: str = 'h100-sxm',
+    num_sms: int = None,
+) -> Dict:
+    """持久化 kernel 网格分析：启动 min(num_sms, tiles_m × tiles_n) 个常驻线程块。"""
+    gpu = get(gpu_name)
+    if num_sms is None:
+        num_sms = gpu.sm if gpu.sm > 0 else 132
 
-    传统网格：Z 维（k 维）启动多个块，同步开销大。
-    持久化：Z 维只启动 1，每个块循环 ceil(K / block_k) 次。
-
-    来源：Triton 官方持久化矩阵乘教程。
-    """
-    tiles_m = (m + block_m - 1) // block_m
-    tiles_n = (n + block_n - 1) // block_n
-
-    # 传统方式：grid = (tiles_m, tiles_n, 1)
+    tiles_m = math.ceil(m / block_m)
+    tiles_n = math.ceil(n / block_n)
     traditional_blocks = tiles_m * tiles_n
-
-    # 持久化方式：同样的块数，但循环处理所有 k
-    persistent_blocks = tiles_m * tiles_n  # 块数相同
-    # 每个块处理的 k 迭代数（后续会根据 block_k 计算）
+    persistent_blocks = min(num_sms, traditional_blocks)
+    tiles_per_sm_max = math.ceil(traditional_blocks / persistent_blocks) if persistent_blocks > 0 else 0
+    reduction_ratio = traditional_blocks / persistent_blocks if persistent_blocks > 0 else 1.0
 
     return {
-        'm': m,
-        'n': n,
-        'k': k,
+        'gpu': gpu.name,
+        'num_sms': num_sms,
+        'm': m, 'n': n, 'k': k,
         'block_m': block_m,
         'block_n': block_n,
         'tiles_m': tiles_m,
         'tiles_n': tiles_n,
         'traditional_grid_blocks': traditional_blocks,
         'persistent_grid_blocks': persistent_blocks,
-        'grid_reduction_ratio': traditional_blocks / persistent_blocks if persistent_blocks > 0 else 1.0,
+        'tiles_per_sm_max': tiles_per_sm_max,
+        'grid_reduction_ratio': reduction_ratio,
     }
 
 
-def autotune_sweep(gpu_name: str, m: int, n: int, k: int, max_configs: int = 24) -> Dict:
-    """
-    Triton autotune 的完整过程估算。
+def autotune_sweep(
+    gpu_name: str,
+    m: int,
+    n: int,
+    k: int,
+    block_k: int = 64,
+    dtype: str = 'bf16',
+    max_smem_kb: int = None,
+) -> Dict:
+    """在目标 GPU 的真实 opt-in SMEM 上限下过滤全部 54 个候选配置（BM×BN×stages×warps）。"""
+    key = gpu_name.lower()
+    if key in GPUS:
+        gpu_display = get(key).name
+    elif key in SMEM_OPTIN_KB:
+        gpu_display = f'{gpu_name} (SMEM {SMEM_OPTIN_KB[key]} KiB)'
+    else:
+        gpu_display = get(gpu_name).name  # 触发明确报错
+    if max_smem_kb is None:
+        max_smem_kb = gpu_smem_optin_kb(gpu_name)
+    max_smem_bytes = max_smem_kb * 1024
+    dtype_bytes = DTYPE_BYTES[dtype]
 
-    参考 Triton 官方 persistent GEMM 教程的 24 个配置。在 FP16 下，
-    最大的配置需要 384 KB 共享内存，RTX 4090 (96 KB) 只能运行其中 6 个。
-
-    来源：https://triton-lang.org/main/getting-started/tutorials/09-persistent-matmul.html
-    """
-    gpu = get(gpu_name)
-
-    # 生成候选配置：block_m, block_n, num_stages, num_warps
     block_ms = [64, 128, 256]
     block_ns = [64, 128, 256]
     num_stages_list = [3, 4, 5]
     num_warps_list = [4, 8]
 
     all_configs = []
+    valid_configs = []
     for bm in block_ms:
         for bn in block_ns:
             for stages in num_stages_list:
                 for warps in num_warps_list:
-                    all_configs.append({
+                    smem_per_stage = (bm * block_k + block_k * bn) * dtype_bytes
+                    total_smem = stages * smem_per_stage + CUDA_SMEM_RESERVED_BYTES
+                    cfg = {
                         'block_m': bm,
                         'block_n': bn,
-                        'block_k': 16,  # 固定为 16
+                        'block_k': block_k,
                         'num_stages': stages,
                         'num_warps': warps,
-                    })
+                        'smem_kb': total_smem / 1024.0,
+                    }
+                    all_configs.append(cfg)
+                    if total_smem <= max_smem_bytes:
+                        valid_configs.append(cfg)
 
-    # 过滤：计算每个配置的 SMEM 用量（简化：只计算双缓冲部分）
-    # num_stages 个 buffer，每个 stage 有 A 和 B
-    dtype_bytes = 2  # FP16
-    valid_configs = []
-
-    for cfg in all_configs:
-        # 估算共享内存（保守估计）
-        smem_per_stage = (cfg['block_m'] * cfg['block_k'] +
-                         cfg['block_k'] * cfg['block_n']) * dtype_bytes
-        total_smem = cfg['num_stages'] * smem_per_stage + 2 * 1024  # overhead
-
-        if total_smem <= 96 * 1024:  # 默认 96 KB
-            valid_configs.append({**cfg, 'smem_bytes': total_smem})
-
-    # 只保留前 max_configs 个
-    valid_configs = valid_configs[:max_configs]
-
+    max_candidate_kb = max(c['smem_kb'] for c in all_configs)
     return {
-        'gpu': gpu_name,
+        'gpu': gpu_display,
         'm': m, 'n': n, 'k': k,
+        'dtype': dtype,
+        'block_k': block_k,
+        'max_smem_kb': max_smem_kb,
+        'max_candidate_smem_kb': max_candidate_kb,
         'all_candidate_configs': len(all_configs),
         'valid_configs_count': len(valid_configs),
-        'filter_ratio': len(valid_configs) / len(all_configs) if all_configs else 0,
+        'filter_ratio': len(valid_configs) / len(all_configs) if all_configs else 0.0,
         'sample_valid_configs': valid_configs[:5],
-        'note': 'FP16 下，384KB 配置在 96KB SMEM 的卡上被过滤；'
-                '持久化教程 24 个配置中有 6 个能在 RTX 4090 上运行。',
     }
 
 
-def reset_to_zero_cost(m: int, n: int, threads_per_block: int = 128) -> Dict:
-    """
-    原地更新（in-place update）kernel 的 reset-to-zero 成本。
-
-    Triton autotune 中，reset_to_zero=True 会在每个线程块启动时清零输出矩阵，
-    防止累积错误。成本是额外的内存写操作。
-
-    来源：Triton autotune 文档。
-    """
-    # 假设矩阵是 FP32 (4 字节)
-    dtype_bytes = 4
+def reset_to_zero_cost(m: int, n: int, gpu_name: str = 'h100-sxm', threads_per_block: int = 128) -> Dict:
+    """原地累加输出矩阵清零（reset_to_zero）的 HBM 写带宽耗时估算。"""
+    gpu = get(gpu_name)
+    dtype_bytes = 4  # FP32 accumulator output
     total_elements = m * n
     total_bytes = total_elements * dtype_bytes
-
-    # 清零成本：每个线程块清零一部分
-    num_blocks = (total_elements + threads_per_block - 1) // threads_per_block
-    bytes_per_block = (threads_per_block * dtype_bytes)
-
-    # 带宽成本估算：H100 HBM 3.35 TB/s
-    h100_bw_tbs = 3.35
-    h100_bw_gbs = h100_bw_tbs * 1000
-    time_us = total_bytes / (h100_bw_gbs * 1e9) * 1e6
+    num_blocks = math.ceil(total_elements / threads_per_block)
+    time_us = total_bytes / (gpu.hbm_tbs * 1e12) * 1e6
 
     return {
-        'm': m,
-        'n': n,
+        'gpu': gpu.name,
+        'm': m, 'n': n,
         'total_elements': total_elements,
         'total_bytes': total_bytes,
         'dtype_bytes': dtype_bytes,
-        'threads_per_block': threads_per_block,
         'num_blocks_needed': num_blocks,
-        'time_us_h100': time_us,
-        'estimated_overhead_pct': (time_us / 100.0) * 100,  # 假设总时间 100 μs（示例）
+        'time_us': time_us,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description='GPU-07 Autotune 与持久化分析')
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     subparsers = parser.add_subparsers(dest='command')
 
-    # smem-usage 子命令
-    p_smem = subparsers.add_parser('smem-usage', help='共享内存用量')
+    p_smem = subparsers.add_parser('smem-usage', help='共享内存用量与各卡上限校验')
     p_smem.add_argument('--block-m', type=int, default=128)
     p_smem.add_argument('--block-n', type=int, default=128)
     p_smem.add_argument('--block-k', type=int, default=32)
-    p_smem.add_argument('--dtype', type=str, default='f32')
+    p_smem.add_argument('--num-stages', type=int, default=2)
+    p_smem.add_argument('--dtype', type=str, default='f32', choices=list(DTYPE_BYTES))
 
-    # persistent-grid 子命令
-    p_persist = subparsers.add_parser('persistent-grid', help='持久化网格')
+    p_persist = subparsers.add_parser('persistent-grid', help='持久化 kernel 网格分析')
+    p_persist.add_argument('--gpu', type=str, default='h100-sxm')
     p_persist.add_argument('--m', type=int, default=4096)
     p_persist.add_argument('--n', type=int, default=4096)
     p_persist.add_argument('--k', type=int, default=4096)
     p_persist.add_argument('--block-m', type=int, default=64)
     p_persist.add_argument('--block-n', type=int, default=64)
 
-    # autotune-sweep 子命令
-    p_autotune = subparsers.add_parser('autotune-sweep', help='自动调优过程')
+    p_autotune = subparsers.add_parser('autotune-sweep', help='真实 SMEM 上限下的配置过滤')
     p_autotune.add_argument('--gpu', type=str, default='h100-sxm')
-    p_autotune.add_argument('--m', type=int, default=512)
-    p_autotune.add_argument('--n', type=int, default=512)
-    p_autotune.add_argument('--k', type=int, default=512)
+    p_autotune.add_argument('--m', type=int, default=4096)
+    p_autotune.add_argument('--n', type=int, default=4096)
+    p_autotune.add_argument('--k', type=int, default=4096)
+    p_autotune.add_argument('--block-k', type=int, default=64)
+    p_autotune.add_argument('--dtype', type=str, default='bf16', choices=list(DTYPE_BYTES))
+    p_autotune.add_argument('--max-smem-kb', type=int, default=None)
 
-    # reset-to-zero 子命令
-    p_reset = subparsers.add_parser('reset-to-zero', help='原地更新成本')
+    p_reset = subparsers.add_parser('reset-to-zero', help='原地累加清零成本')
+    p_reset.add_argument('--gpu', type=str, default='h100-sxm')
     p_reset.add_argument('--m', type=int, default=4096)
     p_reset.add_argument('--n', type=int, default=4096)
 
     args = parser.parse_args()
 
     if args.command == 'smem-usage':
-        result = smem_usage(args.block_m, args.block_n, args.block_k, args.dtype)
-        print(f'共享内存用量分析')
-        print(f'  block_m            {result["block_m"]}')
-        print(f'  block_n            {result["block_n"]}')
-        print(f'  block_k            {result["block_k"]}')
-        print(f'  dtype              {result["dtype"]}')
-        print(f'  smem_a_bytes       {result["smem_a_bytes"]}')
-        print(f'  smem_b_bytes       {result["smem_b_bytes"]}')
-        print(f'  smem_subtotal      {result["smem_subtotal"]}')
-        print(f'  overhead_bytes     {result["overhead_bytes"]}')
-        print(f'  total_bytes        {result["total_bytes"]}')
-        print(f'  total_mb           {result["total_mb"]:.2f}')
-        print(f'  fits_default_96kb  {result["fits_default_96kb"]}')
-        print(f'  fits_max_192kb     {result["fits_max_192kb"]}')
+        r = smem_usage(args.block_m, args.block_n, args.block_k, args.dtype, args.num_stages)
+        print('共享内存用量分析')
+        print(f'  tile (BM×BN×BK)      {r["block_m"]}×{r["block_n"]}×{r["block_k"]} ({r["dtype"]}, stages={r["num_stages"]})')
+        print(f'  smem_a_bytes         {r["smem_a_bytes"]} ({r["smem_a_bytes"]/1024:.1f} KiB)')
+        print(f'  smem_b_bytes         {r["smem_b_bytes"]} ({r["smem_b_bytes"]/1024:.1f} KiB)')
+        print(f'  CUDA reserved        {r["reserved_bytes"]} (1.0 KiB)')
+        print(f'  total_kb             {r["total_kb"]:.1f} KiB')
+        print(f'  fits_static_48kb     {r["fits_static_48kb"]}')
+        print(f'  fits_rtx4090_99kb    {r["fits_rtx4090_99kb"]}')
+        print(f'  fits_a100_163kb      {r["fits_a100_163kb"]}')
+        print(f'  fits_h100_227kb      {r["fits_h100_227kb"]}')
 
     elif args.command == 'persistent-grid':
-        result = persistent_grid(args.m, args.n, args.k, args.block_m, args.block_n)
-        print(f'持久化 Kernel 网格分析 ({args.m}×{args.n}×{args.k})')
-        print(f'  tiles_m                    {result["tiles_m"]}')
-        print(f'  tiles_n                    {result["tiles_n"]}')
-        print(f'  traditional_grid_blocks    {result["traditional_grid_blocks"]}')
-        print(f'  persistent_grid_blocks     {result["persistent_grid_blocks"]}')
-        print(f'  grid_reduction_ratio       {result["grid_reduction_ratio"]:.2f}x')
+        r = persistent_grid(args.m, args.n, args.k, args.block_m, args.block_n, args.gpu)
+        print(f'持久化 Kernel 网格分析 ({r["gpu"]}, SM={r["num_sms"]}, {args.m}×{args.n}×{args.k})')
+        print(f'  输出瓦片网格               {r["tiles_m"]}×{r["tiles_n"]} = {r["traditional_grid_blocks"]} blocks')
+        print(f'  持久化启动块数             {r["persistent_grid_blocks"]} blocks (min(SM, tiles))')
+        print(f'  每 SM 最多处理瓦片数       {r["tiles_per_sm_max"]}')
+        print(f'  网格缩减倍数               {r["grid_reduction_ratio"]:.2f}x')
 
     elif args.command == 'autotune-sweep':
-        result = autotune_sweep(args.gpu, args.m, args.n, args.k)
-        print(f'Autotune 配置扫描 ({args.gpu}, {args.m}×{args.n}×{args.k})')
-        print(f'  all_candidate_configs  {result["all_candidate_configs"]}')
-        print(f'  valid_configs_count    {result["valid_configs_count"]}')
-        print(f'  filter_ratio           {result["filter_ratio"]:.1%}')
-        print(f'  note                   {result["note"]}')
-        if result['sample_valid_configs']:
-            print(f'  sample_valid_configs:')
-            for cfg in result['sample_valid_configs']:
-                print(f'    BM={cfg["block_m"]:3d} BN={cfg["block_n"]:3d} '
+        r = autotune_sweep(args.gpu, args.m, args.n, args.k, args.block_k, args.dtype, args.max_smem_kb)
+        print(f'Autotune 配置扫描 ({r["gpu"]}, {args.m}×{args.n}×{args.k}, {r["dtype"]}, BK={r["block_k"]})')
+        print(f'  max_smem_kb            {r["max_smem_kb"]} KiB (最大候选 {r["max_candidate_smem_kb"]:.0f} KiB)')
+        print(f'  all_candidate_configs  {r["all_candidate_configs"]}')
+        print(f'  valid_configs_count    {r["valid_configs_count"]}')
+        print(f'  filter_ratio           {r["filter_ratio"]:.1%}')
+        if r['sample_valid_configs']:
+            print('  sample_valid_configs (前 5 个):')
+            for cfg in r['sample_valid_configs']:
+                print(f'    BM={cfg["block_m"]:3d} BN={cfg["block_n"]:3d} BK={cfg["block_k"]} '
                       f'stages={cfg["num_stages"]} warps={cfg["num_warps"]} '
-                      f'smem={cfg["smem_bytes"]/1024:.0f}KB')
+                      f'smem={cfg["smem_kb"]:.1f} KiB')
 
     elif args.command == 'reset-to-zero':
-        result = reset_to_zero_cost(args.m, args.n)
-        print(f'Reset-to-zero 成本分析 ({args.m}×{args.n})')
-        print(f'  total_bytes           {result["total_bytes"]}')
-        print(f'  num_blocks_needed     {result["num_blocks_needed"]}')
-        print(f'  time_us_h100          {result["time_us_h100"]:.3f}')
+        r = reset_to_zero_cost(args.m, args.n, args.gpu)
+        print(f'Reset-to-zero 成本分析 ({r["gpu"]}, {args.m}×{args.n} FP32)')
+        print(f'  total_bytes           {r["total_bytes"]} ({r["total_bytes"]/1e6:.2f} MB)')
+        print(f'  num_blocks_needed     {r["num_blocks_needed"]}')
+        print(f'  time_us               {r["time_us"]:.2f} μs')
 
     else:
         parser.print_help()

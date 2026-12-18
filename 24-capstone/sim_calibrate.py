@@ -1,214 +1,233 @@
 #!/usr/bin/env python3
-"""Calibration table: estimated vs actual training metrics for published models.
+"""Calibration table: estimated vs actual training metrics for published LLM runs.
 
-GPU-24 calibration track: builds a lookup table of public LLM training runs,
-comparing our estimation (MFU, days, card-hours) against reported actuals.
-Helps validate the sim_plan_train.py model and calibrate MFU assumptions.
-
-Datasets:
-  - Llama 3 405B (Meta 2024): 15.6T tokens, 16128 H100-SXM, 30.84M GPU-hours → ~79.75 days (HF model card)
-  - DeepSeek-V3 (DeepSeek 2024): 14.8T tokens, 2048 H800, 2.664M GPU-hours → ~54.4 days pretraining (arxiv 2412.19437)
-
-Reference: Llama 3.1 405B model card, DeepSeek-V3 technical report (arXiv 2412.19437).
-TPU runs such as PaLM are left out: specs.py has no TPU entry, so their MFU cannot be back-solved here.
+Authoritative public anchors (GPU-24 Ch. 4):
+  - Llama 3.1 405B (Meta, arXiv 2407.21783 & HF model card):
+      405B dense, 15.6T tokens, up to 16,384 H100 SXM (BF16 dense 989 TFLOPS),
+      30.84M total H100 GPU-hours -> equivalent 78.43 wall days at 16,384 GPUs.
+      Back-solved overall MFU from total GPU-hours = 34.5% (paper Table 4 steady-state MFU = 38%–43%).
+  - DeepSeek-V3 (DeepSeek-AI, arXiv 2412.19437 Table 1):
+      37B active / 671B total MoE, 14.8T pretraining tokens, 2,048 H800 SXM (FP8 training),
+      2.664M pretraining H800 GPU-hours -> equivalent 54.20 wall days at 2,048 GPUs.
+      Back-solved overall MFU = 17.3% against native FP8 dense peak (1,979 TFLOPS),
+      or 34.6% against BF16 dense peak (989 TFLOPS).
 
 Usage:
   python3 sim_calibrate.py list
-  python3 sim_calibrate.py verify llama3-405b [--mfu 0.50 --fault-factor 1.08]
-
-CPU only; outputs comparison table with error metrics.
+  python3 sim_calibrate.py verify llama3-405b [--mfu 0.41 --checkpoint-oh 0.05 --fault-factor 1.08]
+  python3 sim_calibrate.py verify deepseek-v3 [--mfu 0.20 --precision fp8]
 """
-import sys
+import argparse
 import os
+import sys
 from dataclasses import dataclass
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'common'))
 from specs import GPUS, get
 
 
-@dataclass
+@dataclass(frozen=True)
 class PublicRun:
     """Published training run baseline."""
+    slug: str
     name: str
-    model_params_b: float        # Billions
-    total_tokens_t: float        # Trillions
-    gpu_type: str                # specs key
-    num_gpu: int
-    reported_days: float         # Days from paper
-    reported_card_hours: float   # Card-hours if given, else None
-    source: str                  # Paper / blog URL snippet
+    model_params_b: float        # Active params in billions (used in 6*N*T)
+    total_tokens_t: float        # Trillions of tokens
+    gpu_type: str                # Key in common/specs.py
+    precision: str               # Native training precision ('bf16' or 'fp8')
+    num_gpu: int                 # Max cluster GPUs from paper
+    reported_card_hours: float   # Published GPU-hours
+    steady_mfu_note: str         # Paper steady-state MFU note
+    source: str                  # Citation
+
+    @property
+    def reported_days(self):
+        """Equivalent wall-clock days at num_gpu = reported_card_hours / (num_gpu * 24)."""
+        return self.reported_card_hours / (self.num_gpu * 24.0)
 
 
 RUNS = [
     PublicRun(
-        name='Llama 3 405B',
-        model_params_b=405,
-        total_tokens_t=15.6,  # 15T from paper, 15.6T exact; HF model card: ~15T
+        slug='llama3-405b',
+        name='Llama 3.1 405B',
+        model_params_b=405.0,
+        total_tokens_t=15.6,
         gpu_type='h100-sxm',
-        num_gpu=16128,
-        reported_days=79.75,  # 30.84M GPU-hours / (16128 * 24) = ~79.75 days from HF model card; NOT 168 (source: HuggingFace meta-llama/Llama-3.1-405B model card https://huggingface.co/meta-llama/Llama-3.1-405B)
-        reported_card_hours=30.84e6,  # 30.84M GPU-hours on H100-80GB from HF model card
-        source='HuggingFace meta-llama/Llama-3.1-405B model card, 30.84M GPU-hours'
+        precision='bf16',
+        num_gpu=16384,
+        reported_card_hours=30.84e6,
+        steady_mfu_note='38%–43% (Table 4 steady-state)',
+        source='HF Llama-3.1-405B card (30.84M H100-h) & arXiv 2407.21783 (16,384 H100)',
     ),
     PublicRun(
-        name='DeepSeek-V3 (MoE: 37B active / 671B total)',
-        model_params_b=37,  # 37B activated parameters per token (MoE: only active params count for FLOPs in 6NT formula)
+        slug='deepseek-v3',
+        name='DeepSeek-V3 (37B/671B MoE)',
+        model_params_b=37.0,
         total_tokens_t=14.8,
         gpu_type='h800',
-        num_gpu=2048,  # Actual 2048 H800 from arxiv 2412.19437
-        reported_days=54.4,  # 2.664M GPU-hours / (2048 * 24) = ~54.4 days pretraining; NOT 163 (source: arxiv 2412.19437 Table 1: 14.8T tokens, 2.664M GPU-hours)
-        reported_card_hours=2.664e6,  # 2.664M GPU-hours pretraining from arxiv 2412.19437
-        source='DeepSeek-V3 arxiv 2412.19437: 37B activated params (MoE), 14.8T tokens, 2.664M pretraining GPU-hours on 2048 H800'
+        precision='fp8',
+        num_gpu=2048,
+        reported_card_hours=2.664e6,
+        steady_mfu_note='FP8 training (180K H800-h / 1T tok)',
+        source='arXiv 2412.19437 Table 1 (2.664M pretrain H800-h on 2,048 H800)',
     ),
 ]
 
 
+def _peak_tflops(gpu, precision):
+    p = precision.lower()
+    if p == 'fp8' and gpu.fp8_tflops > 0:
+        return gpu.fp8_tflops
+    return gpu.bf16_tflops
+
+
 def compute_flops(model_b, tokens_t):
-    """Standard dense transformer: 6 * N * T FLOPs."""
-    return 6 * (model_b * 1e9) * (tokens_t * 1e12)
+    """Standard 6 * N * T FLOPs (dense params, or active params approx for MoE)."""
+    return 6.0 * (model_b * 1e9) * (tokens_t * 1e12)
 
 
-def estimate_days(model_b, tokens_t, gpu_type, num_gpu, mfu=0.5, checkpoint_oh=0.15, fault_factor=1.05):
-    """Estimate training time using sim_plan_train logic.
-
-    Note: checkpoint_oh and fault_factor are separate from the 6*N*T FLOPs calculation.
-    In practice, Llama 3 and DeepSeek report days that include these overheads.
-    Conservative defaults: 15% checkpoint overhead, 5% fault recovery.
-    """
+def estimate_days(model_b, tokens_t, gpu_type, num_gpu, mfu=0.41, checkpoint_oh=0.05,
+                  fault_factor=1.08, precision='bf16'):
+    """Estimate total wall-clock days from steady-state MFU plus reliability overhead."""
     gpu = get(gpu_type)
     flops = compute_flops(model_b, tokens_t)
-    peak_flops = gpu.bf16_tflops * 1e12 * num_gpu
-    effective_flops = peak_flops * mfu
-    base_seconds = flops / effective_flops
-    # Checkpoint overhead: assume checkpoint_oh fraction of base time
-    ckpt_seconds = base_seconds * checkpoint_oh
-    total_seconds = (base_seconds + ckpt_seconds) * fault_factor
-    return total_seconds / 86400
+    peak_flops = _peak_tflops(gpu, precision) * 1e12 * num_gpu
+    base_seconds = flops / (peak_flops * mfu)
+    total_seconds = base_seconds * (1.0 + checkpoint_oh) * fault_factor
+    return total_seconds / 86400.0
 
 
-def estimate_mfu(model_b, tokens_t, gpu_type, num_gpu, reported_days):
-    """Back-solve MFU from reported days."""
+def estimate_mfu(model_b, tokens_t, gpu_type, num_gpu, reported_days, precision='bf16'):
+    """Back-solve overall MFU (including downtime/other stages) from reported days & GPU count."""
     gpu = get(gpu_type)
     flops = compute_flops(model_b, tokens_t)
-    reported_seconds = reported_days * 86400
-    peak_flops = gpu.bf16_tflops * 1e12 * num_gpu
-    effective_flops = flops / reported_seconds
-    return effective_flops / peak_flops
+    reported_seconds = reported_days * 86400.0
+    peak_flops = _peak_tflops(gpu, precision) * 1e12 * num_gpu
+    return (flops / reported_seconds) / peak_flops
+
+
+def find_run(query):
+    """Match a run by slug or name (case-insensitive, ignoring hyphens/spaces)."""
+    norm_q = query.lower().replace('-', '').replace(' ', '').replace('_', '')
+    for r in RUNS:
+        norm_slug = r.slug.lower().replace('-', '')
+        norm_name = r.name.lower().replace('-', '').replace(' ', '')
+        if norm_q == norm_slug or norm_q in norm_slug or norm_q in norm_name:
+            return r
+    return None
 
 
 def cmd_list():
-    """List all public runs."""
+    """List all public calibration runs with explicit precision口径."""
     print('Public Training Runs for Calibration')
-    print('=' * 100)
-    print(f'{"Model":20} {"Params":>8} {"Tokens":>8} {"GPU":>12} {"#GPU":>7} {"Days":>8} {"MFU*":>6} {"Source":>30}')
-    print('-' * 100)
+    print('=' * 108)
+    print(f'{"Slug":14} {"Model":27} {"Active":>7} {"Tokens":>7} {"GPU":>10} {"#GPU":>6} '
+          f'{"GPU-h":>8} {"Eq.Days":>8} {"MFU(BF16)":>10} {"MFU(Nat.)":>10}')
+    print('-' * 108)
     for run in RUNS:
-        mfu = estimate_mfu(run.model_params_b, run.total_tokens_t, run.gpu_type,
-                          run.num_gpu, run.reported_days)
-        print(f'{run.name:20} {run.model_params_b:>8.0f}B {run.total_tokens_t:>8.2f}T {get(run.gpu_type).name:>12} '
-              f'{run.num_gpu:>7} {run.reported_days:>8.0f} {mfu * 100:>5.1f}% {run.source[:28]:>30}')
+        mfu_bf16 = estimate_mfu(run.model_params_b, run.total_tokens_t, run.gpu_type,
+                                run.num_gpu, run.reported_days, precision='bf16')
+        mfu_nat = estimate_mfu(run.model_params_b, run.total_tokens_t, run.gpu_type,
+                               run.num_gpu, run.reported_days, precision=run.precision)
+        nat_lbl = f'{mfu_nat * 100:.1f}%({run.precision.upper()})'
+        print(f'{run.slug:14} {run.name:27} {run.model_params_b:>6.0f}B {run.total_tokens_t:>6.1f}T '
+              f'{get(run.gpu_type).name:>10} {run.num_gpu:>6} {run.reported_card_hours / 1e6:>7.3f}M '
+              f'{run.reported_days:>8.2f} {mfu_bf16 * 100:>9.1f}% {nat_lbl:>10}')
     print()
-    print('* MFU solved backwards from reported days; includes checkpoint and fault overhead.')
+    print('Notes:')
+    print('  - Eq.Days = reported GPU-hours / (#GPU * 24).')
+    print('  - MFU solved backwards from total GPU-hours includes faults, maintenance, and stage transitions.')
+    print('  - DeepSeek-V3 trained in FP8: MFU is 17.3% vs FP8 dense peak (1,979 TF), 34.6% vs BF16 peak (989 TF).')
 
 
-def cmd_verify(name, mfu=0.50, checkpoint_oh=0.5, fault_factor=1.08):
+def cmd_verify(name, mfu=None, checkpoint_oh=0.05, fault_factor=1.08, precision=None):
     """Verify estimation against one public run."""
-    run = None
-    for r in RUNS:
-        if name.lower() in r.name.lower():
-            run = r
-            break
+    run = find_run(name)
     if not run:
-        print(f'Not found: {name}. Available: {", ".join(r.name for r in RUNS)}')
+        print(f'Not found: {name}. Available slugs: {", ".join(r.slug for r in RUNS)}')
         return
 
+    prec = (precision or run.precision).lower()
     gpu = get(run.gpu_type)
+    peak_tf = _peak_tflops(gpu, prec)
 
-    # Back-solve actual MFU from reported days
-    actual_mfu = estimate_mfu(run.model_params_b, run.total_tokens_t, run.gpu_type,
-                             run.num_gpu, run.reported_days)
+    actual_mfu_nat = estimate_mfu(run.model_params_b, run.total_tokens_t, run.gpu_type,
+                                  run.num_gpu, run.reported_days, precision=prec)
+    actual_mfu_bf16 = estimate_mfu(run.model_params_b, run.total_tokens_t, run.gpu_type,
+                                   run.num_gpu, run.reported_days, precision='bf16')
 
-    # Estimate with given MFU
+    # Default steady-state MFU input when omitted: paper steady-state anchor
+    if mfu is None:
+        mfu = 0.41 if run.slug == 'llama3-405b' else (0.20 if prec == 'fp8' else 0.40)
+
     est_days = estimate_days(run.model_params_b, run.total_tokens_t, run.gpu_type,
-                            run.num_gpu, mfu=mfu, checkpoint_oh=checkpoint_oh, fault_factor=fault_factor)
+                             run.num_gpu, mfu=mfu, checkpoint_oh=checkpoint_oh,
+                             fault_factor=fault_factor, precision=prec)
 
-    # Breakdown
     flops = compute_flops(run.model_params_b, run.total_tokens_t)
-    peak_flops = gpu.bf16_tflops * 1e12 * run.num_gpu
-
-    compute_days = (flops / (peak_flops * actual_mfu)) / 86400  # Theoretical at actual MFU
-    base_days_est = (flops / (peak_flops * mfu)) / 86400
-
+    peak_flops = peak_tf * 1e12 * run.num_gpu
+    base_days_est = (flops / (peak_flops * mfu)) / 86400.0
     est_ckpt_days = base_days_est * checkpoint_oh
-    est_fault_days = (base_days_est + est_ckpt_days) * (fault_factor - 1)
+    est_fault_days = (base_days_est + est_ckpt_days) * (fault_factor - 1.0)
 
-    card_hours_reported = run.reported_days * 24 * run.num_gpu if run.reported_card_hours is None else run.reported_card_hours
-    card_hours_est = est_days * 24 * run.num_gpu
+    card_hours_reported = run.reported_card_hours
+    card_hours_est = est_days * 24.0 * run.num_gpu
 
-    cost_est = card_hours_est * 12.0 / 1e6 * (run.total_tokens_t * 1e12)  # $ per token
-
-    print(f'Verification: {run.name}')
-    print(f'=' * 80)
+    print(f'Verification: {run.name} ({run.slug})')
+    print('=' * 80)
+    print(f'Source: {run.source}')
     print()
-    print(f'Model & Hardware')
-    print(f'  Model                     {run.model_params_b:.0f}B params')
+    print('Model & Hardware')
+    print(f'  Active params             {run.model_params_b:.0f}B')
     print(f'  Total tokens              {run.total_tokens_t:.2f}T')
-    print(f'  GPU                       {gpu.name}')
-    print(f'  Count                     {run.num_gpu}')
+    print(f'  GPU / Precision           {gpu.name} / {prec.upper()} (dense peak {peak_tf:.0f} TFLOPS)')
+    print(f'  Cluster GPUs              {run.num_gpu:,}')
     print()
-    print(f'Time Accounting')
-    print(f'  Reported                  {run.reported_days:.1f} days')
-    print(f'  Estimated (MFU={mfu:.0%})     {est_days:.1f} days ({(est_days - run.reported_days) / run.reported_days * 100:+.1f} %)')
-    print(f'  Error                     {est_days - run.reported_days:+.1f} days')
+    print('Time Accounting')
+    print(f'  Reported equiv. days      {run.reported_days:.2f} days (from {card_hours_reported / 1e6:.3f}M GPU-h)')
+    print(f'  Estimated (MFU={mfu * 100:.1f}%)    {est_days:.2f} days ({(est_days - run.reported_days) / run.reported_days * 100:+.1f}%)')
+    print(f'  Error                     {est_days - run.reported_days:+.2f} days')
     print()
-    print(f'MFU Breakdown')
-    print(f'  Peak throughput           {peak_flops / 1e15:.1f} PF/s')
-    print(f'  Actual (back-solved)      {actual_mfu * 100:.1f}%')
-    print(f'  Estimate input            {mfu * 100:.1f}%')
+    print('MFU Breakdown')
+    print(f'  Peak throughput ({prec.upper():4})    {peak_flops / 1e15:.1f} PF/s')
+    print(f'  Back-solved ({prec.upper():4})        {actual_mfu_nat * 100:.1f}% (overall GPU-hours basis)')
+    if prec != 'bf16':
+        print(f'  Back-solved (BF16)        {actual_mfu_bf16 * 100:.1f}% (BF16 peak basis)')
+    print(f'  Paper reference           {run.steady_mfu_note}')
+    print(f'  Estimate steady-state MFU {mfu * 100:.1f}%')
     print()
-    print(f'Overhead Attribution (estimated)')
-    print(f'  Base compute              {base_days_est:.1f} days')
-    print(f'  Checkpoint ({checkpoint_oh:.0%})           {est_ckpt_days:.1f} days')
-    print(f'  Fault recovery            {est_fault_days:.1f} days')
-    print(f'  Total                     {est_days:.1f} days')
+    print('Overhead Attribution (estimated)')
+    print(f'  Base compute              {base_days_est:.2f} days')
+    print(f'  Checkpoint ({checkpoint_oh * 100:.1f}%)          {est_ckpt_days:.2f} days')
+    print(f'  Fault recovery ({(fault_factor - 1) * 100:.1f}%)      {est_fault_days:.2f} days')
+    print(f'  Total                     {est_days:.2f} days')
     print()
-    print(f'Card-hours & Cost')
+    print('Card-hours')
     print(f'  Reported card-hours       {card_hours_reported:,.0f}')
-    print(f'  Estimated card-hours      {card_hours_est:,.0f} ({(card_hours_est - card_hours_reported) / card_hours_reported * 100:+.1f} %)')
+    print(f'  Estimated card-hours      {card_hours_est:,.0f} ({(card_hours_est - card_hours_reported) / card_hours_reported * 100:+.1f}%)')
 
 
 def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        print('Commands:')
-        print('  python3 sim_calibrate.py list')
-        print('  python3 sim_calibrate.py verify llama3-405b [--mfu 0.50 --checkpoint-oh 0.5 --fault-factor 1.08]')
-        return
+    parser = argparse.ArgumentParser(description='Calibration table for published LLM training runs')
+    subparsers = parser.add_subparsers(dest='cmd')
 
-    cmd = sys.argv[1].lower()
-    if cmd == 'list':
+    subparsers.add_parser('list', help='list all published calibration baselines')
+
+    p_v = subparsers.add_parser('verify', help='verify estimator against a published baseline')
+    p_v.add_argument('name', help='slug or name (e.g., llama3-405b, deepseek-v3)')
+    p_v.add_argument('--mfu', type=float, default=None, help='steady-state MFU input')
+    p_v.add_argument('--checkpoint-oh', type=float, default=0.05, help='checkpoint overhead fraction (default 0.05)')
+    p_v.add_argument('--fault-factor', type=float, default=1.08, help='fault multiplier (default 1.08)')
+    p_v.add_argument('--precision', default=None, choices=['bf16', 'fp8'], help='override precision basis')
+
+    args = parser.parse_args()
+    if args.cmd == 'list':
         cmd_list()
-    elif cmd == 'verify':
-        if len(sys.argv) < 3:
-            print('Usage: sim_calibrate.py verify <model_name>')
-            return
-        name = sys.argv[2]
-        # Parse optional kwargs
-        kwargs = {}
-        i = 3
-        while i < len(sys.argv):
-            if sys.argv[i].startswith('--'):
-                key = sys.argv[i][2:].replace('-', '_')
-                if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith('--'):
-                    kwargs[key] = float(sys.argv[i + 1])
-                    i += 2
-                else:
-                    i += 1
-            else:
-                i += 1
-        cmd_verify(name, **kwargs)
+    elif args.cmd == 'verify':
+        cmd_verify(args.name, mfu=args.mfu, checkpoint_oh=args.checkpoint_oh,
+                   fault_factor=args.fault_factor, precision=args.precision)
     else:
-        print(f'Unknown command: {cmd}')
+        parser.print_help()
 
 
 if __name__ == '__main__':
