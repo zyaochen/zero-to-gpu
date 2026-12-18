@@ -380,4 +380,6 @@ LMSYS 用 SGLang 复现了 DeepSeek 的推理系统，跑在 12 个节点上，�
 
 ---
 
+**延伸**：本篇算的是「一张卡每次请求的现金账」，把视野再拉到机群与预算层（口径对齐 → 池化混部 → Token 预算与 Chargeback → Prompt Cache 定价对照），LLM 系列的 [LLM-75｜GPU 利用率与 AI 成本治理：从指标失真、算力弹性到 Token 预算闭环](https://zyaochen.github.io/llm-atlas/75-gpu-util-cost-governance/) 是同一路线的长文——含 LLaMA-3 / BLOOM 故障画像、Koordinator / Kueue / Karpenter 开源混部、AWS SP / Reserved / 短租承诺模型、Anthropic / OpenAI / Bedrock 缓存定价四组业界对照。本篇章给你的「此卡此 token」单价，走进 LLM-75 的「机群此业务」账单之间，是同一个现金尺度在不同粒度的两个截面。
+
 上一章：[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md) · [目录](./README.md) · 下一章：[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)
