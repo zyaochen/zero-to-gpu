@@ -147,7 +147,7 @@ NCCL 官方文档对此给出了极严厉的警告：除非怀疑某个协议存
 
 ![NVLS 与 CollNet：把规约交给交换机](assets/18-nccl/fig-06.svg)
 
-### 为什么 H100 上 NVLS 会悄悄失效
+### H100 上 NVLS 静默关闭的常见诱因
 
 很多团队升级到 H100 节点和最新 NCCL 后，以为 NVLS 已经自动跑起来了，实测 `all_reduce_perf` 却停留在老水平。问题往往藏在 `NCCL_NVLS_ENABLE` 的默认策略里：其默认值为 2，含义是"系统不支持时不报错，仅当支持但资源分配失败时才报错"[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。更隐蔽的一条规则是：**一旦同一张物理 GPU 上起了多个 rank，NCCL 会在默认设置下静默关闭 NVLS**[[2]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。此外，据分析论文汇总，NVLS 目前仅支持 `Simple` 协议[[1]](https://arxiv.org/pdf/2507.04786)。因此上线 H100 节点时，不要凭空假设 NVLS 已开启，务必打开 `NCCL_DEBUG=INFO` 检查初始化日志里是否真正分配了 NVLS 通道，并同步排查 Fabric Manager 状态与单卡 rank 数（参见 GPU-13）。
 
@@ -221,7 +221,7 @@ PyTorch 分布式进程组对 NCCL 后端的默认超时时间是 **10 分钟**�
 | 症状阶段 | 首选工具 | 核查焦点 |
 |---|---|---|
 | 初始化卡住 | `NCCL_DEBUG=INFO` + `NCCL_DEBUG_SUBSYS=INIT,BOOTSTRAP,NET` | Bootstrap 建连、选中的网卡、各 rank 握手是否齐备[[12]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/logging.html) |
-| 运行中活锁/卡死 | **NCCL RAS**（2.24+，本机默认监听 28028 端口，`ncclras` 客户端查询） | 作业运行期实时揪出无响应进程与异常通信组[[10]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html) |
+| 运行中活锁或卡死 | **NCCL RAS**（2.24+，本机默认监听 28028 端口，`ncclras` 客户端查询） | 作业运行期实时揪出无响应进程与异常通信组[[10]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html) |
 | 超时崩溃后验尸 | **PyTorch Flight Recorder**（环形缓冲 + 超时自动转储 + `fr_trace.py` 汇总） | 对比全员最后完成与正在等待的集合通信序号，定位停在 $`N-1`$ 步的罪魁 rank[[9]](https://docs.pytorch.org/tutorials/unstable/flight_recorder_tutorial.html) |
 | 传输层报错 | `NCCL_DEBUG_SUBSYS=NET` | 网卡选择、建链握手、RDMA/Socket 报错详情 |
 
@@ -242,7 +242,7 @@ python3 -m torch.distributed.flight_recorder.fr_trace /var/log/nccl_trace/
 ncclras -p 28028
 ```
 
-拿到 `fr_trace` 汇总表后，如果绝大多数 rank 都卡在第 $`N`$ 次集合通信，唯独某个 rank 停在第 $`N-1`$ 次（或压根没发起第 $`N`$ 次），立刻就能把它揪出来——接着检查该 rank 的 Python 调用栈（代码条件分支错位）或它所在节点的硬件/网卡健康度（回到 GPU-16、GPU-17 与 GPU-20）。
+拿到 `fr_trace` 汇总表后，如果绝大多数 rank 都卡在第 $`N`$ 次集合通信，唯独某个 rank 停在第 $`N-1`$ 次（或压根没发起第 $`N`$ 次），立刻就能把它揪出来——接着检查该 rank 的 Python 调用栈（代码条件分支错位）或它所在节点的硬件与网卡健康度（回到 GPU-16、GPU-17 与 GPU-20）。
 
 按挂死发生的阶段还可以快速区分三类典型故障签名：如果作业连第一步计算都没进、卡在 `init_process_group` 或第一次通信建环，八成是带外控制面网络（OOB Bootstrap）选错了网卡（如误选了 Docker 虚拟网桥或不可达私网口），打开 `NCCL_DEBUG_SUBSYS=INIT,BOOTSTRAP,NET` 并显式用 `NCCL_SOCKET_IFNAME` 绑定管理网卡即可秒解；如果训练稳定跑了几百步后突然在某一次 `all_reduce` 停住、且 Flight Recorder 显示所有 rank 都已经进入第 $`N`$ 次调用却无一返回，则重点转向底层物理通道（某条 IB/RoCE 链路闪断、PFC 死锁或某张 GPU 触发 Xid 74/79 掉线）；如果只有一个 rank 根本没进第 $`N`$ 次调用，则基本可锁定为应用层控制流不对称（例如某张卡的数据集提前读到 EOF、早停条件各卡不一致，或在条件判断里漏包了同步操作）。
 

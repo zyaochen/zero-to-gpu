@@ -24,7 +24,7 @@
 
 **📎 与系列其他文档的分工**：GPU-21（[GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)）讲张量并行的通信。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 和分页。GPU-25（[GPU-25｜LLM｜投机解码：αK 与 MTP / EAGLE 谱系](./25-speculative.md)）讲投机解码。GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）讲 SGLang 和 vLLM 的缓存与调度。本篇只讲混合线性注意力模型给推理系统带来的变化，模型训练和质量评估不展开。
 
-## 第 1 章 为什么要换注意力：KV 随上下文增长，状态不增长
+## 第 1 章 更换注意力的动因：KV 随上下文增长，状态保持定长
 
 前面几篇的推理账，几乎都绕着 KV cache 转：GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）算它占多少显存，GPU-26（[GPU-26｜系统｜CXL：一致性互连与 KV offload 工程化](./26-cxl.md)）讨论把它放到主机内存，GPU-28（[GPU-28｜LLM｜推理成本经济学：$ per token 与集群单卡经济](./28-cost.md)）看缓存命中省多少钱。根源在于全注意力每生成一个 token 都要看全部历史，KV 必须随上下文一起增长。线性注意力换了一种算法，把历史压进一个大小固定的状态里。本章先算清两者的显存差距，再说明为什么实际上线的模型都是混合架构。
 
@@ -160,7 +160,7 @@ Qwen3-Next 的模型卡说，在 32K 以上的上下文，Qwen3-Next-80B-A3B-Bas
 
 全注意力的前缀缓存很自然：KV 是逐 token 存的，任意长度的公共前缀都能直接复用。线性层没有逐 token 的缓存，只有一个随 token 不断更新的状态。要复用一段前缀，必须恰好存下“处理完这段前缀那一刻”的状态。本章算一下为什么不能每个位置都存，再看两个引擎各自怎样选存储的位置。
 
-### 为什么不能每个位置都存
+### 无法逐位置存档的显存约束
 
 按第 4 章用模型卡里的头数和头维度[[4]](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct)做的估算，Qwen3-Next 每个请求的 FP32 状态约 75.5 MB，而 32,768 个 token 的 KV 只有约 0.805 GB。`sim_linear_attn.py` 第二段给出了不同检查点间隔的显存膨胀倍数：
 
@@ -191,7 +191,7 @@ SGLang 提供了几个参数控制这件事。`mamba-radix-cache-strategy` 的�
 
 全注意力模型只有一个 KV 池，按 token 分页，请求长短不一也能灵活装下。混合模型多了一个状态池，每个请求占固定的一份，和上下文长短无关。两个池怎样分显存，决定了能同时服务多少请求、每个请求能有多长的上下文。本章看两个引擎怎样处理这件事，再用一个算例看分配比例的影响。
 
-### 页大小不一样怎么办
+### 对齐不等页大小的两种策略
 
 vLLM 的设计文档说，Mamba 层每个请求的状态可能比注意力层每个 token 的 KV 大得多[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)，而它只支持所有缓存组用同一个页大小[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)，所以要把两者对齐。当前的算法是把注意力层的块大小加大，直到一个块的 KV 不小于一份状态[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)，再把状态填充到这个大小。文档自己指出，这可能让注意力层的块大小超过 400 个 token，太大了[[6]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)。块太大，GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）第 2 章讲的按块前缀缓存粒度就变粗。
 

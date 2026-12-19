@@ -106,7 +106,7 @@ def matmul_kernel(
 
 每个程序实例算 C 的一块，要读 A 的一整行块和 B 的一整列块。同一时刻在 SM 上并发跑的程序实例如果读的是相同的行块和列块，数据就能在 L2 里复用。教程举的 9×9×9 块网格例子里，算出前 9 个输出块时，朴素行优先会扫完 A 的第 0 行（9 块）和 B 的全部 9 列（81 块），共加载 90 个唯一输入块；改成 `GROUP_SIZE_M=3` 的分组顺序后，前 9 个输出块排成一个 3×3 的子方阵，只覆盖 A 的 3 行（27 块）和 B 的 3 列（27 块），总共只读 54 块[[2]](https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html)。
 
-运行 [`../07-dsl/sim_dsl.py`](../07-dsl/sim_dsl.py) 可以精确复现这组 90 → 54 的账本：
+运行 [`../07-dsl/sim_dsl.py`](../07-dsl/sim_dsl.py) 可以精确复现这组从 90 降到 54 的账本：
 
 ```bash
 python3 ../07-dsl/sim_dsl.py block-order \
@@ -292,7 +292,7 @@ Triton 有一个解释器模式：把环境变量 `TRITON_INTERPRET` 设为 1，
 
 Triton 还有四个调试操作：`static_print`、`static_assert` 在编译期用，`device_print`、`device_assert` 在运行期用；其中 `device_assert` 只有在 `TRITON_DEBUG` 设为 1 时才执行[[19]](https://triton-lang.org/main/programming-guide/chapter-3/debugging.html)。
 
-切记不要在解释器里调通就认为 kernel 没问题：解释器是按顺序逐个执行程序实例的，碰不到真卡并行时的共享内存或全局内存竞争，而且调试时换成 `float32` 会掩盖 `bfloat16`/`fp8` 的精度差异。正确顺序是解释器调通逻辑后，在 GPU 上挂 `compute-sanitizer` 查竞争与越界，并用目标精度和 PyTorch 基线逐元素对拍[[19]](https://triton-lang.org/main/programming-guide/chapter-3/debugging.html)：
+切记不要在解释器里调通就认为 kernel 没问题：解释器是按顺序逐个执行程序实例的，碰不到真卡并行时的共享内存或全局内存竞争，而且调试时换成 `float32` 会掩盖 `bfloat16` 与 `fp8` 的精度差异。正确顺序是解释器调通逻辑后，在 GPU 上挂 `compute-sanitizer` 查竞争与越界，并用目标精度和 PyTorch 基线逐元素对拍[[19]](https://triton-lang.org/main/programming-guide/chapter-3/debugging.html)：
 
 ```bash
 # 1. CPU 解释器单步验证逻辑（跳过编译，可用 pdb/print）
@@ -341,10 +341,10 @@ CUTLASS Profiler 默认先做常规校验，再做性能测试[[20]](https://doc
 
 进入 [`../07-dsl/`](../07-dsl/)，以下练习只需 Python 3.9+ 标准库即可直接运行：
 
-1. **复现 Triton 官方教程的 90 → 54 块分组**：运行 `python3 sim_dsl.py block-order --m 1152 --n 1152 --k 1152 --group-size-m 3 --block-size-m 128 --block-size-n 128 --block-size-k 128`，再把 `--group-size-m` 改成 1 和 9 对比窗口内的唯一 A/B 加载块数，体会为何 $`\text{GROUP\_SIZE\_M}`$ 过小或过大都会让 L2 复用回落。
+1. **复现 Triton 官方教程的 90 降到 54 块分组**：运行 `python3 sim_dsl.py block-order --m 1152 --n 1152 --k 1152 --group-size-m 3 --block-size-m 128 --block-size-n 128 --block-size-k 128`，再把 `--group-size-m` 改成 1 和 9 对比窗口内的唯一 A/B 加载块数，体会为何 $`\text{GROUP\_SIZE\_M}`$ 过小或过大都会让 L2 复用回落。
 2. **跨卡型扫描真实共享内存预算与持久化网格**：依次运行 `python3 sim_autotune.py autotune-sweep --gpu h100-sxm`、`--gpu a100-sxm`、`--gpu rtx-4090`，观察 54 个候选配置在 227 / 163 / 99 KiB 上限下如何被筛成 46 / 36 / 16 个；再运行 `python3 sim_autotune.py persistent-grid --gpu h100-sxm --m 4096 --n 4096 --k 4096 --block-m 64 --block-n 64`，验证持久化网格如何把 4096 个输出瓦片压到 132 个常驻块。
 3. **验证 CuTe 布局 `coalesce` 与 `Swizzle` 位级冲突消除**：运行 `python3 sim_dsl.py layout-algebra --shape "256:128,128:1" --coalesce` 观察行主序连续合并，再依次用 `--swizzle-bits 0`、3、5 运行 `python3 sim_dsl.py swizzle --dtype f32`，观察 32-bank 列访问冲突如何按 $`32 \to 4 \to 1`$ 逐级归零。
-4. **运行完整单元测试**：执行 `python3 test_dsl.py`，确认 8 个单元测试全部通过（涵盖 90→54 块分组、行列 coalesce、Swizzle 冲突路数与各卡共享内存上限单调性）。如果有 NVIDIA GPU，可进一步阅读 [`gpu_triton_mm.py`](../07-dsl/gpu_triton_mm.py) 与 [`gpu_cute_add.py`](../07-dsl/gpu_cute_add.py)。
+4. **运行完整单元测试**：执行 `python3 test_dsl.py`，确认 8 个单元测试全部通过（涵盖 90 降到 54 块分组、行列 coalesce、Swizzle 冲突路数与各卡共享内存上限单调性）。如果有 NVIDIA GPU，可进一步阅读 [`gpu_triton_mm.py`](../07-dsl/gpu_triton_mm.py) 与 [`gpu_cute_add.py`](../07-dsl/gpu_cute_add.py)。
 
 ### 自测题
 

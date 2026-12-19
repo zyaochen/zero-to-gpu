@@ -34,17 +34,17 @@ PyTorch 用缓存分配器管理显存，好处是释放显存时不需要设备
 - **reserved**：`memory_reserved()` 返回分配器向 CUDA 申请并持有的全部显存[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)，包括已经空出来、但留着复用的块。
 - **nvidia-smi**：分配器缓存着的空闲显存，在 `nvidia-smi` 里照样显示为已用[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。cuBLAS、cuDNN、NCCL 自己也会直接向 CUDA 申请工作区显存[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)，这部分不在 `reserved` 里，但会计入 `nvidia-smi`。
 
-所以看到 `nvidia-smi` 快满了，并不代表模型装不下——减小 batch 后 `nvidia-smi` 往往依旧显示高占用，因为缓存分配器默认把用过的块留着复用。判断真实余量应在训练脚本里打印 `max_memory_allocated()` 和 `max_memory_reserved()`。`torch.cuda.empty_cache()` 只把未使用的空闲缓存还给 CUDA 给其他进程用，既不会减少张量占用，也不会让 PyTorch 自身多出可用显存[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。
+所以看到 `nvidia-smi` 快满了，不能直接断定模型装不下——减小 batch 后 `nvidia-smi` 往往依旧显示高占用，因为缓存分配器默认把用过的块留在缓存池中复用。判断真实余量应在训练脚本里打印 `max_memory_allocated()` 和 `max_memory_reserved()`。`torch.cuda.empty_cache()` 只把未使用的空闲缓存还给 CUDA 给其他进程用，既不会减少张量占用，也不会让 PyTorch 自身多出可用显存[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。
 
 ![三个显存数字逐层包含：张量占用、分配器缓存、整张卡](assets/10-memory-mgmt/fig-02.svg)
 
-### 分配器为什么会让 GPU 等
+### 分配器触发 GPU 等待的根因
 
 缓存分配器的设计目标是尽快进入稳态：程序稳定跑几步后，不再调用 `cudaMalloc` 和 `cudaFree` 向 CUDA 申请或归还显存[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。PyTorch 依赖 CPU 跑在 GPU 前面来隐藏 Python 解释器开销，而 `cudaMalloc` 尤其是 `cudaFree` 会触发设备同步，直接打断这种超前发射[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。为此，PyTorch 用过 $`N`$ 字节就会一直缓存这 $`N`$ 字节，直到用户显式释放或显存紧张被迫回收[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。
 
 进入稳态后，显存分配几乎零等待；偏离稳态则有两种代价——反复调 `cudaMalloc` 开新段，或在显存吃紧时把缓存 `cudaFree` 还给 CUDA 再重试、强行同步整张卡（第 3 章）。两者都记在时间账的 $`W_{\text{mem}}`$ 上；真正 OOM 导致作业中断，则记在 $`W_{\text{idle}}`$ 上。
 
-## 第 2 章 分配器怎么分块：取整、两个池、切分与合并
+## 第 2 章 分配器的分块机制：取整、两个池、切分与合并
 
 要读懂碎片和 OOM 报错，先要知道分配器手里的显存是怎么组织的。本章按 PyTorch 核心开发者写的分配器指南，讲一次分配从请求到拿到块的过程。指南描述的是 2022 年 8 月时的核心机制[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)，细微策略以实际使用的 PyTorch 版本为准。
 
@@ -86,7 +86,7 @@ python3 ../10-memory-mgmt/sim_alloc.py allocate --request-bytes 1048576
 
 ## 第 3 章 碎片与 OOM 重试：空闲显存够，也会分配失败
 
-OOM 不一定是显存真不够。ZeRO 论文观察到，训练中不同张量的生命周期交错，显存会逐步碎片化；缺少足够大的连续块就会触发分配失败，即便总空闲显存远大于本次请求[[3]](https://arxiv.org/pdf/1910.02054)。本章讲 PyTorch 分配器遇到这种情况的内部重试链，以及怎样从统计指标把容量不足和碎片区分开。
+触发 OOM 时，剩余可用显存未必真的耗尽。ZeRO 论文观察到，训练中不同张量的生命周期交错，显存会逐步碎片化；缺少足够大的连续块就会触发分配失败，即便总空闲显存远大于本次请求[[3]](https://arxiv.org/pdf/1910.02054)。本章讲 PyTorch 分配器遇到这种情况的内部重试链，以及怎样从统计指标把容量不足和碎片区分开。
 
 ### 碎片从哪来
 
@@ -128,7 +128,7 @@ python3 ../10-memory-mgmt/sim_oom_retry.py retry \
 - **`reserved` 明显大于 `allocated`，且 `inactive_split_bytes` 占大头**：属于碎片问题，去第 4、5 章调分配器或查 snapshot。
 - **未 OOM 但 `cudaMalloc retries` 持续增长**：隐性 $`W_{\text{mem}}`$ 同步等待，必须排查形状抖动或缓存水位。
 
-OOM 多发生在前向接近尾声、反向尚未开始之际，此时为反向保存的临时张量最多[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。若要写临时兜底，清空缓存必须在 `except` 块之外进行——因为异常对象和栈帧在离开 `except` 块前一直持有局部张量引用，在处理器内部调 `empty_cache()` 根本释放不了它们[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。
+OOM 多发生在前向接近尾声、反向尚未开始之际，此时为反向保存的临时张量最多[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。若要编写临时异常恢复逻辑，清空缓存必须在 `except` 块之外进行——因为异常对象和栈帧在离开 `except` 块前一直持有局部张量引用，在处理器内部调 `empty_cache()` 根本释放不了它们[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。
 
 ## 第 4 章 PYTORCH_ALLOC_CONF：几个开关各管一种浪费
 
@@ -150,7 +150,7 @@ OOM 多发生在前向接近尾声、反向尚未开始之际，此时为反向�
 
 `garbage_collection_threshold` 让分配器在显存占用超过比例阈值时主动回收旧的空闲块（默认 1.0 表示不提前回收；文档示例设为 0.8 即超过 80% 开始回收），避免逼到极限时触发代价极高的整卡同步全量回收[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。`per_process_memory_fraction` 把单进程可用显存限制在设备可用显存的指定比例内，用于多进程共卡或服务端限流（第 9 章）[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。
 
-另有两项排查和后端开关：`backend` 默认 `native`，也可切换为依赖 CUDA 11.4+ 的 `cudaMallocAsync`，切换后 `max_split_size_mb` 等几个原生分配器参数会被忽略[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)；使用 `compute-sanitizer` / `cuda-memcheck` 查越界时，可设 `PYTORCH_NO_CUDA_MEMORY_CACHING=1` 关闭缓存以尽早暴露精确的非法地址[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。
+另有两项排查和后端开关：`backend` 默认 `native`，也可切换为依赖 CUDA 11.4+ 的 `cudaMallocAsync`，切换后 `max_split_size_mb` 等几个原生分配器参数会被忽略[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)；使用 `compute-sanitizer` 或 `cuda-memcheck` 排查越界访问时，可设 `PYTORCH_NO_CUDA_MEMORY_CACHING=1` 关闭缓存以尽早暴露精确的非法地址[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。
 
 ## 第 5 章 expandable_segments：让段能长大，而不是再开一段
 
@@ -176,7 +176,7 @@ OOM 多发生在前向接近尾声、反向尚未开始之际，此时为反向�
 
 ### 三行代码抓一份，记得设上限并按需启停
 
-采集记录时切忌开着默认配置跑完整场训练：Python 调用栈记录的默认上限是 `sys.maxsize`，每条记录占几 KB，长作业很快会把主机内存打满、导出大到打不开的 GB 级文件[[7]](https://docs.pytorch.org/docs/main/torch_cuda_memory.html)。正确写法是显式设定 `max_entries`，只在可疑的那几步前后开启、导出后立刻关闭，顺带比对 `device_memory_used()` 与 `memory_reserved()` 之间的差额[[7]](https://docs.pytorch.org/docs/main/torch_cuda_memory.html)：
+采集记录时切忌开着默认配置跑完整场训练：Python 调用栈记录的默认上限是 `sys.maxsize`，每条记录占几 KB，长作业很快就会耗尽整台机器的主机内存，并导出大到难以打开的 GB 级文件[[7]](https://docs.pytorch.org/docs/main/torch_cuda_memory.html)。正确写法是显式设定 `max_entries`，只在可疑的那几步前后开启、导出后立刻关闭，顺带比对 `device_memory_used()` 与 `memory_reserved()` 之间的差额[[7]](https://docs.pytorch.org/docs/main/torch_cuda_memory.html)：
 
 ```python
 import torch
@@ -204,7 +204,7 @@ print(f"allocator reserved={reserved/1e9:.2f} GB, outside_pytorch={(raw_used - r
 
 ![snapshot：三行代码抓下来，两个视图分别找峰值和碎片](assets/10-memory-mgmt/fig-07.svg)
 
-注意 snapshot 的盲区：它默认只看得到经过 PyTorch 缓存分配器的显存，直接调用 `cudaMalloc` / `cuMemCreate` 或第三方绑定分配的显存（如 NCCL 通信缓冲、cuBLAS 工作区）不在其中[[7]](https://docs.pytorch.org/docs/main/torch_cuda_memory.html)。用上面代码里的 `torch.cuda.device_memory_used() - torch.cuda.memory_reserved()` 即可量出这部分“分配器之外”的真实开销。
+注意 snapshot 的盲区：它默认只看得到经过 PyTorch 缓存分配器的显存，直接调用 `cudaMalloc`、`cuMemCreate` 或第三方绑定分配的显存（如 NCCL 通信缓冲、cuBLAS 工作区）不在其中[[7]](https://docs.pytorch.org/docs/main/torch_cuda_memory.html)。用上面代码里的 `torch.cuda.device_memory_used() - torch.cuda.memory_reserved()` 即可量出这部分“分配器之外”的真实开销。
 
 ## 第 7 章 训练显存账：模型状态和激活各占多少
 
@@ -275,7 +275,7 @@ Korthikanti 等人指出，$`5as/h`$ 那一项（注意力分数、softmax、dro
 
 ![激活重算：选择性重算省七成，全量重算省得最多但多花三到四成时间](assets/10-memory-mgmt/fig-09.svg)
 
-### PyTorch 里怎么用
+### PyTorch 中的激活重算用法
 
 - **`torch.utils.checkpoint`**：包裹指定子模块不存中间张量，反向时重新执行；官方文档推荐显式传入 `use_reentrant=False`[[9]](https://docs.pytorch.org/docs/2.15/checkpoint.html)。
 - **选择性激活检查点（SAC）**：在 `checkpoint` 之上按算子类型决定保留还是重算，典型策略是保留 `matmul` 这类高算力算子输出、重算逐元素与注意力轻量算子[[10]](https://pytorch.org/blog/activation-checkpointing-techniques/)。
@@ -306,7 +306,7 @@ Korthikanti 等人指出，$`5as/h`$ 那一项（注意力分数、softmax、dro
 
 ## 第 10 章：上线前核对清单、代码练习与自测
 
-把前九章的显存三口径、分配器统计、参数开关、snapshot 和训练/推理预算收束成一张核对清单，并用配套模拟器亲手验证。
+把前九章的显存三口径、分配器统计、参数开关、snapshot 以及训练与推理显存预算收束成一张核对清单，并用配套模拟器亲手验证。
 
 ### 核对清单
 
@@ -326,7 +326,7 @@ Korthikanti 等人指出，$`5as/h`$ 那一项（注意力分数、softmax、dro
 
 1. **验证 512 B 对齐与严格 1 MiB 两池分界**：依次运行 `python3 sim_alloc.py allocate --request-bytes 1`、`python3 sim_alloc.py allocate --request-bytes 1048576` 和 `python3 sim_alloc.py sequence --pattern "512K,1M,2M,1M"`，确认 1 字节对齐到 512 B 并从 `small` 池申请 2 MiB 段、正好 1 MiB 进 `large` 池申请 20 MiB 段，以及顺序释放后 `allocated` 归零而 `reserved` 保持 22 MiB。
 2. **模拟碎片压力与 `inactive_split` 导致的 OOM**：运行 `python3 sim_alloc.py fragstress --iterations 100 --seed 42` 观察被活跃块钉住的 `inactive_split_bytes`；再用 `python3 sim_oom_retry.py retry --capacity-gb 80 --allocated-gb 60 --total-reserved-gb 76 --inactive-split-gb 4 --max-free-block-gb 3 --request-gb 18` 复现“总空闲 20 GB 却因 4 GB `inactive_split` 导致 18 GB 请求 OOM”，并运行 `python3 sim_oom_retry.py oom-pattern` 解析报错字符串。
-3. **核算 7B/7.5B 训练显存与 ZeRO/重算收益**：分别运行 `python3 sim_oom_retry.py membudget --params-billion 7 --layers 32 --seq 2048 --dmodel 4096` 与 `--recompute selective`、`--recompute full`，对比激活从 30.60 GB → 9.13 GB → 0.54 GB；再运行 `python3 sim_oom_retry.py membudget --params-billion 7.5 --dp 64 --zero-stage 3 --recompute selective` 复现 ZeRO 论文 64 路数据并行每卡 1.88 GB 模型状态。
+3. **核算 7B/7.5B 训练显存与 ZeRO/重算收益**：分别运行 `python3 sim_oom_retry.py membudget --params-billion 7 --layers 32 --seq 2048 --dmodel 4096` 与 `--recompute selective`、`--recompute full`，对比激活显存从 30.60 GB 降至 9.13 GB 再降至 0.54 GB；再运行 `python3 sim_oom_retry.py membudget --params-billion 7.5 --dp 64 --zero-stage 3 --recompute selective` 复现 ZeRO 论文 64 路数据并行每卡 1.88 GB 模型状态。
 4. **跑通全部单元测试**：执行 `python3 test_memory_mgmt.py`，确认全部 13 条单元测试通过。
 
 ### 自测题
@@ -341,7 +341,7 @@ Korthikanti 等人指出，$`5as/h`$ 那一项（注意力分数、softmax、dro
 
 **3. 训练时 `cudaMalloc retries` 持续增长，说明什么？先看哪个指标，再用哪个工具？**
 
-答：说明分配器没有进入稳态，反复因申请新段失败而触发 `cudaFree` 同步整卡回收缓存，在制造隐性的 $`W_{\text{mem}}`$ 停顿。先看 `memory_stats()` 中的 `allocated_bytes` 和 `inactive_split_bytes` 判断是容量逼近上限还是碎片，再用 `_record_memory_history` / `_dump_snapshot` 导出并在 `memory_viz` 的 Active Memory Timeline 与 Allocator State History 中定位具体调用栈和被钉住的大段。
+答：说明分配器没有进入稳态，反复因申请新段失败而触发 `cudaFree` 同步整卡回收缓存，在制造隐性的 $`W_{\text{mem}}`$ 停顿。先看 `memory_stats()` 中的 `allocated_bytes` 和 `inactive_split_bytes` 判断是容量逼近上限还是碎片，再用 `_record_memory_history` 与 `_dump_snapshot` 导出并在 `memory_viz` 的 Active Memory Timeline 与 Allocator State History 中定位具体调用栈和被钉住的大段。
 
 **4. 什么情况下才用 `max_split_size_mb`？为什么文档说它是最后手段？**
 
@@ -353,7 +353,7 @@ Korthikanti 等人指出，$`5as/h`$ 那一项（注意力分数、softmax、dro
 
 **6. 推理服务要求一个超长请求 OOM 时不影响其他请求，`PYTORCH_ALLOC_CONF` 怎么设？为什么不在捕获异常后调 `empty_cache()` 重试？**
 
-答：设置 `per_process_memory_fraction:0.95,throw_on_cudamalloc_oom:True`（可配合 `garbage_collection_threshold:0.8` 平时回收）。不调 `empty_cache()` 重试是因为 `empty_cache()` 底层调用 `cudaFree` 会同步整张 GPU，卡住同一张卡上所有并发在途请求并拉爆尾延迟。
+答：设置 `per_process_memory_fraction:0.95,throw_on_cudamalloc_oom:True`（可配合 `garbage_collection_threshold:0.8` 平时回收）。不调 `empty_cache()` 重试是因为 `empty_cache()` 底层调用 `cudaFree` 会同步整张 GPU，卡住同一张卡上所有并发在途请求并导致尾延迟急剧飙升。
 
 ### 下一步
 

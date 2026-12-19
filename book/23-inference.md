@@ -2,9 +2,9 @@
 
 > **这篇文档解决什么问题**：大模型从训练转入在线推理后，硬件瓶颈瞬间切换——不再卡在反向梯度与跨机 AllReduce，而是卡在 **KV cache 显存墙**、**解码阶段 HBM 带宽墙** 与 **多请求调度干扰**。本篇以 Llama 3 70B 部署在 8 张 H100 SXM 上为主线算例，定量推演 KV 字节账、TP 切分后的单卡并发上限、Decode 的 TPOT 下限，再基于 vLLM、Orca、Sarathi-Serve、DistServe、Splitwise、Mooncake 与 SGLang 的实测数据，讲清分页、连续批处理、分块预填充、PD 分离、结构压缩与前缀复用如何协同拉高 Goodput。
 
-**使用方式**：第 1 章切分推理的 Prefill 与 Decode 两阶段；第 2 至 4 章算清 KV 字节、并发显存与解码带宽三本硬账；第 5 至 8 章逐一拆解 PagedAttention、连续批处理/分块预填充、PD 分离以及 KV 压缩与复用；第 9 章用双 SLO Goodput 统一度量；第 10 章提供核对清单、配套代码实验与自测题。
+**使用方式**：第 1 章切分推理的 Prefill 与 Decode 两阶段；第 2 至 4 章算清 KV 字节、并发显存与解码带宽三本硬账；第 5 至 8 章逐一拆解 PagedAttention、连续批处理与分块预填充、PD 分离以及 KV 压缩与复用；第 9 章用双 SLO Goodput 统一度量；第 10 章提供核对清单、配套代码实验与自测题。
 
-**代码**：配套模拟器位于 [../23-inference/](../23-inference/)，包含 `sim_kv.py`（KV 字节账、按 TP 切分单卡并发上限、MHA/GQA/MLA 对比与带 HBM 容量拦截的 batch 扫描）、`sim_decode.py`（Decode 延迟/吞吐与 OOM 边界）、`sim_pd.py`（Prefill Roofline、单次 KV 传输延迟、PD 实例配比与 DistServe 双 SLO Goodput）及 `test_kv.py`（7 组单元测试），仅需 Python 3.9+ 标准库。
+**代码**：配套模拟器位于 [../23-inference/](../23-inference/)，包含 `sim_kv.py`（KV 字节账、按 TP 切分单卡并发上限、MHA/GQA/MLA 对比与带 HBM 容量拦截的 batch 扫描）、`sim_decode.py`（Decode 延迟、吞吐与 OOM 边界）、`sim_pd.py`（Prefill Roofline、单次 KV 传输延迟、PD 实例配比与 DistServe 双 SLO Goodput）及 `test_kv.py`（7 组单元测试），仅需 Python 3.9+ 标准库。
 
 **主线位置**：[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md) 建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。[GPU-22｜LLM｜MoE 与专家并行：all-to-all 与负载均衡](./22-moe-ep.md) 收尾了训练篇。本篇拆解在线推理服务：Prefill 主要落在 $`T_{\text{compute}}`$，Decode 主要落在 $`W_{\text{mem}}`$，TP AllReduce 与跨实例 KV 传输记入 $`W_{\text{comm}}`$，排队、显存碎片与预填充打断全部记入 $`W_{\text{idle}}`$。下一篇 [GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md) 把全系列串成端到端训推规划流程。
 
@@ -189,7 +189,7 @@ vLLM 论文对既有系统的显存实测揭开了惊人的真相：在连续预
 
 ![预填充与解码分离：一次 KV 传输，换掉两段持续的干扰](assets/23-inference/fig-08.svg)
 
-### KV 跨机传输到底贵不贵？
+### KV 跨机传输的开销核算
 
 PD 分离划不划算，核心算一笔账：**单次 KV 传输耗时相对 Prefill 本身占多大比例？**（注意 KV 只在预填充结束时传输**一次**，可按层流水边算边传，与后续 Decode 的每步 TPOT 毫无关系。）DistServe 实测即便是 175B 的 OPT 模型，KV 传输也仅占端到端延迟不到 **0.1%**，95% 以上请求传输耗时低于 **30 ms**[[2]](https://arxiv.org/pdf/2401.09670)。
 
@@ -207,7 +207,7 @@ NVLink 单次传输 (450 GB/s)                   0.37 ms (0.5% of prefill)
 
 每卡只需发送 167.77 MB：经 400 Gb/s ConnectX-7 RDMA 网卡（50 GB/s[[10]](https://www.nvidia.com/content/dam/en-zz/Solutions/networking/ethernet-adapters/connectx-7-datasheet-Final.pdf)）仅需 **3.36 ms**（不到 73.1 ms 预填充峰值的 **4.6%**），机内 NVLink（450 GB/s[[4]](https://www.nvidia.com/en-us/data-center/h100/)）更是只有 **0.37 ms**。更进一步，工程实现上甚至不必等 80 层全部算完才发包，而是采用**逐层流水线传输（Layer-wise KV Transfer）**——第 $`l`$ 层刚算出 K/V 就立刻挂上 RDMA 异步发送队列，同时 GPU 继续往下算第 $`l+1`$ 层，整段传输延迟几乎完全藏进 Prefill 的计算外壳里。
 
-但切忌陷入"分离一定比共置强"的教条：PD 分离成败的关键在**两池卡数配比（P:D Ratio）与流量输入/输出长度比的匹配**。RAG 与文档摘要这类"长输入、短输出"业务极度吃 Prefill 算力，需要把大部分卡配给 P 池；而深度思考模型（长思维链 CoT）与代码生成这类"短输入、超长输出"业务极度吃 Decode 显存与带宽，需要把大部分卡配给 D 池。如果线上流量稀薄、提示词普遍很短，或者两类实例配比僵化导致一边排队一边空转，分离反而多付了传输延迟与运维复杂度。是否上 PD 分离，先看共置下 TPOT 尾部是否被长提示词拖垮、两段最优并行度是否背离，再做决定。
+但切忌陷入"分离一定比共置强"的教条：PD 分离成败的关键在**两池卡数配比（P:D Ratio）与流量输入输出长度比的匹配**。RAG 与文档摘要这类"长输入、短输出"业务极度吃 Prefill 算力，需要把大部分卡配给 P 池；而深度思考模型（长思维链 CoT）与代码生成这类"短输入、超长输出"业务极度吃 Decode 显存与带宽，需要把大部分卡配给 D 池。如果线上流量稀薄、提示词普遍很短，或者两类实例配比僵化导致一边排队一边空转，分离反而多付了传输延迟与运维复杂度。是否上 PD 分离，先看共置下 TPOT 尾部是否被长提示词拖垮、两段最优并行度是否背离，再做决定。
 
 ## 第 8 章 压缩与复用：每个 token 的 KV 更小，算过的前缀不再重算
 
@@ -244,7 +244,7 @@ DistServe 给出了在线推理唯一站得住脚的验收尺子——**Goodput*
 把所有推理延迟严丝合缝地装回本系列的时间账，调优顺序自然浮出水面：
 
 - **$`T_{\text{compute}}`$ 偏高（TTFT 慢）**：查 Prefill 算力利用率、前缀缓存命中率、TP 度是否足够或是否需增加 P 实例；
-- **$`W_{\text{mem}}`$ 偏高（TPOT 慢）**：查每步读了多少权重与 KV 字节，短上下文攒大批，长上下文压 KV 精度/控并发或换大带宽卡型；
+- **$`W_{\text{mem}}`$ 偏高（TPOT 慢）**：查每步读了多少权重与 KV 字节，短上下文攒大批，长上下文压缩 KV 精度、控制并发或换大带宽卡型；
 - **$`W_{\text{comm}}`$ 偏高**：查 TP AllReduce 与 PD 间 KV 传输是否走满 NVLink/RDMA 并按层流水重叠；
 - **$`W_{\text{idle}}`$ 偏高（排队与尾部抖动）**：查是否启用了 PagedAttention、连续批处理、分块预填充或 PD 分离。
 
@@ -254,7 +254,7 @@ DistServe 给出了在线推理唯一站得住脚的验收尺子——**Goodput*
 
 ## 第 10 章：上线前核对清单与自测
 
-前九章按两阶段物理瓶颈、三本容量/带宽账、四大系统优化与 Goodput 验收闭环走完了推理全栈。上线前逐条对账，再用配套模拟器把所有数字亲手跑一遍。
+前九章按两阶段物理瓶颈、三本容量与带宽账、四大系统优化与 Goodput 验收体系走完了推理全栈。上线前逐条对账，再用配套模拟器把所有数字亲手跑一遍。
 
 ### 核对清单
 
@@ -295,7 +295,7 @@ python3 sim_pd.py goodput --model llama-70b-bf16 --gpu h100-sxm --tp 8
 建议动手做三个拓展验证：
 
 1. **模拟 KV 量化释放长上下文并发**：在 `sim_kv.py compare` 中对比 FP16、`FP8/INT8` 与 INT4 下 16K 上下文的 KV 占用，再换算回 8 × H100 单卡 59.70 GB 可用显存，验证把 KV 压到 FP8 后最大并发如何从 88 翻倍至 177、且 88 并发下的 TPOT 下限下降了多少毫秒。
-2. **探索 PD 配比随输入/输出长度比的漂移**：运行 `sim_pd.py pd_split --model llama-70b-bf16 --total-gpus 32 --tp 8`（查看 `--help` 调输入提示词长度与输出生成长度），对比"长输入短输出（RAG/摘要）"与"短输入长输出（深度推理/写代码）"两类业务对 Prefill 卡与 Decode 卡配比的截然不同需求。
+2. **探索 PD 配比随输入输出长度比的漂移**：运行 `sim_pd.py pd_split --model llama-70b-bf16 --total-gpus 32 --tp 8`（查看 `--help` 调输入提示词长度与输出生成长度），对比"长输入短输出（RAG 与摘要）"与"短输入长输出（深度推理与写代码）"两类业务对 Prefill 卡与 Decode 卡配比的截然不同需求。
 3. **验证双 SLO Goodput 截断效应**：运行 `sim_pd.py goodput` 调整 TTFT 与 TPOT 的 SLO 红线，观察当 TPOT 收紧到 20 ms 以下时，长上下文高并发批如何立刻失去达标资格。
 
 ### 自测题
@@ -303,7 +303,7 @@ python3 sim_pd.py goodput --model llama-70b-bf16 --gpu h100-sxm --tp 8
 1. Prefill 与 Decode 分别卡在什么硬件瓶颈上？各自对应哪个用户体验延迟指标？
 2. 写出每 token KV cache 字节数公式；Llama 3 70B（8 个 KV 头）每 token 占多少字节？若退回 64 头标准 MHA 会放大几倍？
 3. Llama 3 70B 在 8 × H100 SXM（TP=8）上，16,384 token 请求最多支持多少并发？为什么算并发时必须把模型总 KV 除以 TP？
-4. 为什么攒批能摊薄权重读取却摊不薄 KV 读取？16K 上下文下为何一味拉大批大小既易 OOM 又会拉爆 TPOT？
+4. 为什么攒批能摊薄权重读取却摊不薄 KV 读取？16K 上下文下为何一味拉大批大小既易 OOM 又会大幅推高 TPOT？
 5. PagedAttention 如何把 KV 显存浪费压到一个块以内？为什么块大小不能设得无限大或无限小？
 6. 分块预填充与 PD 分离各自解决什么问题？评估 PD 分离是否划算时，单次 KV 传输时间应该和谁比较？
 

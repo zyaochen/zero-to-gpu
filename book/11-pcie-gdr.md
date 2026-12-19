@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-03（[GPU-03｜硬件｜CUDA 编程模型：线程层级、stream 与编译链](./03-cuda.md)）讲 pinned 内存和异步拷贝在编程模型里的用法，本篇讲拷贝走的那条物理链路。GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）讲显存本身的管理。GPU-12（[GPU-12｜系统｜MIG、MPS 与容器](./12-sharing.md)）讲多个作业共享 GPU。GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）讲卡间的 NVLink 和 NVSwitch，GPU-17（[GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md)）讲跨机的 RDMA 网络，两篇都会用到本篇的拓扑读法和 GPUDirect RDMA。
 
-## 第 1 章 主机链路的天花板：PCIe 每代带宽怎么读
+## 第 1 章 主机链路的天花板：PCIe 各代带宽的换算口径
 
 GPU-10 把显存内部的等待理清了。本章往外走一层：数据从 CPU 内存、网卡、硬盘进到显存，都要过 PCIe。先把这条链路的天花板算清，后面七章讲的拓扑、NUMA、IOMMU、GPUDirect 和 ACS，都在解释实测为什么到不了天花板。
 
@@ -30,7 +30,7 @@ GPU-10 把显存内部的等待理清了。本章往外走一层：数据从 CPU
 
 PCIe 每代把单条通道（lane）的传输速率翻倍：Gen3 是 8.0 GT/s，Gen4 是 16.0 GT/s，Gen5 是 32.0 GT/s，Gen6 进一步升级到 64.0 GT/s PAM4 调制与 256 字节定长 FLIT 帧[[1]](https://en.wikipedia.org/wiki/PCI_Express)。PCIe 3.0/4.0/5.0 统一使用 `128b/130b` 物理层编码，线路编码开销仅约 1.54%（$`2/130`$）；Gen6 则通过 236 B 有效载荷 / 256 B FLIT（含 FEC 与 CRC）实现高信号完整性。汇总 x16 槽位各代单向编码后带宽（与 [`sim_pcie_bw.py`](../11-pcie-gdr/sim_pcie_bw.py) `peak` 子命令一致）[[1]](https://en.wikipedia.org/wiki/PCI_Express)：
 
-| PCIe 代际 | 单 lane 线速 | 编码 / 帧方案 | x16 原始线速 | x16 单向编码后上限 | 相对 Gen5 倍数 |
+| PCIe 代际 | 单 lane 线速 | 编码与帧方案 | x16 原始线速 | x16 单向编码后上限 | 相对 Gen5 倍数 |
 |---|---|---|---|---|---|
 | PCIe Gen3 | 8.0 GT/s | `128b/130b` | 16.000 GB/s | 15.754 GB/s | 0.25× |
 | PCIe Gen4 | 16.0 GT/s | `128b/130b` | 32.000 GB/s | 31.508 GB/s | 0.50× |
@@ -78,7 +78,7 @@ Neugebauer 等人当年的实测来自 PCIe 3.0 平台[[2]](https://www.cl.cam.a
 
 ### `topo -m` 的图例：六种连接，按经过的部件分
 
-`nvidia-smi topo -m` 打印所有 GPU 和网卡之间的连接矩阵，以及每张 GPU 的 CPU 和内存亲和性[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。矩阵里填的不是距离数值，而是按经过硬件部件由近到远排列的六种符号[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)：
+`nvidia-smi topo -m` 打印所有 GPU 和网卡之间的连接矩阵，以及每张 GPU 的 CPU 和内存亲和性[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。矩阵里填入的六种连接符号按经过硬件部件由近到远排列，直观标明数据路径跨越的层级[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)：
 
 - **`NV#`**：经过 `#` 条绑定在一起的 NVLink（如 `NV18`）。
 - **`PIX`**：最多只经过一个 PCIe switch。
@@ -152,13 +152,13 @@ H2D 拷贝是 GPU 拷贝引擎从主机内存做 DMA 读，D2H 则是 DMA 写。
 
 第 3 章解决了内存放在哪个节点。本章看另一件事：设备做 DMA 时用的是什么地址，这个地址要不要翻译。pinned 内存决定主机页能不能被设备直接访问；IOMMU 决定设备发出的地址要不要再查一次表。两者都影响 H2D 的速度，IOMMU 还关系到 P2P 的正确性。
 
-### pinned 内存：为什么比可分页内存快，以及别滥用
+### pinned 内存：高于可分页内存的带宽来源与使用边界
 
 CUDA Best Practices Guide 明确指出：页锁定（pinned）内存的主机与设备传输带宽最高（PCIe Gen3 x16 上约 12 GB/s）[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)。两者的本质差别在 DMA 能否直接访问目标物理页：
 - **可分页内存（pageable）**：操作系统随时可能把虚拟页换出或迁移物理地址，GPU 的拷贝引擎不能直接对它做 DMA。驱动必须先由 CPU 把数据 `memcpy` 到一块内部预留的 pinned 中转缓冲（staging buffer），再由 GPU DMA 搬进显存；大块拷贝虽然会切成若干 chunk 做流水重叠，但整条通路同时受限于 CPU 内存复制速度与 PCIe DMA 速度，吞吐明显落后于直拷（可用 `sim_pcie_bw.py pinned` 对比不同主机 `memcpy` 带宽下的落差）。
 - **pinned 内存**：通过 `cudaHostAlloc()` 分配，或对已有缓冲区调用 `cudaHostRegister()` 就地锁页[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)，物理页框被钉死在内存中，GPU 拷贝引擎直接发起 DMA，既省掉一次 CPU `memcpy`，也使 `cudaMemcpyAsync` 真正具备异步重叠能力（详见 GPU-03 第 7 章）。
 
-同时要注意 pinned 内存是稀缺资源，锁得过多会压缩 OS 可换出页、拖累整机页缓存和进程调度，且 `cudaHostAlloc` / `cudaHostRegister` 本身涉及内核页表操作、开销很重[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)。实践上应预分配固定大小的 pinned 池（如 PyTorch DataLoader 开 `pin_memory=True`）反复复用，绝不在训练热循环里每步现分配现释放。
+同时要注意 pinned 内存是稀缺资源，锁得过多会压缩 OS 可换出页、拖累整机页缓存和进程调度，且 `cudaHostAlloc` 与 `cudaHostRegister` 本身涉及内核页表操作、开销很重[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)。实践上应预分配固定大小的 pinned 池（如 PyTorch DataLoader 开 `pin_memory=True`）反复复用，绝不在训练热循环里每步现分配现释放。
 
 ### IOMMU：小块读降速之外，裸机 P2P 首要是正确性
 
@@ -220,13 +220,13 @@ NCCL 通过 `NCCL_NET_GDR_LEVEL` 决定在多远的距离内启用 GPUDirect RDM
 
 ### 兼容模式：能跑，但没直达
 
-GDS 提供了兼容模式：一旦底层文件系统（如未启用 O_DIRECT 支持或不在兼容列表内）、内核驱动或目标缓冲区类型（例如 CUDA 托管内存 `cudaMallocManaged` 或系统普通分配内存）不满足要求，cuFile 会静默退回普通 POSIX 读写并经主机内存 bounce buffer 中转，程序照跑不报错[[16]](https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html)。所以“代码改用了 cuFile”绝不等于“数据真走了 GDS”，落地验收必须查三处[[7]](https://docs.nvidia.com/gpudirect-storage/pdf/troubleshooting-guide.pdf)：
+GDS 提供了兼容模式：一旦底层文件系统（如未启用 O_DIRECT 支持或不在兼容列表内）、内核驱动或目标缓冲区类型（例如 CUDA 托管内存 `cudaMallocManaged` 或系统普通分配内存）不满足要求，cuFile 会静默退回普通 POSIX 读写并经主机内存 bounce buffer 中转，程序照跑不报错[[16]](https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html)。所以“代码改用了 cuFile”绝不等于“数据真走了 GDS”，上线验收必须逐一核查以下三处[[7]](https://docs.nvidia.com/gpudirect-storage/pdf/troubleshooting-guide.pdf)：
 
 - **环境体检**：运行 `gdscheck.py -p`，核对平台内核、NVMe/Weka/Lustre/NFS 驱动支持状态以及 `allow_compat_mode` 开关；同时用 `lspci -t` 核对 GPU 与本地 NVMe 是否挂在同一个 PCIe switch 下[[15]](https://docs.nvidia.com/gpudirect-storage/pdf/design-guide.pdf)。
 - **对照组实测**：检查 `/etc/cufile.json` 中的 `allow_compat_mode`，用 `CUFILE_FORCE_COMPAT_MODE=1` 强制走兼容模式，与关闭该变量时的 `gdsio` 或 checkpoint 读取吞吐、主机 CPU 占用做 A/B 对照——如果两者读速和 CPU 占用几乎一致，八成是已经悄悄退回兼容路径。
 - **日志核验**：查看运行时生成的 `cufile.log`，一旦出现 `cufile IO mode: POSIX` 字样，即确凿证明本次 I/O 退回了 POSIX 兼容模式，需按日志给出的原因逐项排查文件系统挂载参数或缓冲注册方式。
 
-另外，切忌在没有先看 profiler 时间线（GPU-14）的情况下盲目上 GDS：很多训练任务读数据慢，瓶颈并不在磁盘搬运到显存，而在 CPU 侧图像/视频解码、文本 tokenize 或数据增强。如果 CPU 预处理已经堵死了 DataLoader，把存储读写换成 GDS 端到端步时间也不会动；只有在确认纯读取大文件（如几十到上百 GB 的模型权重与 checkpoint 加载）卡在主机内存拷贝带宽或页缓存抖动时，GDS 才能打出立竿见影的收益。
+另外，切忌在没有先看 profiler 时间线（GPU-14）的情况下盲目上 GDS：很多训练任务读数据慢，瓶颈并不在磁盘搬运到显存，而在 CPU 侧的图像与视频解码、文本 tokenize 或数据增强。如果 CPU 预处理已经堵死了 DataLoader，把存储读写换成 GDS 端到端步时间也不会动；只有在确认纯读取大文件（如几十到上百 GB 的模型权重与 checkpoint 加载）卡在主机内存拷贝带宽或页缓存抖动时，GDS 才能打出立竿见影的收益。
 
 ## 第 7 章 ACS：P2P 被绕到根复合体
 
@@ -234,7 +234,7 @@ GDS 提供了兼容模式：一旦底层文件系统（如未启用 O_DIRECT 支
 
 ### ACS 把 switch 内的 P2P 流量改道
 
-没开 ACS 时，同一个 PCIe switch 下两张卡的读写直接在 switch 内部转发，兑现 `PIX`/`PXB` 的拓扑优势。打开 ACS 后，switch 会强制把所有 PCIe P2P 流量先上行重定向回 CPU 根复合体，经 IOMMU / 根复合体做访问检查后再下行折返到目标卡——不仅白白把一跳变成三跳、把有效带宽腰斩甚至打成零头，在部分主板上还会直接触发死锁或 NCCL 挂起[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)。最坑的是 `nvidia-smi topo -m` 只看物理 PCIe 树拓扑、完全看不出 ACS 改道：表里明明写着 `PIX`，实际流量却在绕 `PHB`。
+没开 ACS 时，同一个 PCIe switch 下两张卡的读写直接在 switch 内部转发，兑现 `PIX` 与 `PXB` 的拓扑优势。打开 ACS 后，switch 会强制把所有 PCIe P2P 流量先上行重定向回 CPU 根复合体，经 IOMMU / 根复合体做访问检查后再下行折返到目标卡——不仅白白把一跳变成三跳、把有效带宽腰斩甚至打成零头，在部分主板上还会直接触发死锁或 NCCL 挂起[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)。最坑的是 `nvidia-smi topo -m` 只看物理 PCIe 树拓扑、完全看不出 ACS 改道：表里明明写着 `PIX`，实际流量却在绕 `PHB`。
 
 排查这类“拓扑正常却 P2P 奇慢或卡死”的故障，有一个立竿见影的对照实验：先设 `NCCL_P2P_DISABLE=1` 临时禁用 P2P 重跑一次通信测试。如果关掉 P2P 之后作业立刻不再挂起、甚至速度比开着 P2P 更快，几乎可以锁定根因就在裸机 IOMMU 翻译（第 4 章）或 PCIe switch 的 ACS 开关上。
 
@@ -270,7 +270,7 @@ DGX H100 用户指南列出的核心硬件[[9]](https://docs.nvidia.com/dgx/dgxh
 
 ### GH200：CPU 和 GPU 之间换成了 NVLink-C2C
 
-GH200 把 72 核 Grace CPU 和 Hopper GPU 集成在同一块超级芯片模组上，两者之间不再走 PCIe，而是通过 **NVLink-C2C** 高速一致性互连直连[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)。厂商标称一致性接口带宽 900 GB/s，是 PCIe Gen5 的 7 倍[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)——拿第 1 章的规范值一核对即可验证口径：PCIe Gen5 x16 双向编码后约 126 GB/s，$`900 / 126 \approx 7.1`$，由此可知 900 GB/s 是双向合计口径，和单向 H2D 比较时应按单向 450 GB/s 预算。GH200 同时向软件暴露 CPU LPDDR5X 与 GPU HBM3 之间硬件一致的统一地址空间（单模组合计最高 624 GB 快速内存）[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)，传统架构里昂贵的 pinned 中转与整块 H2D 搬运代价大幅缩小，$`W_{\text{host}}`$ 的排查重心随之转向外置网卡/存储接入以及热数据在 HBM3 与 Grace 内存之间的放置策略（避免高频权重或 KV cache 落在带宽更低的主机内存侧）。
+GH200 把 72 核 Grace CPU 和 Hopper GPU 集成在同一块超级芯片模组上，两者之间不再走 PCIe，而是通过 **NVLink-C2C** 高速一致性互连直连[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)。厂商标称一致性接口带宽 900 GB/s，是 PCIe Gen5 的 7 倍[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)——拿第 1 章的规范值一核对即可验证口径：PCIe Gen5 x16 双向编码后约 126 GB/s，$`900 / 126 \approx 7.1`$，由此可知 900 GB/s 是双向合计口径，和单向 H2D 比较时应按单向 450 GB/s 预算。GH200 同时向软件暴露 CPU LPDDR5X 与 GPU HBM3 之间硬件一致的统一地址空间（单模组合计最高 624 GB 快速内存）[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)，传统架构里昂贵的 pinned 中转与整块 H2D 搬运代价大幅缩小，$`W_{\text{host}}`$ 的排查重心随之转向外置网卡与存储设备的接入路径，以及热数据在 HBM3 与 Grace 内存之间的放置策略（避免高频权重或 KV cache 落在带宽更低的主机内存侧）。
 
 无论拿到的是 DGX H100、OEM HGX 还是 GH200，绝不要把整机厂商的出厂状态当成“已经调优完毕”：同一型号不同批次的节点，只要 BIOS 版本、内核启动参数或操作系统镜像稍有差别，IOMMU 翻译模式、PCIe MPS 大小或 switch 的 ACS 开关就可能悄悄漂移，而 `nvidia-smi topo -m` 打印出来的矩阵看起来完全一模一样。每台新机上架前都应跑一遍第 9 章巡检并与同型号健康基线比对存档。
 

@@ -55,12 +55,12 @@ NVLink 是 GPU 之间的高带宽、低延迟、无损互连，内置链路级�
 
 早期的 P100（NVLink 1，4 条链路）与 V100（NVLink 2，6 条链路）单卡双向总带宽分别为 160 GB/s 与 300 GB/s；A100 扩展到 12 条第三代链路，每条双向 50 GB/s，单卡合计 600 GB/s 双向[[10]](https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html)；H100 进一步增至 18 条第四代链路，合计 900 GB/s 双向，较上一代提升 1.5 倍[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。汇总 NVIDIA NVLink 产品页与 `common/specs.py` 对齐的各代规格[[3]](https://www.nvidia.com/en-us/data-center/nvlink/)：
 
-| 代际 | 代表 GPU | 单链路每方向 | 每卡链路数 | 每卡总带宽（双向合计） | 每卡每方向带宽（预算 / `busbw` 对标） | 备注 |
+| 代际 | 代表 GPU | 单链路每方向 | 每卡链路数 | 每卡总带宽（双向合计） | 每卡每方向带宽（预算与 `busbw` 对标） | 备注 |
 |---|---|---|---|---|---|---|
 | NVLink 1 | P100 | 20 GB/s | 4 | 160 GB/s | 80 GB/s | 初代点对点互连 |
 | NVLink 2 | V100 | 25 GB/s | 6 | 300 GB/s | 150 GB/s | 8 卡常配 Cube-Mesh 或首代 NVSwitch |
-| NVLink 3 | A100 | 25 GB/s | 12 | 600 GB/s | 300 GB/s | 4 差分对/方向/链路 |
-| NVLink 4 | H100 | 25 GB/s | 18 | 900 GB/s | 450 GB/s | 2 差分对/方向/链路 |
+| NVLink 3 | A100 | 25 GB/s | 12 | 600 GB/s | 300 GB/s | 每条链路每方向 4 差分对 |
+| NVLink 4 | H100 | 25 GB/s | 18 | 900 GB/s | 450 GB/s | 每条链路每方向 2 差分对 |
 | NVLink 5 | Blackwell（B200） | 50 GB/s | 18 | 1,800 GB/s | 900 GB/s | 单链路速率翻倍 |
 | NVLink 6 | Vera Rubin | 41.7 GB/s | 36 | 3,000 GB/s | 1,500 GB/s | 官网标注为初步规格，可能调整 |
 
@@ -70,7 +70,7 @@ NVLink 是 GPU 之间的高带宽、低延迟、无损互连，内置链路级�
 
 ## 第 3 章 NVSwitch：让八张卡两两全速互连
 
-一张 H100 有 18 条 NVLink 链路。如果机箱里没有交换芯片、要把 8 张卡两两直接互联，每张卡的 18 条链路分摊给另外 7 张卡时，任意两卡之间最多只分到 2–3 条链路，单对卡间带宽上限仅 50–75 GB/s（还不及整卡 450 GB/s 能力的六分之一）。NVSwitch 把所有 GPU 的 NVLink 链路集中接入交换芯片，构成无阻塞的全互联网络，使任意两张卡之间都能打满各自的全部 NVLink 带宽[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。
+一张 H100 有 18 条 NVLink 链路。如果机箱里没有交换芯片、要把 8 张卡两两直接互联，每张卡的 18 条链路分摊给另外 7 张卡时，任意两卡之间最多只分到 2–3 条链路，单对卡间带宽上限仅 50–75 GB/s（还不及整卡 450 GB/s 能力的六分之一）。NVSwitch 把所有 GPU 的 NVLink 链路集中接入交换芯片，构成无阻塞的全互联网络，使任意两张卡之间都能用满各自的全部 NVLink 带宽[[9]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)。
 
 ### 交换芯片规格与整机聚合口径
 
@@ -104,7 +104,7 @@ H100 配套的第三代 NVSwitch 单颗拥有 64 个 NVLink 4 端口，总交换
 | `NODE` | 经过 PCIe 和同一 NUMA 节点内主桥间互连 | 同一 CPU 内跨主桥 |
 | `SYS` | 经过 PCIe 和跨 NUMA 节点的 SMP 互连（QPI/UPI/xGMI） | 跨 CPU，带宽最低且延迟最高 |
 
-在 HGX/DGX 8 卡机上，所有 GPU-GPU 交叉格都应统一是 `NV#`（例如 H100 全互联为 `NV18`）；一旦任何一对 GPU 掉出 `NV#` 变成 `PIX`/`PHB`/`SYS`，或者 `#` 数值比同机其他卡对少，说明已有链路故障、降级或机型本身并非全互联。
+在 HGX/DGX 8 卡机上，所有 GPU-GPU 交叉格都应统一是 `NV#`（例如 H100 全互联为 `NV18`）；一旦任何一对 GPU 掉出 `NV#` 变成 `PIX`/`PHB`/`SYS`，或者 `#` 数值比同机其他卡对少，说明已有链路故障、降级，或者该机型本身就不属于全互联拓扑。
 
 ### 补查链路在线状态、误码计数与 P2P 权限
 
@@ -122,7 +122,7 @@ H100 配套的第三代 NVSwitch 单颗拥有 64 个 NVLink 4 端口，总交换
 
 一旦机器里只有部分卡对走 NVLink、其余卡对走 PCIe 或跨 NUMA `SYS`，或者被错误的环境变量关掉了 P2P，集合通信性能会呈断崖式下跌。
 
-### 一跳慢链路如何拖垮整个环形 All-Reduce
+### 单跳慢链路对环形 All-Reduce 的拖累
 
 设环上共有 $`n`$ 张卡、消息大小为 $`S`$、环上**最慢一跳**的每方向带宽为 $`B`$、每步固定延迟为 $`\alpha`$，则 $`n`$ 卡环形 all-reduce 需要经历 $`2(n-1)`$ 步（$`n-1`$ 步 reduce-scatter 加 $`n-1`$ 步 all-gather），总耗时满足：
 
@@ -152,7 +152,7 @@ SYS      跨 NUMA 节点（QPI/UPI/xGMI）              32    57.1%
     跨组 8 卡环形 all-reduce 将被最慢一跳拖低到 PCIe/SYS 量级。
 ```
 
-环上只要混入一跳 PCIe Gen5，8 卡 `busbw` 就从 450 GB/s 暴跌到约 61.5 GB/s（降到约七分之一）。真实 NCCL 会根据拓扑尽量挑选少跨慢链路的环路和树形路径，但只要并非全互联，跨组流量依然会被慢链路卡住——若机器本身是两组 4 卡 NVLink 经 `SYS` 相连，高频张量并行就应控制在 4 卡组内，不要硬跨成 8 卡。
+环上只要混入一跳 PCIe Gen5，8 卡 `busbw` 就从 450 GB/s 暴跌到约 61.5 GB/s（降到约七分之一）。真实 NCCL 会根据拓扑尽量挑选少跨慢链路的环路和树形路径，但在非全互联拓扑下，跨组流量依然会被慢链路卡住——若机器本身是两组 4 卡 NVLink 经 `SYS` 相连，高频张量并行就应控制在 4 卡组内，不要硬跨成 8 卡。
 
 ### 别让排查环境变量残留在生产配置里
 
@@ -175,7 +175,7 @@ NCCL 直接在 GPU 间通过 CUDA 做点对点传输（走 NVLink 或 PCIe），
 - **CE 拷贝**：调用 `cudaMemcpy` 接口，由硬件拷贝引擎（Copy Engine）执行，不占用 SM 算力，贴近数据搬运或异步流水中的显存拷贝场景；
 - **SM 拷贝**：启动专用拷贝 kernel，由 SM 线程直接读写对端显存（Load/Store 语义），更贴近 NCCL 在 NVLink 上通过 SM 搬运与规约数据的真实路径。
 
-同一对卡上 CE 与 SM 测出的数值常常不同（高代际 NVLink 上 SM 拷贝往往更能打满多条并发链路，而单 CE 引擎可能受单个 DMA 队列上限约束），留档基线时必须同时写明测试名（如 `device_to_device_memcpy_read_ce` 还是 `device_to_device_memcpy_read_sm`）和缓冲区大小。运行 `device_to_device` 套件会直接输出完整的 8×8 卡对带宽矩阵，与 `topo -m` 一一对应——凡是同为 `NV18` 的卡对，带宽应当高度均匀；如果矩阵里某一行、某一列或某一对格子明显偏低，就立刻把排查范围锁死到那张卡或对应的 Access NVLink 通道。
+同一对卡上 CE 与 SM 测出的数值常常不同（高代际 NVLink 上 SM 拷贝往往更能跑满多条并发链路，而单 CE 引擎可能受单个 DMA 队列上限约束），留档基线时必须同时写明测试名（如 `device_to_device_memcpy_read_ce` 还是 `device_to_device_memcpy_read_sm`）和缓冲区大小。运行 `device_to_device` 套件会直接输出完整的 8×8 卡对带宽矩阵，与 `topo -m` 一一对应——凡是同为 `NV18` 的卡对，带宽应当高度均匀；如果矩阵里某一行、某一列或某一对格子明显偏低，就立刻把排查范围锁死到那张卡或对应的 Access NVLink 通道。
 
 ### `nccl-tests`：区分小消息延迟与大消息带宽
 
@@ -275,7 +275,7 @@ nvidia-smi -q -i 0 | grep -i -A 2 Fabric
 
 ![NVSwitch 机器：作业之前先确认 fabric 就绪](assets/13-nvlink/fig-09.svg)
 
-### NVLS（NVLink SHARP）：为什么会悄悄关掉
+### NVLS（NVLink SHARP）的自动回退条件
 
 NCCL 通过 `NVLS` 调用第三代及以上 NVSwitch 的硬件组播与 SHARP 网内规约能力（要求 NVLink 4+ 交换系统与 Hopper 及以后 GPU）[[2]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。环境变量 `NCCL_NVLS_ENABLE` 默认取值为 2（自动检测，不支持时静默回退而不报错）[[7]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
 

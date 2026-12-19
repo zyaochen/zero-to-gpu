@@ -4,7 +4,7 @@
 
 **使用方式**：第 1 章讲 CUDA 程序依赖的几层和启动时的初始化开销。第 2 到 4 章讲版本栈：三种兼容、前向兼容包、容器。第 5 到 7 章讲 Xid：怎么读、应用类的 13 和 31、显存类错误。第 8 章讲 DCGM 诊断，第 9 章给核对清单、代码练习和自测。
 
-**代码**：配套目录 [`../09-driver/`](../09-driver/) 包含 [`sim_compat.py`](../09-driver/sim_compat.py)（向后兼容 / 次版本兼容 / 非单调前向兼容矩阵检查与 Jetson 规则）、[`sim_xid.py`](../09-driver/sim_xid.py)（真实 `NVRM: Xid (PCI:...): <code>` 日志解析与官方目录即时/调查动作分诊）和 [`test_driver.py`](../09-driver/test_driver.py)（14 条单元测试），只需 Python 标准库；[`check_node.sh`](../09-driver/check_node.sh) 用于在 GPU 节点上一键体检。
+**代码**：配套目录 [`../09-driver/`](../09-driver/) 包含 [`sim_compat.py`](../09-driver/sim_compat.py)（向后兼容、次版本兼容与非单调前向兼容矩阵检查，以及 Jetson 规则）、[`sim_xid.py`](../09-driver/sim_xid.py)（真实 `NVRM: Xid (PCI:...): <code>` 日志解析与官方目录的即时和调查动作分诊）和 [`test_driver.py`](../09-driver/test_driver.py)（14 条单元测试），只需 Python 标准库；[`check_node.sh`](../09-driver/check_node.sh) 用于在 GPU 节点上一键体检。
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-01 到 GPU-08 处理的都是 kernel 跑起来以后的等待，GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）讲完了注意力内核。本篇进入系统层，处理 $`W_{\text{idle}}`$ 里最贵的一类：环境不配套导致作业起不来，GPU 故障导致作业中断、节点下线。环境稳定之后，下一个问题是作业内部的显存分配，交给 GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）。
 
@@ -168,11 +168,11 @@ Ampere 及更新的 GPU 有一份官方 Xid 目录[[7]](https://docs.nvidia.com/
 | 43 | 应用触发软件故障，GPU 仍健康 | `IGNORE` | `CONTACT_SUPPORT` |
 | 45 | 应用被终止后的清理 | 单独出现时 `RESTART_FM`，否则按伴随 Xid 处理 | 无 |
 | 48 | 双比特 ECC 错误 | 专门流程（第 7 章） | 专门流程 |
-| 63 / 64 | 行重映射记录成功 / 失败 | `IGNORE` / `RESET_GPU` | `IGNORE` / `CONTACT_SUPPORT` |
+| 63 / 64 | 行重映射记录成功或失败 | `IGNORE` / `RESET_GPU` | `IGNORE` / `CONTACT_SUPPORT` |
 | 74 | NVLink 错误 | NVLink 专门流程 | `CONTACT_SUPPORT` |
 | 79 | GPU 从总线上掉了 | `RESTART_BM` | `CONTACT_SUPPORT` |
 | 92 | 单比特 ECC 错误率过高 | `IGNORE` | `CONTACT_SUPPORT` |
-| 94 / 95 | 已隔离 / 未隔离的显存错误 | `RESTART_APP` / `RESET_GPU` | `IGNORE`（作为连带错误） |
+| 94 / 95 | 已隔离与未隔离的显存错误 | `RESTART_APP` / `RESET_GPU` | `IGNORE`（作为连带错误） |
 | 119 | GSP RPC 超时 | `RESET_GPU` | `INVESTIGATE_SW` |
 
 表中各行取自 Xid 目录[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。几个常见细节：Xid 43 表示应用自己触发了故障，GPU 仍然健康；Xid 45 在 Ctrl-C、GPU 重置、`SIGKILL` 时都会出现，多数只是正常清理；Xid 79 常由 PCIe 链路硬件故障引起，要结合系统事件日志（SEL）和内核 PCIe 日志看；Xid 32 主要和 PCIe 信号质量有关，一般不是用户程序造成的[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。
@@ -217,7 +217,7 @@ Xid 154 不单独出现，它和别的 Xid 一起记录，汇总这些 Xid 需�
 
 ### 两种 Xid 的含义
 
-Xid 13 是图形/计算引擎异常，用于记录一般的用户程序故障，典型情况是越界访问、非法指令或非法寄存器；只有在罕见情况下才是硬件或系统软件 bug[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。Xid 31 是 GPU 显存页错误，由 MMU 报出，通常是应用访问了非法地址（野指针、越界、释放后读写），罕见情况下源于驱动或硬件页表异常[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。
+Xid 13 是图形与计算引擎异常，用于记录一般的用户程序故障，典型情况是越界访问、非法指令或非法寄存器；只有在罕见情况下才是硬件或系统软件 bug[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。Xid 31 是 GPU 显存页错误，由 MMU 报出，通常是应用访问了非法地址（野指针、越界、释放后读写），罕见情况下源于驱动或硬件页表异常[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。
 
 这和 Xid 43 不同：43 表示应用触发了软件故障，必须终止，但 GPU 仍处于健康状态[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。13 和 31 后面常跟着一条 45，那是驱动在清理被终止的应用[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)，不需要单独处理。遇到 Xid 13/31 切忌直接重启节点或重置 GPU——不仅白白浪费时间，作业换台机器还是会在同一步挂掉，反而把现场抹掉了。
 

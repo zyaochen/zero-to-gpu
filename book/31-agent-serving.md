@@ -6,7 +6,7 @@
 
 **使用方式**：第 1 到 3 章看负载形态、会话间隔和缓存过期的代价。第 4 到 7 章讲推理系统怎样留住会话的 KV：留还是丢、会话原语、路由、分层存储。第 8、9 章讲框架和引擎交界处的两件事：上下文压缩和工具调用的约束解码。第 10 章给清单和自测。
 
-**代码**：配套目录 [`31-agent-serving/`](../31-agent-serving/) 包含 `sim_agent_serving.py`（会话 KV 规模与整段重算耗时、保留/丢弃分界线、5 分钟 vs 1 小时缓存 TTL 成本回放、PCIe 回载加速比、路由键分片与 70% 上下文压缩账本）和 `test_gpu31.py`（纯 Python 3.9+ 标准库，CPU 直接运行），在线运行见 [Colab 入口](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/31-agent-serving.ipynb)。
+**代码**：配套目录 [`31-agent-serving/`](../31-agent-serving/) 包含 `sim_agent_serving.py`（会话 KV 规模与整段重算耗时、保留与丢弃分界线、5 分钟 vs 1 小时缓存 TTL 成本回放、PCIe 回载加速比、路由键分片与 70% 上下文压缩账本）和 `test_gpu31.py`（纯 Python 3.9+ 标准库，CPU 直接运行），在线运行见 [Colab 入口](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/31-agent-serving.ipynb)。
 
 **🧭 主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 怎样决定显存和并发，GPU-28（[GPU-28｜LLM｜推理成本经济学：$ per token 与集群单卡经济](./28-cost.md)）算缓存命中省多少钱，GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）比较两个推理引擎的缓存与调度，GPU-30（[GPU-30｜LLM｜线性注意力与 KDA：KV 消失之后的 serving](./30-linear-attention.md)）看模型侧怎样让 KV 变少。本篇把视角从单个请求换到一个会话：KV 能不能跨过步与步之间的等待留下来，决定了每一步付的是新增那一小段的 $`T_{\text{compute}}`$，还是整段重算。GPU-32（[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)）接着看新一代硬件和推理框架。
 
@@ -15,7 +15,7 @@
 - **每步输入远大于输出**。一个生产会话在第 261 步输出 151 个 token，要处理 166,721 个 token 的上下文（输入输出比 1,104.1×），按 Llama 3 70B 算 KV 约 54.6 GB（第 1 章）。[[1]](https://arxiv.org/html/2608.15127)[[2]](https://arxiv.org/pdf/2407.21783)
 - **会话大部分时间在等**。中位数会话只有 20% 的时间在执行，间隔多数在 1 到 10 分钟（第 2 章）。[[1]](https://arxiv.org/html/2608.15127)
 - **缓存过期很贵**。缓存寿命 5 分钟时，59.4% 的会话被逐出过，逐出导致的重写占总成本的 31.5%（第 3 章）。[[1]](https://arxiv.org/html/2608.15127)[[3]](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)
-- **留还是丢按会话定**。8× H100 上重算 166,721 token 约 15.15 秒、KV 占整机显存 8.5%，保留/丢弃分界线约 178 秒（3.0 分钟）（第 4 章）。[[4]](https://arxiv.org/abs/2511.02230)[[5]](https://arxiv.org/abs/2507.07400)
+- **留还是丢按会话定**。8× H100 上重算 166,721 token 约 15.15 秒、KV 占整机显存 8.5%，保留与丢弃分界线约 178 秒（3.0 分钟）（第 4 章）。[[4]](https://arxiv.org/abs/2511.02230)[[5]](https://arxiv.org/abs/2507.07400)
 - **引擎已有会话原语**。SGLang 支持 `session_id` 和按会话排序的逐出，但会话引用只是软保护（第 5 章）。[[6]](https://docs.sglang.io/docs/advanced_features/session_radix_cache)[[7]](https://docs.sglang.io/docs/advanced_features/radix_eviction_policy)
 - **路由和分层存储要配套**。请求要回到有缓存的机器；KV 经 PCIe Gen5 搬回显存比重算快 142 倍（第 6、7 章）。[[8]](https://platform.openai.com/docs/guides/prompt-caching)[[9]](https://docs.sglang.io/docs/advanced_features/dp_dpa_router_guide)[[10]](https://docs.sglang.io/advanced_features/hicache_design.html)
 - **压缩和约束解码在框架与引擎的交界处**。99% 的压缩把上下文缩短 70% 以上；工具参数 schema 只在 `strict: true` 时强制（第 8、9 章）。[[1]](https://arxiv.org/html/2608.15127)[[11]](https://docs.vllm.ai/en/latest/features/tool_calling.html)
@@ -42,7 +42,7 @@ AgentSysBench 是 2026 年 8 月发表的一份测量，覆盖十个代表性的
 
 MLCommons 在 2026 年 7 月给 MLPerf Inference 加了 Agentic 测试。它把负载定义为轨迹：一串相互依赖的轮次，后面的请求带着前面全部的对话历史。参考数据集有 613 条多轮轨迹，其中 113 条是编程，500 条是工作流，合计 30,335 个由客户端发出的轮次[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)。所选模型的上下文长度分别是 1,048,576 和 262,144 个 token[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)。
 
-文章列了这种负载改变推理问题的四个方面：上下文沿着轨迹增长，prefill 和 KV 压力随时间上升；KV 复用成了关键优化[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)；输出长度差别很大，从很短的工具调用到很长的推理；轮次之间有依赖，吞吐衡量的是闭环进度，不再是独立请求的速率。指标也随之改成两个轴：纵轴是整个系统每秒输出的 token 数[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)，横轴是端到端交互性，算法是所有轮次的输出 token 之和除以所有轮次端到端时间之和[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)。前者看系统总共干了多少活，后者看单个 Agent 推进得多快。
+文章列了这种负载改变推理问题的四个方面：上下文沿着轨迹增长，prefill 和 KV 压力随时间上升；KV 复用成了关键优化[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)；输出长度差别很大，从很短的工具调用到很长的推理；轮次之间有依赖，吞吐衡量的是端到端任务推进速度，不再是独立请求的速率。指标也随之改成两个轴：纵轴是整个系统每秒输出的 token 数[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)，横轴是端到端交互性，算法是所有轮次的输出 token 之和除以所有轮次端到端时间之和[[13]](https://mlcommons.org/2026/07/agentic-inference-for-mlperf-inference/)。前者看系统总共干了多少活，后者看单个 Agent 推进得多快。
 
 放进时间账：单请求时代，prefill 的 $`T_{\text{compute}}`$ 每个请求付一次；Agent 每一步都要把越来越长的上下文送进去，如果前缀命中缓存，只算新增的那一小段，没命中就要把整段重算一遍。因此绝不能拿普通聊天负载的压测结果给 Agent 服务定容量——聊天请求输入短、轮次独立，测不出上下文滚雪球和步间缓存逐出，必须用真实多轮轨迹回放压测，按会话统计命中率和每步 prefill 长度。
 
@@ -115,7 +115,7 @@ Replay 1-hr  TTL (2.00x wr)  :  0.0% sessions evicted, rewrite share  0.0%, tota
 
 还用第 1 章那段 166,721 个 token 的上下文，模型取 Llama 3 70B（约 70.6B 参数），部署在一台 8 卡 H100 上。H100 的 BF16 稀疏算力是 1,979 teraFLOPS[[12]](https://www.nvidia.com/en-us/data-center/h100/)，稠密按一半算是 989.5 TFLOPS，MFU 取 0.5（主编的假设）。整段重算的计算量约 60 PFLOP（线性层加因果注意力，见代码），8 卡约需 15.2 秒。这也是这个会话回来时的 TTFT。
 
-留着的代价是显存。设该会话的 KV 占整机 HBM 总容量的比例为 $`\rho_{\text{KV}} = M_{\text{KV}} / M_{\text{HBM}}`$，整段重算的整机耗时为 $`t_{\text{recomp}}`$，则两者占用「整机资源·秒」相等的保留/丢弃分界停顿时长为：
+留着的代价是显存。设该会话的 KV 占整机 HBM 总容量的比例为 $`\rho_{\text{KV}} = M_{\text{KV}} / M_{\text{HBM}}`$，整段重算的整机耗时为 $`t_{\text{recomp}}`$，则两者占用等量整机资源时间（容量占比乘以秒数）的保留与丢弃分界停顿时长为：
 
 $$
 t_{\text{break-even}} = \frac{t_{\text{recomp}}}{\rho_{\text{KV}}} = \frac{t_{\text{recomp}} \cdot M_{\text{HBM}}}{M_{\text{KV}}}
@@ -201,7 +201,7 @@ H100 的 PCIe Gen5 带宽标称 128GB/s[[12]](https://www.nvidia.com/en-us/data-
 
 ### 几个开源实现
 
-SGLang 的 HiCache 把 GPU 显存当作 L1、主机内存当作 L2、分布式存储当作 L3[[10]](https://docs.sglang.io/advanced_features/hicache_design.html)。它在计算第 N 层时并行加载第 N+1 层的 KV[[10]](https://docs.sglang.io/advanced_features/hicache_design.html)，把搬运藏在计算后面；数据只有在被上一级逐出时才写回下一级[[10]](https://docs.sglang.io/advanced_features/hicache_design.html)。这和第 5 章的会话感知逐出是一套机制：显存里被逐出的会话 KV 不一定消失，可能只是降到了主机内存。
+SGLang 的 HiCache 把 GPU 显存当作 L1、主机内存当作 L2、分布式存储当作 L3[[10]](https://docs.sglang.io/advanced_features/hicache_design.html)。它在计算第 N 层时并行加载第 N+1 层的 KV[[10]](https://docs.sglang.io/advanced_features/hicache_design.html)，把搬运藏在计算后面；数据只有在被上一级逐出时才写回下一级[[10]](https://docs.sglang.io/advanced_features/hicache_design.html)。这和第 5 章的会话感知逐出是一套机制：显存里被逐出的会话 KV 往往不会直接销毁，而是降级暂存到主机内存。
 
 Mooncake 是 Kimi 的推理平台，它把 GPU 集群里没用满的 CPU、DRAM 和 SSD 组织成一个分离式的 KV 缓存[[20]](https://arxiv.org/abs/2407.00079)。论文报告，在部分模拟场景下吞吐最多提高 525%[[20]](https://arxiv.org/abs/2407.00079)，在真实负载下让 Kimi 多处理 75% 的请求[[20]](https://arxiv.org/abs/2407.00079)；它还用基于预测的提前拒绝来应对过载[[20]](https://arxiv.org/abs/2407.00079)。LMCache 把 vLLM 和 SGLang 生成的 KV 搬出显存，在引擎和请求之间共享[[21]](https://arxiv.org/abs/2510.09665)。论文说，用户存下的 KV 总量增长很快，远远超出显存容量[[21]](https://arxiv.org/abs/2510.09665)；和 vLLM 组合，在多轮问答等负载上吞吐最多提高 15x[[21]](https://arxiv.org/abs/2510.09665)。
 
@@ -278,7 +278,7 @@ vLLM 的 tool_choice 支持指定函数、auto、required 和 none 几种取值[
 
 ### 练习
 
-会话 KV 规模、保留/丢弃分界线、TTL 成本回放与 PCIe 回载加速比均可在 [`31-agent-serving/`](../31-agent-serving/) 的纯 CPU 环境下运行（或点击章末 Colab 链接）：
+会话 KV 规模、保留与丢弃分界线、TTL 成本回放与 PCIe 回载加速比均可在 [`31-agent-serving/`](../31-agent-serving/) 的纯 CPU 环境下运行（或点击章末 Colab 链接）：
 
 ```bash
 cd 31-agent-serving
@@ -287,7 +287,7 @@ python3 sim_agent_serving.py
 python3 sim_agent_serving.py --ctx 166721 --out 151 --mfu 0.5
 ```
 
-- **MFU 对分界线的影响**：把 `--mfu` 分别改为 0.3 和 0.7 运行 `sim_agent_serving.py`，观察 Llama-3-70B 在 166,721 token 下的重算时间与保留/丢弃分界线如何反向移动。
+- **MFU 对分界线的影响**：把 `--mfu` 分别改为 0.3 和 0.7 运行 `sim_agent_serving.py`，观察 Llama-3-70B 在 166,721 token 下的重算时间和保留与丢弃分界线如何反向移动。
 - **更长轨迹的 KV 瓶颈**：将 `--ctx` 设为 262144、`--out` 设为 200，检查单个 70B 会话的 KV 占整机 8× H100 的百分比以及整段重算是否突破半分钟。
 - **API 缓存寿命策略**：读 `sim_agent_serving.py` 里的 TTL 回放函数，把会话停顿分布改为「90% 在 2 分钟内、10% 在 8 分钟」，重跑比较 5 分钟 TTL 与 1 小时 TTL 的总账单，验证 0.65 次逐出的回本门槛。
 - **前缀稳定性核查**：抽取一次真实编程 Agent 任务的连续 10 轮请求 JSON，逐字符比对第 1 轮与第 10 轮的工具定义和系统提示词，定位任何意外导致前缀失效的动态字段。

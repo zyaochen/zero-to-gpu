@@ -30,7 +30,7 @@
 
 ![访存层级：延迟差一个数量级，搬运粒度各不相同](assets/04-memory/fig-01.svg)
 
-延迟大本身不一定是问题——GPU-01 讲过，只要每个 SM 上挂着足够多的在途请求，一个 warp 等数据时调度器就切到别的 warp，延迟就能被藏住。**带宽藏不住**：每多搬一个没用的字节，都实打实占掉一份显存带宽。所以看到访存受限的 kernel 慢，不要先去硬拉占用率——当显存带宽已经被白搬字节塞满时，驻留更多 warp 只会制造更多白搬，耗时纹丝不动。第一个要问的永远是「搬来的字节里有多少真被用上」。
+延迟大本身未必构成瓶颈——GPU-01 讲过，只要每个 SM 上挂着足够多的在途请求，一个 warp 等数据时调度器就切到别的 warp，延迟就能被藏住。**带宽藏不住**：每多搬一个没用的字节，都实打实占掉一份显存带宽。所以看到访存受限的 kernel 慢，不要先去硬拉占用率——当显存带宽已经被白搬字节塞满时，驻留更多 warp 只会制造更多白搬，耗时纹丝不动。第一个要问的永远是「搬来的字节里有多少真被用上」。
 
 ### 三种粒度：sector、缓存行、bank
 
@@ -102,7 +102,7 @@ Devaramani 等人在 GH200 上对照了合并读与步长读两个加载元素�
 
 ### 向量化加载：指令少了，寄存器多了
 
-每个线程用 `float2` / `float4`（或 `int2` / `int4`）加载时，编译器生成更宽的访存指令，SASS 中表现为 `LDG.E.64`、`LDG.E.128` 与 `STG.E.64`、`STG.E.128`[[13]](https://developer.nvidia.com/blog/cuda-pro-tip-increase-performance-with-vectorized-memory-access/)。Luitjens 和 Devaramani 的拷贝实验表明，改用 `int2` 和 `int4` 后加载/存储指令数分别降到二分之一和四分之一，实测带宽同步提升[[13]](https://developer.nvidia.com/blog/cuda-pro-tip-increase-performance-with-vectorized-memory-access/)。
+每个线程用 `float2` / `float4`（或 `int2` / `int4`）加载时，编译器生成更宽的访存指令，SASS 中表现为 `LDG.E.64`、`LDG.E.128` 与 `STG.E.64`、`STG.E.128`[[13]](https://developer.nvidia.com/blog/cuda-pro-tip-increase-performance-with-vectorized-memory-access/)。Luitjens 和 Devaramani 的拷贝实验表明，改用 `int2` 和 `int4` 后加载与存储指令数分别降到二分之一和四分之一，实测带宽同步提升[[13]](https://developer.nvidia.com/blog/cuda-pro-tip-increase-performance-with-vectorized-memory-access/)。
 
 向量化有三个前提和一个代价：
 
@@ -242,10 +242,10 @@ Kepler 起硬件全局原子足够快，块内归约完成后每块只需发一�
 
 ## 第 8 章 向量化与异步拷贝：Ampere 与 Hopper 的搬运优化
 
-传统从全局内存到共享内存的搬运要走 `LDG` → 寄存器 → `STS` → 共享内存：数据在寄存器中转既白占宝贵寄存器压低占用率，又迫使线程停等加载回来再写共享内存，搬运与计算只能靠切换 warp 掩盖[[23]](https://developer.nvidia.com/blog/controlling-data-movement-to-boost-performance-on-ampere-architecture/)。Ampere 和 Hopper 相继把搬运从线程寄存器里剥离出来：
+传统从全局内存到共享内存的搬运需要先经 `LDG` 读入寄存器，再由 `STS` 写入共享内存：数据在寄存器中转既白占宝贵寄存器压低占用率，又迫使线程停等加载回来再写共享内存，搬运与计算只能靠切换 warp 掩盖[[23]](https://developer.nvidia.com/blog/controlling-data-movement-to-boost-performance-on-ampere-architecture/)。Ampere 和 Hopper 相继把搬运从线程寄存器里剥离出来：
 
 - **LDGSTS / `cp.async`（CC 8.0+）**：面向逐元素的小粒度全局到共享异步拷贝，绕开寄存器直达共享内存，发起线程无需等待可立刻继续算[[24]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)。支持 4、8、16 字节拷贝——其中 4/8 字节同时缓存进 L1，16 字节可走 L1 bypass 不污染缓存；两侧均按 128 字节对齐时吞吐最优[[24]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)。在 C++ 层配合 `cuda::barrier` 或 `cuda::pipeline` 编排多级流水，盖住约 478.8 周期的全局内存延迟[[9]](https://arxiv.org/abs/2402.13499)[[25]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-barriers.html)[[26]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/pipelines.html)。
-- **TMA（CC 9.0+）**：主机端先构造多维张量描述符 `CUtensorMap`（写明维度、步长与子块形状），kernel 里仅需单个线程发起一次批量搬运，硬件自动生成全部地址并通过共享内存里的 `mbarrier` 通知完成[[24]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)。在线程块集群内还支持多播——一份显存读取同时写进集群多个块的共享内存，并可按 swizzle 布局直接落地避免 bank 冲突。实际工程中通常经由 CUTLASS / CuTe[[27]](https://github.com/NVIDIA/cutlass)、ThunderKittens[[28]](https://arxiv.org/abs/2410.20399) 调用（Colfax 教程有完整拆解[[29]](https://research.colfax-intl.com/tutorial-hopper-tma/)），与 `wgmma` 的配合见 [GPU-06](./06-tensor-core.md) 与 [GPU-07](./07-dsl.md)。
+- **TMA（CC 9.0+）**：主机端先构造多维张量描述符 `CUtensorMap`（写明维度、步长与子块形状），kernel 里仅需单个线程发起一次批量搬运，硬件自动生成全部地址并通过共享内存里的 `mbarrier` 通知完成[[24]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)。在线程块集群内还支持多播——一份显存读取同时写进集群多个块的共享内存，并可按 swizzle 布局直接写入共享内存避免 bank 冲突。实际工程中通常经由 CUTLASS / CuTe[[27]](https://github.com/NVIDIA/cutlass)、ThunderKittens[[28]](https://arxiv.org/abs/2410.20399) 调用（Colfax 教程有完整拆解[[29]](https://research.colfax-intl.com/tutorial-hopper-tma/)），与 `wgmma` 的配合见 [GPU-06](./06-tensor-core.md) 与 [GPU-07](./07-dsl.md)。
 
 ![片外到共享内存三代演进：从寄存器中转到 TMA 硬件搬运](assets/04-memory/fig-06.svg)
 
@@ -255,7 +255,7 @@ Kepler 起硬件全局原子足够快，块内归约完成后每块只需发一�
 
 ### set-aside 与访问策略窗口
 
-从 CC 8.0 起，CUDA 允许把 L2 划出一块 **set-aside** 区域，通过 `cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, size)` 配置，上限与总容量由 `cudaGetDeviceProperties` 的 `persistingL2CacheMaxSize`、`l2CacheSize`、`accessPolicyMaxWindowSize` 查询[[30]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/l2-cache-control.html)。set-aside 不是别人碰不得的私有区，而是在替换竞争中给持久化访问更高保留优先级——空闲时普通流式访问照样能用它。
+从 CC 8.0 起，CUDA 允许把 L2 划出一块 **set-aside** 区域，通过 `cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, size)` 配置，上限与总容量由 `cudaGetDeviceProperties` 的 `persistingL2CacheMaxSize`、`l2CacheSize`、`accessPolicyMaxWindowSize` 查询[[30]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/l2-cache-control.html)。set-aside 会在缓存替换竞争中给持久化访问更高保留优先级，空闲时普通流式访问仍可使用这块空间。
 
 通过挂在 stream（`cudaStreamSetAttribute`）或 CUDA Graph kernel 节点（`cudaGraphKernelNodeSetAttribute`）上的访问策略窗口 `accessPolicyWindow`（指定 `[base_ptr, base_ptr + num_bytes)`、`hitRatio`、`hitProp`、`missProp`），硬件以概率 `hitRatio` 随机将窗口内访问标记为持久化[[30]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/l2-cache-control.html)。
 
@@ -296,7 +296,7 @@ $$
 
 LayerNorm 与 softmax 结构一致（行内归约均值和方差 + 逐元素标准化、缩放和平移），Triton 教程[[33]](https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html) 和 Apex[[34]](https://github.com/NVIDIA/apex) 均提供了前反向融合参考实现。不想手写时，PyTorch 2 的 `torch.compile` 默认后端 TorchInductor 会把相邻逐元素与归约算子自动编译成融合 Triton kernel[[35]](https://pytorch.org/assets/pytorch2-2.pdf)。
 
-融合有没有真正落盘，必须用 `ncu` 核对两个硬数：kernel 个数是否减少，以及 `dram__bytes_read.sum` / 写字节是否贴近一读一写的理论值 $`2MN \times \text{sizeof(elem)}`$[[3]](https://developer.nvidia.com/blog/unlock-gpu-performance-global-memory-access-in-cuda/)[[11]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。若字节数已降到底而时间没降，瓶颈已转到指令层，回到第 6 章的思路继续排查。
+融合有没有真正落盘，必须用 `ncu` 核对两个硬数：kernel 个数是否减少，以及 `dram__bytes_read.sum` 与写字节数是否贴近一读一写的理论值 $`2MN \times \text{sizeof(elem)}`$[[3]](https://developer.nvidia.com/blog/unlock-gpu-performance-global-memory-access-in-cuda/)[[11]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。若字节数已降到底而时间没降，瓶颈已转到指令层，回到第 6 章的思路继续排查。
 
 ## 第 11 章：上线前核对清单、代码练习与自测
 

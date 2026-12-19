@@ -26,7 +26,7 @@
 
 GPU-11 讲的是数据在主机和 GPU 之间怎么搬。本篇换一个问题：一张卡上只有一个小任务时，大部分 SM 在空等，这部分时间记在时间账的 $`W_{\text{idle}}`$ 上。小模型推理、交互式开发、强扩展下每个进程分到的工作变少，都会出现这种情况。本章先看清为什么多个进程直接共用一张卡也填不满它，再给出三种共享办法的位置。
 
-### 多个进程直接共卡，为什么还是填不满
+### 多进程直接共卡仍难填满计算资源
 
 每个 CUDA 程序都有自己的上下文。同一个上下文里，不同 stream 的工作可以由 Hyper-Q 的并发调度器同时调度；不同上下文的工作则交给时间片调度器，不能同时在计算引擎上执行[[1]](https://docs.nvidia.com/deploy/mps/architecture.html)。所以两个进程直接共用一张卡，得到的是轮流用整张卡，而不是各用一半。如果单个上下文提交的工作本来就不够占满它分到的资源，GPU 的计算资源就会欠用[[1]](https://docs.nvidia.com/deploy/mps/architecture.html)。
 
@@ -57,7 +57,7 @@ MIG 用两种最小硬件单位描述一张卡：
 
 ### 隔离到什么程度
 
-MIG 下每个 GI 的处理器在整个存储系统里走独立的物理路径：片上 crossbar 端口、L2 缓存 bank、显存控制器和 DRAM 地址总线都唯一分配给单个实例[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。即使相邻实例打满自己的缓存或显存带宽，当前实例的 L2 分配、DRAM 带宽和尾延迟依然可预期；对多租户场景而言，一个租户的负载不会干扰另一个租户的调度与执行[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。
+MIG 下每个 GI 的处理器在整个存储系统里走独立的物理路径：片上 crossbar 端口、L2 缓存 bank、显存控制器和 DRAM 地址总线都唯一分配给单个实例[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。即使相邻实例用满自己的缓存或显存带宽，当前实例的 L2 分配、DRAM 带宽和尾延迟依然可预期；对多租户场景而言，一个租户的负载不会干扰另一个租户的调度与执行[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。
 
 需要注意 CI 与 GI 的隔离边界不同：同一 GI 里的多个 CI 只分 SM，共享该 GI 的显存容量、显存带宽和引擎[[2]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/concepts.html)。把两个互不信任的租户塞进同一个 GI 的两个 CI，其中一个依然能把另一个的显存容量或带宽挤满——跨租户隔离必须切到 GI 一级，CI 只用于同一租户内部的二次切分。
 
@@ -257,7 +257,7 @@ Docker 通过 `--gpus`（Docker 19.03 起）或环境变量 `NVIDIA_VISIBLE_DEVI
 
 MIG 于 2020 年加入 Kubernetes 支持[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)。对不支持 MIG 的卡型或不想切卡的集群，GPU Operator 提供时间片共享：管理员给一张 GPU 配置若干副本（官方示例 `replicas: 4`），设备插件便把它上报为 4 份可调度资源[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)。
 
-时间片共享最危险的误用，是把 `replicas: 4` 理解成“四个 pod 各得四分之一张卡”。GPU Operator 文档写得非常明确：**时间片副本之间既没有显存隔离，也没有故障隔离**，GPU 只是把时间平均轮转给所有 pod 里的 GPU 进程[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)——任一 pod 吃光显存或触发 Xid，同卡其余 pod 会一起 OOM 或挂掉。落地时间片时务必打开两项防护配置[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)：
+时间片共享最危险的误用，是把 `replicas: 4` 理解成“四个 pod 各得四分之一张卡”。GPU Operator 文档写得非常明确：**时间片副本之间既没有显存隔离，也没有故障隔离**，GPU 只是把时间平均轮转给所有 pod 里的 GPU 进程[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)——任一 pod 吃光显存或触发 Xid，同卡其余 pod 会一起 OOM 或挂掉。部署时间片共享时务必打开两项防护配置[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)：
 
 - **`renameByDefault: true`**：将共享资源上报为 `nvidia.com/gpu.shared`，强制 pod 显式声明，避免生产作业被误调度到共享节点；
 - **`failRequestsGreaterThanOne: true`**：拒绝单 pod 申请多个副本，防止使用者误以为申请 2 份副本就能拿到双倍算力。
@@ -331,7 +331,7 @@ MPS 相对时间片加速比           : 1.00x（整卡算力占比 6.8%）
 
 | 检查项 | 怎样查 | 通过的标志 |
 |---|---|---|
-| 空闲来源已判定 | 单任务独占时的 SM/HBM 占用；多进程直接共卡时是否只是分时（第 1 章） | 确认瓶颈是单进程吃不满或上下文分时，而非已打满 HBM |
+| 空闲来源已判定 | 单任务独占时的 SM/HBM 占用；多进程直接共卡时是否只是分时（第 1 章） | 确认瓶颈是单进程吃不满或上下文分时，而非 HBM 带宽已经用满 |
 | MIG 布局用本型号 profile | 对照本型号 profile 表；`nvidia-smi mig -lgipp`（第 3 章） | profile 名与机型一致，大且位置受限者先建、布局一次建成 |
 | MIG 开机可自动重建 | 重启节点后 `nvidia-smi -L` 核对（第 4 章） | Hopper 节点重启后 MIG 模式、实例与 UUID 自动恢复 |
 | 容器可见设备显式写 UUID | `CUDA_VISIBLE_DEVICES`、`NVIDIA_VISIBLE_DEVICES`（第 4、7 章） | 容器内仅可见分配给自己的设备，而非默认 `all` |

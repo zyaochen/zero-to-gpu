@@ -32,7 +32,7 @@ GPU-07 说抽象层最大的回报是融合，注意力是最典型的例子。�
 
 ### 算一个例子
 
-取序列长度 $`N = 8192`$、头维度 $`d = 128`$、32 个头、BF16（2 字节/元素）、batch 为 1，在 H100 SXM 上：
+取序列长度 $`N = 8192`$、头维度 $`d = 128`$、32 个头、BF16（每元素 2 字节）、batch 为 1，在 H100 SXM 上：
 
 - **计算量**：前向两次矩阵乘共 $`4 N^2 d \times \text{heads} \approx 1.10\;\text{TFLOP}`$。H100 SXM 的 BF16 Tensor Core 在规格页上是 1,979 TFLOPS，星号注明含稀疏[[1]](https://www.nvidia.com/en-us/data-center/h100/)，稠密按约 989 TFLOPS 算，计算下限约 1.11 ms。
 - **分数矩阵**：$`S`$ 有 $`N^2 \times 32`$ 个元素，BF16 下约 4.29 GB；$`P`$ 一样大。写 $`S`$、读 $`S`$、写 $`P`$、读 $`P`$ 共约 17.2 GB（计入 Q/K/V/O 本身 0.27 GB 后合计 17.45 GB）。
@@ -137,7 +137,7 @@ FlashAttention-2 的论文开头就指出，FlashAttention 远不如优化过的
 
 ### 教程的整体结构与在线 softmax 内循环
 
-教程实现了 Tri Dao 的 FlashAttention v2 前向算法[[14]](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)。每个程序实例负责一个 $`Q`$ 块，$`Q`$ 读进来以后全程留在片上；$`K`$、$`V`$ 块在内层函数 `_attn_fwd_inner` 里循环读入，携带输出累加器 `acc`、行和 `l_i`、行最大值 `m_i` 和 `q`[[14]](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)。这就是第 4 章“外层走 $`Q`$ 行块、内层走 $`K, V`$ 列块”的直接落地。
+教程实现了 Tri Dao 的 FlashAttention v2 前向算法[[14]](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)。每个程序实例负责一个 $`Q`$ 块，$`Q`$ 读进来以后全程留在片上；$`K`$、$`V`$ 块在内层函数 `_attn_fwd_inner` 里循环读入，携带输出累加器 `acc`、行和 `l_i`、行最大值 `m_i` 和 `q`[[14]](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)。这就是第 4 章“外层走 $`Q`$ 行块、内层走 $`K, V`$ 列块”的代码实现。
 
 进入内循环前，缩放系数先乘上 $`1 / \ln 2 \approx 1.44269504`$[[14]](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)，之后所有指数都走硬件原生的 `exp2`（利用 $`e^x = 2^{x / \ln 2}`$）。每读进一块 $`K, V`$，在线 softmax 核心只需几行代码[[14]](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)：
 
@@ -259,7 +259,7 @@ FlashAttention-2 在反向里同样按 warp 划分避开 split-K[[13]](https://a
 
 跨块累加的顺序如果不固定，浮点加法的结果就会有微小差别。PyTorch 的 SDPA 文档写明，在 CUDA 上用 cuDNN 时，这个算子可能为了性能选择非确定性的算法；需要确定性时可以设置 `torch.backends.cudnn.deterministic = True`，可能有性能代价[[10]](https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html)。做 loss 曲线逐位对比、复现训练问题时，先把这个开关定下来，再比较两次运行。
 
-## 第 9 章 Decode：查询只有一行时，靠切 KV 喂满 GPU
+## 第 9 章 Decode：查询只有一行时，靠切 KV 跑满 GPU
 
 前面几章都是训练和 prefill 的场景，查询和键值一样长。推理生成时，每一步只为一个新 token 算注意力，瓶颈变了。本章先算 decode 注意力的账，再看 Flash-Decoding 怎么把并行度找回来。KV cache 的分页管理和推理引擎的调度见 GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）。
 
@@ -282,7 +282,7 @@ FlashAttention-2 在反向里同样按 warp 划分避开 split-K[[13]](https://a
 
 ### Flash-Decoding：沿 KV 再切一刀
 
-Flash-Decoding 分三步把 SM 喂满[[9]](https://crfm.stanford.edu/2023/10/12/flashdecoding.html)：
+Flash-Decoding 分三步让全部 SM 饱和运行[[9]](https://crfm.stanford.edu/2023/10/12/flashdecoding.html)：
 
 - 把 $`K`$、$`V`$ 切成更小的块。这些块只是完整张量的视图，不触发 GPU 拷贝[[9]](https://crfm.stanford.edu/2023/10/12/flashdecoding.html)。
 - 每个块和查询并行地算注意力，直接复用 FlashAttention；每个块每行额外写出一个标量——局部注意力的 log-sum-exp[[9]](https://crfm.stanford.edu/2023/10/12/flashdecoding.html)。
@@ -298,7 +298,7 @@ Flash-Decoding 分三步把 SM 喂满[[9]](https://crfm.stanford.edu/2023/10/12/
 
 PyTorch 的 `scaled_dot_product_attention` 支持 FlashAttention-2、Memory-Efficient Attention 以及 C++ 参考版本等后端[[10]](https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html)，可以用 `torch.backends.cuda.enable_flash_sdp()` 这类开关全局启停。
 
-上线时最容易踩的坑，是以为调用了 SDPA 就一定走了 FlashAttention：每个融合 kernel 都有输入限制（数据类型、头维度、掩码形式等），一旦换了头维度或加了自定义掩码超出范围，SDPA 会静默切回 C++ 路径，第 1 章的 $`N \times N`$ 流量与显存瞬间回来[[10]](https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html)。正确做法是在上线验证和每次升级框架/驱动后，用 `sdpa_kernel` 显式锁定融合后端，让不满足条件的情况直接打印原因；若是自定义掩码或位置偏置，则转用 FlexAttention：
+上线时最容易踩的坑，是以为调用了 SDPA 就一定走了 FlashAttention：每个融合 kernel 都有输入限制（数据类型、头维度、掩码形式等），一旦换了头维度或加了自定义掩码超出范围，SDPA 会静默切回 C++ 路径，第 1 章的 $`N \times N`$ 流量与显存瞬间回来[[10]](https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html)。正确做法是在上线验证和每次升级框架或驱动后，用 `sdpa_kernel` 显式锁定融合后端，让不满足条件的情况直接打印原因；若是自定义掩码或位置偏置，则转用 FlexAttention：
 
 ```python
 import torch
@@ -345,7 +345,7 @@ out_flex = compiled_flex(q, k, v, score_mod=alibi_score_mod, block_mask=block_ma
 
 ## 第 11 章：上线前核对清单、代码练习与自测
 
-把前十章的算力/流量账、在线 softmax、硬件代际匹配、反向与 decode 选型收束成一张上线前核对清单，并用配套 CPU 模拟器动手核对每一条关键曲线。
+把前十章的算力与流量账、在线 softmax、硬件代际匹配、反向与 decode 选型收束成一张上线前核对清单，并用配套 CPU 模拟器动手核对每一条关键曲线。
 
 ### 核对清单
 

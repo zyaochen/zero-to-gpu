@@ -4,7 +4,7 @@
 
 **使用方式**：第 1、2 章讲异步执行、同步点和发射开销。第 3 章讲多流和拷贝。第 4 章讲 CUDA Graphs。第 5 到 7 章讲 `torch.compile`：流水线、graph break 与重编译、收益来源。第 8 章讲测量，第 9 章讲怎么选，第 10 章给上线前清单、代码练习和自测。
 
-**代码**：配套目录 [`../15-runtime/`](../15-runtime/) 包含 [`sim_launch.py`](../15-runtime/sim_launch.py)（eager、CUDA Graph 与算子融合三套发射时间账）、[`sim_compile.py`](../15-runtime/sim_compile.py)（Inductor 融合前后的发射次数、HBM 读写字节与访存耗时账单）、[`sim_streams.py`](../15-runtime/sim_streams.py)（含填充/排空开销的三段多流流水线模型）、[`test_runtime.py`](../15-runtime/test_runtime.py)（7 条单元测试，纯 Python 标准库可跑），以及需要 PyTorch 的只读体检脚本 [`check_runtime.py`](../15-runtime/check_runtime.py) 和真卡基准脚本 [`gpu_runtime.py`](../15-runtime/gpu_runtime.py)。
+**代码**：配套目录 [`../15-runtime/`](../15-runtime/) 包含 [`sim_launch.py`](../15-runtime/sim_launch.py)（eager、CUDA Graph 与算子融合三套发射时间账）、[`sim_compile.py`](../15-runtime/sim_compile.py)（Inductor 融合前后的发射次数、HBM 读写字节与访存耗时账单）、[`sim_streams.py`](../15-runtime/sim_streams.py)（含填充与排空开销的三段多流流水线模型）、[`test_runtime.py`](../15-runtime/test_runtime.py)（7 条单元测试，纯 Python 标准库可跑），以及需要 PyTorch 的只读体检脚本 [`check_runtime.py`](../15-runtime/check_runtime.py) 和真卡基准脚本 [`gpu_runtime.py`](../15-runtime/gpu_runtime.py)。
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）给出了测这本账的工具。本篇处理 $`W_{\text{host}}`$ 里由 PyTorch 运行时产生的部分：同步、发射和串行拷贝，并用算子融合同步削减 $`W_{\text{mem}}`$。单卡运行时理顺之后，下一步是对一整台机器做验收，交给 GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）。
 
@@ -28,7 +28,7 @@ GPU-14 给出了看时间线的工具。打开一份真实训练的 `nsys` 报�
 
 ### 入队就返回与完整分派链路
 
-PyTorch CUDA semantics 文档明确说明：GPU 操作默认是异步的，调用一个 GPU 算子只是把任务排进目标设备的队列，调用返回时 GPU 未必已经开始执行[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。在 CPU 侧，每一次 eager 算子调用都要走完一条四段链路：Python 字节码解释与参数解包 → C++ Dispatcher 按设备/Autograd 分派键查表路由 → ATen 算子包装层检查张量形状、步长并向缓存分配器申请输出显存 → 调用 `cudaLaunchKernel` 把启动描述符压进 CUDA stream 队列。整条链路走完，CPU 立刻返回执行下一行 Python，GPU 则从队列头部依次取出 kernel 异步执行。
+PyTorch CUDA semantics 文档明确说明：GPU 操作默认是异步的，调用一个 GPU 算子只是把任务排进目标设备的队列，调用返回时 GPU 未必已经开始执行[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。在 CPU 侧，每一次 eager 算子调用都要依次走完四段链路：先由 Python 完成字节码解释与参数解包，再交 C++ Dispatcher 按设备与 Autograd 分派键查表路由，接着由 ATen 算子包装层检查张量形状、步长并向缓存分配器申请输出显存，最后调用 `cudaLaunchKernel` 把启动描述符压进 CUDA stream 队列。整条链路走完，CPU 立刻返回执行下一行 Python，GPU 则从队列头部依次取出 kernel 异步执行。
 
 之所以日常写代码感觉不到异步，靠的是两条默认保证：同一设备同一流内严格按入队顺序执行；CPU 与 GPU 之间、不同 GPU 之间搬数据时，PyTorch 默认插入必要同步[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。只要 CPU 排队跑在 GPU 执行前面，两者就能完全重叠；一旦某一段 CPU 链路变慢（例如小算子太多、Python 循环太碎）或触发同步，GPU 队列立刻见底，空白就记进时间账的 $`W_{\text{host}}`$。
 
@@ -88,7 +88,7 @@ next_x.record_stream(cur_stream)          # 防止缓存分配器在计算结束
 out = model(next_x)
 ```
 
-用 [`../15-runtime/sim_streams.py`](../15-runtime/sim_streams.py) 验证 10 批均衡三段（各 200 µs）计入填充/排空后的加速比与 SM 利用率：
+用 [`../15-runtime/sim_streams.py`](../15-runtime/sim_streams.py) 验证 10 批均衡三段（各 200 µs）计入填充与排空后的加速比与 SM 利用率：
 
 ```bash
 python3 ../15-runtime/sim_streams.py compare
@@ -115,7 +115,7 @@ Bottleneck: Balanced (H2D = Compute = D2H = 200 us)
 
 ### 正确录制流程、显存池复用与静态地址约定
 
-PyTorch 提供 `torch.cuda.CUDAGraph` 以及 `torch.cuda.graph`、`torch.cuda.make_graphed_callables` 两个封装（API 标注为 beta）[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。捕获前必须先在**旁路流**上跑几步 eager 热身（初始化 cuBLAS/cuDNN 句柄与缓存分配器），捕获后因为图里写死了所有输入/输出张量的显存指针，新批次必须 `copy_()` 进固定的 `static_x`，重放后再从 `static_y` 读结果[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。在推理服务中若需要为不同 batch size（例如 1、2、4、8、16）各录一张图，建议把同一个 `pool = torch.cuda.graph_pool_handle()` 传给所有 `torch.cuda.graph(g, pool=pool)`，让这些互斥执行的图共享中间激活显存池，避免显存按图数量线性膨胀。
+PyTorch 提供 `torch.cuda.CUDAGraph` 以及 `torch.cuda.graph`、`torch.cuda.make_graphed_callables` 两个封装（API 标注为 beta）[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。捕获前必须先在**旁路流**上跑几步 eager 热身（初始化 cuBLAS/cuDNN 句柄与缓存分配器），捕获后因为图里写死了所有输入和输出张量的显存指针，新批次必须 `copy_()` 进固定的 `static_x`，重放后再从 `static_y` 读结果[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。在推理服务中若需要为不同 batch size（例如 1、2、4、8、16）各录一张图，建议把同一个 `pool = torch.cuda.graph_pool_handle()` 传给所有 `torch.cuda.graph(g, pool=pool)`，让这些互斥执行的图共享中间激活显存池，避免显存按图数量线性膨胀。
 
 ```python
 static_x = torch.randn(N, D, device="cuda")
@@ -174,11 +174,11 @@ PyTorch 2 论文（ASPLOS 2024）确立了三层分工[[5]](https://pytorch.org/
 
 由于 Python 本身是动态语言，Dynamo / AOTAutograd / Inductor 三层都会在编译产物上挂载一组前置条件——**guard**[[5]](https://pytorch.org/assets/pytorch2-2.pdf)。后续每次调用先花微秒级时间校验 guard，命中则直接跑编译产物，不命中则重新抓图编译。在 NVIDIA A100 上横跨 180 多个真实模型的评测中，TorchInductor 相对 eager 取得**推理 2.27×、训练 1.41×** 的几何平均加速[[5]](https://pytorch.org/assets/pytorch2-2.pdf)。
 
-### 四种编译模式怎么选
+### 四种编译模式的适用场景
 
 `torch.compile(model, mode=...)` 提供四档预设[[9]](https://docs.pytorch.org/docs/main/generated/torch.compile.html)：
 - **`default`**：平衡编译耗时与运行性能，不额外叠加 CUDA Graphs，最适合大 batch 训练；
-- **`reduce-overhead`**：在 Inductor 融合之上自动套用 CUDA Graphs 压低 Python 发射开销，专为小 batch 推理/强扩展微核设计，代价是缓存工作区导致显存占用上升；
+- **`reduce-overhead`**：在 Inductor 融合之上自动套用 CUDA Graphs 压低 Python 发射开销，专为小 batch 推理和强扩展微核设计，代价是缓存工作区导致显存占用上升；
 - **`max-autotune`**：花费更长首次编译时间，额外搜索更优的 GEMM/Triton 模板配置并启用 CUDA Graphs；
 - **`max-autotune-no-cudagraphs`**：保留自动调优搜索，但不开 CUDA Graphs，兼顾显存预算或规避动态特性冲突。
 
@@ -198,7 +198,7 @@ PyTorch 2 论文（ASPLOS 2024）确立了三层分工[[5]](https://pytorch.org/
 
 ### guard 失败与静默退回 eager
 
-张量 guard 会校验对象类型、`dtype`、`device`、`requires_grad`、维数、每一维的 size 与 stride，以及函数捕获的外部 Python 全局/闭包变量[[8]](https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamo_overview.html)。如果输入序列长度、batch size 或某个传入的 Python 标量超参每步都在变，guard 就会步步失败、反复触发重编译。
+张量 guard 会校验对象类型、`dtype`、`device`、`requires_grad`、维数、每一维的 size 与 stride，以及函数捕获的外部 Python 全局或闭包变量[[8]](https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamo_overview.html)。如果输入序列长度、batch size 或某个传入的 Python 标量超参每步都在变，guard 就会步步失败、反复触发重编译。
 
 默认参数 `dynamic=None` 会在检测到首次形状变化后尝试生成更通用的动态形状内核[[9]](https://docs.pytorch.org/docs/main/generated/torch.compile.html)，但若变化过于频繁，达到 `torch._dynamo.config.recompile_limit`（官方示例默认为 8）上限后，Dynamo 会停止编译并**静默退回 eager 执行**（仅在 stderr 输出警告，程序不报错）[[6]](https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_troubleshooting.html)。对于变长序列或动态 batch，工程上最稳妥的办法有三条：一是把输入按常见长度分桶（padding/bucketing），把无限形状收束成几个固定档位；二是对已知变化的维度提前调用 `torch._dynamo.mark_dynamic(x, dim)` 或设 `dynamic=True`，避免先按静态编一遍再重编译；三是把随步变化的标量（如学习率、温度系数）封装成 0 维张量而不是 Python `float` 传入，彻底消除标量特化导致的重编译风暴。
 
@@ -277,13 +277,13 @@ def bench(fn, x, warmup=10, iters=50):
 
 ![测得准的四条规则](assets/15-runtime/fig-09.svg)
 
-## 第 9 章：eager、`torch.compile`、CUDA Graphs 怎么选
+## 第 9 章：eager、`torch.compile` 与 CUDA Graphs 的选型
 
-这几种手段并不互斥——`mode="reduce-overhead"` 本身就是在 Inductor 融合外层再套 CUDA Graphs[[9]](https://docs.pytorch.org/docs/main/generated/torch.compile.html)，手写 CUDA Graph 也可以包住编译后的子模块。落地时切忌一口气把多流、CUDA Graph 和 `torch.compile` 全打开（出了速度异常或数值漂移根本无法归因），而是看着 `nsys` 时间线上最大的那块空白，**一次只加一项、每加一项先核对数值再复测时间**：
+这几种手段并不互斥——`mode="reduce-overhead"` 本身就是在 Inductor 融合外层再套 CUDA Graphs[[9]](https://docs.pytorch.org/docs/main/generated/torch.compile.html)，手写 CUDA Graph 也可以包住编译后的子模块。实际调优时切忌一口气把多流、CUDA Graph 和 `torch.compile` 全打开（出了速度异常或数值漂移根本无法归因），而是看着 `nsys` 时间线上最大的那块空白，**一次只加一项、每加一项先核对数值再复测时间**：
 
 | 时间线上看到的现象 | 优先尝试 | 前提条件 |
 |---|---|---|
-| 每步末尾有明显空白，CPU 轨是同步调用 | 去掉 `.item()` / `.cpu()` 等同步点（第 2 章） | 日志和指标允许隔步或留在 GPU 累加 |
+| 每步末尾有明显空白，CPU 轨是同步调用 | 去掉 `.item()` 与 `.cpu()` 等同步点（第 2 章） | 日志和指标允许隔步或留在 GPU 累加 |
 | H2D/D2H 拷贝与 SM 计算首尾串行 | 独立拷贝流 + `pin_memory=True` + `non_blocking=True`（第 3 章） | 跨流张量配对调用 `wait_stream` 与 `record_stream` |
 | 满屏微核，核间密布细碎空隙 | CUDA Graphs 或 `torch.compile(mode="reduce-overhead")`（第 4、7 章） | 静态形状、无同步、无依赖重放的 CPU 逻辑 |
 | 逐元素小核密集、HBM 读写量高 | `torch.compile(mode="default")`（第 5、7 章） | graph break 少、输入形状稳定或已分桶 |
@@ -314,8 +314,8 @@ def bench(fn, x, warmup=10, iters=50):
 进入 [`../15-runtime/`](../15-runtime/)，以下练习只需 Python 3.9+ 标准库即可直接运行（有 PyTorch + CUDA 的机器还可运行 `check_runtime.py` 与 `gpu_runtime.py` 做真卡复测）：
 
 1. **量化发射气泡、CUDA Graph 摊薄与算子融合的三套时间账**：运行 `python3 sim_launch.py eager --kernels 2000 --kernel-us 1 --launch-us 5`、`python3 sim_launch.py graph --kernels 2000 --kernel-us 1 --launch-us 5` 与 `python3 sim_launch.py compare`，对比统一 101 步下 eager（80.0% 气泡）、CUDA Graph（4.81×）与融合单核（7.11×）的差异。
-2. **核算 `torch.compile` 融合的发射与 HBM 两本账**：运行 `python3 sim_compile.py typical --batch 128 --seq 1024 --d 4096 --ff 14336` 和 `python3 sim_compile.py sweep --seq 1024 --d 4096 --ff 14336`，核对大 batch 下 HBM 访存耗时（6650.8 µs → 2243.6 µs）为何远超发射开销（40 µs → 15 µs）成为 2.96× 加速的决定项。
-3. **验证含填充/排空开销的三段多流流水线**：运行 `python3 sim_streams.py compare`（10 批 × 各 200 µs，6000 µs → 2400 µs，2.50×，SM 利用率 83.3%）和 `python3 sim_streams.py utilization`，观察三段占比变化如何决定整体瓶颈与 SM 利用率。
+2. **核算 `torch.compile` 融合的发射与 HBM 两本账**：运行 `python3 sim_compile.py typical --batch 128 --seq 1024 --d 4096 --ff 14336` 和 `python3 sim_compile.py sweep --seq 1024 --d 4096 --ff 14336`，核对大 batch 下 HBM 访存耗时（从 6650.8 µs 降至 2243.6 µs）为何远超发射开销（从 40 µs 降至 15 µs）成为 2.96× 加速的决定项。
+3. **验证含填充与排空开销的三段多流流水线**：运行 `python3 sim_streams.py compare`（10 批 × 各 200 µs，总耗时从 6000 µs 降至 2400 µs，加速 2.50×，SM 利用率 83.3%）和 `python3 sim_streams.py utilization`，观察三段占比变化如何决定整体瓶颈与 SM 利用率。
 4. **跑通全部单元测试**：执行 `python3 test_runtime.py`，确认 `Test Results: 7/7 passed`（在带 GPU 的节点上可进一步执行 `python3 check_runtime.py` 与 `python3 gpu_runtime.py all` 验证真卡行为）。
 
 ### 自测题

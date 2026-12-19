@@ -169,7 +169,7 @@ Volta 的 SM 分成四个处理块，每块有自己的 warp 调度器[[9]](http
 | Barrier | 在 CTA 栅栏处等同块的其他 warp | `__syncthreads()` 前各 warp 进度不齐 |
 | Wait | 等固定延迟的执行依赖 | 通常很低，只在已高度优化的 kernel 里排前面 |
 
-读法是先看哪一类占大头，再对号入座。Long Scoreboard 占主导，说明在途请求不够或请求太窄，回到第 1 章的 Little 定律算账，考虑加宽加载、加 ILP 或提高驻留数。Short Scoreboard 占主导，问题在共享内存一侧，加 warp 不一定有用。Barrier 占主导，先看栅栏前的分支和每段工作量是否均匀。
+读法是先看哪一类占大头，再对号入座。Long Scoreboard 占主导，说明在途请求不够或请求太窄，回到第 1 章的 Little 定律算账，考虑加宽加载、加 ILP 或提高驻留数。Short Scoreboard 占主导，问题在共享内存一侧，单纯增加 warp 往往无法缓解。Barrier 占主导，先看栅栏前的分支和每段工作量是否均匀。
 
 ![停顿原因决定改法：等全局内存才去加在途请求](assets/01-arch/fig-04.svg)
 
@@ -197,7 +197,7 @@ Volta 的 SM 分成四个处理块，每块有自己的 warp 调度器[[9]](http
 
 容量出处：寄存器和共享内存上限见 compute capability 表[[4]](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)；L1 与共享内存合用 256 KB、L2 50 MB、HBM 80 GB 见 Hopper 架构博客[[3]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)；3.35 TB/s 见 H100 规格页[[2]](https://www.nvidia.com/en-us/data-center/h100/)。
 
-有两点容易忽略。先看寄存器：寄存器文件和共享内存一样大，都是每 SM 256 KB 左右，寄存器才是 SM 上最大的一块可编程存储。再看 L1 和 L2：L1 与共享内存共享同一块物理存储，共享内存配得越多，留给 L1 的就越少；而 L2 虽然有 50 MB，却由全卡 132 个 SM 共同争抢，且命中 L2 仍要等两百多个周期。工作集小于 50 MB 并不代表可以忽略 HBM——需用 `ncu` 的 Memory Workload Analysis 核对 L2 命中率和 DRAM 字节数，靠分块复用减少 HBM 读量，或按 GPU-04 的方法显式配置 L2 驻留窗口。
+有两点容易忽略。先看寄存器：寄存器文件和共享内存一样大，都是每 SM 256 KB 左右，寄存器才是 SM 上最大的一块可编程存储。再看 L1 和 L2：L1 与共享内存共享同一块物理存储，共享内存配得越多，留给 L1 的就越少；而 L2 虽然有 50 MB，却由全卡 132 个 SM 共同争抢，且命中 L2 仍要等两百多个周期。即便工作集小于 50 MB，仍可能频繁回退到 HBM——需用 `ncu` 的 Memory Workload Analysis 核对 L2 命中率和 DRAM 字节数，靠分块复用减少 HBM 读量，或按 GPU-04 的方法显式配置 L2 驻留窗口。
 
 ### 各级之间差多少带宽
 

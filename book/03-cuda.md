@@ -234,9 +234,9 @@ grid-stride 的额外整数循环判断在访存型 kernel 里通常藏在显存
 ### 两条兼容规则
 
 - **cubin 只在同一主版本内向上兼容**。`sm_86` 的 cubin 能在 8.6 和 8.9 上运行，不能在 8.0（次版本更低）或 9.0（跨主版本）上加载[[19]](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html)。H100 与 H200 同属 9.0，共用 `sm_90`；A100 是 8.0，需单独一份 `sm_80`[[20]](https://developer.nvidia.com/cuda-gpus)。
-- **PTX 可向任何更高计算能力 JIT 编译**。只要 fatbin 里保留一份 `compute_80` 的 PTX，驱动就能在运行时将其 JIT 编译给 `sm_120` 等新卡，这是老程序在新卡上能跑的唯一兜底[[19]](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html)。
+- **PTX 可向任何更高计算能力 JIT 编译**。只要 fatbin 里保留一份 `compute_80` 的 PTX，驱动就能在运行时将其 JIT 编译给 `sm_120` 等新卡，这是老程序在新卡上仍能运行的唯一后备路径[[19]](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html)。
 
-从 Hopper（CC 9.0）起，新增带 `a` 后缀的架构专属目标（如 `sm_90a`、`sm_100a`），用于开启不保证跨代兼容的专用特性（例如 GPU-06 的 `wgmma`）；它编出的 cubin **只能运行在编译时指定的确切计算能力上**[[10]](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)。`-arch=sm_90a` 会展开为 `sm_90a,compute_90,compute_90a`[[17]](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html)，若只编这一个目标就部署到 Blackwell 卡上，没有原生 cubin 可用，只能退回对兜底 PTX 做 JIT，首次启动明显变慢。多代卡混部时应按目标逐一列出 `-gencode` 并保留一份最低目标的 PTX，上线前用 `cuobjdump --list-elf` 检查 fatbin 内实际装了哪些 cubin。
+从 Hopper（CC 9.0）起，新增带 `a` 后缀的架构专属目标（如 `sm_90a`、`sm_100a`），用于开启不保证跨代兼容的专用特性（例如 GPU-06 的 `wgmma`）；它编出的 cubin **只能运行在编译时指定的确切计算能力上**[[10]](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)。`-arch=sm_90a` 会展开为 `sm_90a,compute_90,compute_90a`[[17]](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html)，若只编这一个目标就部署到 Blackwell 卡上，没有原生 cubin 可用，只能退回对后备 PTX 做 JIT，首次启动明显变慢。多代卡混部时应按目标逐一列出 `-gencode` 并保留一份最低目标的 PTX，上线前用 `cuobjdump --list-elf` 检查 fatbin 内实际装了哪些 cubin。
 
 ### JIT 的代价与 lazy loading
 
@@ -291,7 +291,7 @@ cudaEventElapsedTime(&ms, start, end);  // milliseconds, ~0.5 us resolution
 
 - **`cudaDeviceSynchronize()`**：主机阻塞至全卡清空，最重，只用于收尾或基准边界。
 - **`cudaStreamSynchronize(stream)`**：主机只等指定 stream 清空，不挡其他 stream[[1]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html)[[6]](https://developer.nvidia.com/blog/how-overlap-data-transfers-cuda-cc/)；非阻塞查询用 `cudaStreamQuery` / `cudaEventQuery`。
-- **`cudaStreamWaitEvent(stream, event)`**：主机完全不等，仅让目标 stream 之后的命令在设备侧等到 `event` 完成后再启动[[1]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html)。典型写法是 `cudaEventRecord(copy_done, s_copy); cudaStreamWaitEvent(s_compute, copy_done);`，让数据依赖留在 GPU 侧闭环，且 `s_copy` 排在 `copy_done` 之后的新拷贝不会挡住 `s_compute`。反之，两个 stream 共享全局内存却不加 event 依赖，读侧可能读到旧值。
+- **`cudaStreamWaitEvent(stream, event)`**：主机完全不等，仅让目标 stream 之后的命令在设备侧等到 `event` 完成后再启动[[1]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html)。典型写法是 `cudaEventRecord(copy_done, s_copy); cudaStreamWaitEvent(s_compute, copy_done);`，让数据依赖完全在 GPU 侧完成同步，且 `s_copy` 排在 `copy_done` 之后的新拷贝不会挡住 `s_compute`。反之，两个 stream 共享全局内存却不加 event 依赖，读侧可能读到旧值。
 
 ## 第 7 章：拷贝与计算重叠
 
@@ -408,7 +408,7 @@ Graph 建图 400 us，每 kernel 省 0.4 us（每步省 8.0 us），50 步回本
 | 每步只同步一次 | 3.8 µs | 76 µs | 23.7% |
 | 每步执行一次 CUDA Graph | 3.4 µs | 68 µs | 14.7% |
 
-最大的一步收益来自**删掉多余同步**（9.6 µs → 3.8 µs，主机得以在前一个 kernel 执行时预提交下一个，把 6.7 µs 提交延迟压到 0.9 µs）；CUDA Graph 再把逐个提交的开销压掉 0.4 µs（3.8 µs → 3.4 µs）[[8]](https://developer.nvidia.com/blog/cuda-graphs/)。同样的 0.9 µs 开销放在 1 ms 大 kernel 上不到千分之一，所以 Graph 只对「短而多」的 kernel 链（小 batch decode、细碎逐元素算子、逐参数优化器更新）价值显著。
+最大的一步收益来自**删掉多余同步**（从 9.6 µs 降至 3.8 µs，主机得以在前一个 kernel 执行时预提交下一个，把 6.7 µs 提交延迟压到 0.9 µs）；CUDA Graph 再把逐个提交的开销压掉 0.4 µs（从 3.8 µs 降至 3.4 µs）[[8]](https://developer.nvidia.com/blog/cuda-graphs/)。同样的 0.9 µs 开销放在 1 ms 大 kernel 上不到千分之一，所以 Graph 只对「短而多」的 kernel 链（小 batch decode、细碎逐元素算子、逐参数优化器更新）价值显著。
 
 ### CUDA Graph 的机制与适用边界
 
@@ -430,7 +430,7 @@ CUDA 运行时按主机线程维护错误状态，`cudaGetLastError()` 读取并
 
 因此工程上必须分两处检查：
 
-- **launch 后立刻查一次** `CHECK_CUDA(cudaGetLastError())`：不阻塞，抓非法 grid/block 配置及遗留异步错（查到 `cudaSuccess` 只说明提交配置合法，不代表 kernel 已执行完成）。
+- **launch 后立刻查一次** `CHECK_CUDA(cudaGetLastError())`：不阻塞，抓非法 grid/block 配置及遗留异步错（查到 `cudaSuccess` 只说明提交配置合法，kernel 此时可能仍在设备上运行）。
 - **每个同步 API 查返回值**（`cudaDeviceSynchronize`、`cudaStreamSynchronize`、`cudaMemcpy`）：抓 kernel 执行期异常。
 
 排错阶段可临时在每个 kernel 后加同步，或在 PyTorch 中设 `CUDA_LAUNCH_BLOCKING=1` 让报错精确落在出错行[[28]](https://docs.pytorch.org/docs/2.15/notes/cuda.html)，性能基准测试前务必撤掉。
@@ -446,7 +446,7 @@ CUDA 运行时按主机线程维护错误状态，`cudaGetLastError()` 读取并
 
 编译时加 `-lineinfo`（不影响优化级别）即可在报错里输出源码行号，如 `nvcc -Xcompiler -rdynamic -lineinfo -o out in.cu`[[29]](https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html)。插桩会显著拖慢运行，用小规模输入复现即可。
 
-`nsys` 负责时间线分析：`nsys profile ./app` 生成 `.nsys-rep` 报告，配合 `--capture-range=cudaProfilerApi` 与 `cudaProfilerStart` / `cudaProfilerStop` 跳过预热只抓稳态窗口[[30]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)，逐项核对同步空隙、拷贝重叠与发射缝隙。
+`nsys` 负责时间线分析：`nsys profile ./app` 生成 `.nsys-rep` 报告，配合 `--capture-range=cudaProfilerApi` 与 `cudaProfilerStart`、`cudaProfilerStop` 跳过预热只抓稳态窗口[[30]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)，逐项核对同步空隙、拷贝重叠与发射缝隙。
 
 ## 第 10 章：PyTorch 中的 CUDA 概念
 

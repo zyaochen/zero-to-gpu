@@ -51,7 +51,7 @@ $$
 - **Tensor Core Active / DRAM Active**：矩阵计算单元和 HBM 带宽分别是否喂饱。
 - **MFU / HFU 与 tokens/s**：端到端有效产出。
 
-### 1.2 Roofline 为什么有两条线
+### 1.2 Roofline 的两条边界线
 
 任何计算都需要运算和搬运两个动作。对于算术强度为 $`I = F / B`$ 的计算，理论时间下限为：
 
@@ -87,7 +87,7 @@ Roofline 平面之外还有第三类等待——**固定开销**（kernel launch
 
 ReLU、GELU、LayerNorm、Dropout 计算极轻，几乎全在搬数据。一个 64M 元素的 BF16 ReLU 做 64M 次比较，搬运 256 MiB（每元素读 2 字节、写 2 字节），算术强度约 0.25 FLOP/B。对比 H100 295 FLOP/B 的拐点[[3]](https://docs.nvidia.com/deeplearning/performance/dl-performance-gpu-background/index.html)，它连拐点的千分之一都不到，完全受 HBM 带宽制约。LayerNorm 对 $`8192 \times 8192`$ 矩阵按行算均值和方差，每元素同样只做屈指可数的几次运算，强度在 1 FLOP/B 量级，仍不到拐点的 1%。
 
-按九成有效带宽 3.02 TB/s 估算[[3]](https://docs.nvidia.com/deeplearning/performance/dl-performance-gpu-background/index.html)，256 MiB 的理论搬运下限约 85 µs，算力利用率连峰值的 0.1% 都不到。单个逐元素算子本身没有太多可抠之处，真正的优化空间在**融合**：LayerNorm → 线性层 → GELU 串联时，分开跑会让中间张量反复落地 HBM，总流量翻数倍；融合成一个 kernel 后中间结果留在寄存器或共享内存，直接省掉显存往返（前提是不触发寄存器溢出）。
+按九成有效带宽 3.02 TB/s 估算[[3]](https://docs.nvidia.com/deeplearning/performance/dl-performance-gpu-background/index.html)，256 MiB 的理论搬运下限约 85 µs，算力利用率连峰值的 0.1% 都不到。单个逐元素算子本身没有太多可抠之处，真正的优化空间在**融合**：LayerNorm、线性层与 GELU 串联时，分开跑会让中间张量反复写回 HBM，总流量翻数倍；融合成一个 kernel 后中间结果留在寄存器或共享内存，直接省掉显存往返（前提是不触发寄存器溢出）。
 
 ### 2.2 矩阵乘：从左边到右边的跨越
 
@@ -119,7 +119,7 @@ H100 SXM GEMM M=4096 N=4096 K=4096，每元素 2 字节
 
 ### 2.3 分块强度与片上数据复用
 
-全局强度高不代表不受片上带宽制约。一个 SM 的共享内存只有几百 KB，放不下 4096 方阵，必须分块计算。上一段 `sim_roofline.py gemm` 的输出给出了不同 tile 的片上强度：$`64 \times 64`$ 分块的片上强度仅 32.0 FLOP/B，$`128 \times 128`$ 是 64.0，$`256 \times 256`$ 升到 128.0 FLOP/B。分块越大，片上复用次数越多，但共享内存与寄存器消耗同步上涨。Boehm[[12]](https://siboehm.com/articles/22/CUDA-MMM) 完整记录了多层分块一步步追近 cuBLAS 的过程（GPU-05 详述）。
+全局强度高时，kernel 仍可能受片上带宽制约。一个 SM 的共享内存只有几百 KB，放不下 4096 方阵，必须分块计算。上一段 `sim_roofline.py gemm` 的输出给出了不同 tile 的片上强度：$`64 \times 64`$ 分块的片上强度仅 32.0 FLOP/B，$`128 \times 128`$ 是 64.0，$`256 \times 256`$ 升到 128.0 FLOP/B。分块越大，片上复用次数越多，但共享内存与寄存器消耗同步上涨。Boehm[[12]](https://siboehm.com/articles/22/CUDA-MMM) 完整记录了多层分块一步步追近 cuBLAS 的过程（GPU-05 详述）。
 
 多层 Roofline 的价值就在于把「HBM 瓶颈」和「L2 / 共享内存瓶颈」分开看：全局强度够高但片上强度低，说明瓶颈在片上缓存往返，要加大分块提高复用；全局强度低，则要靠融合或降精度减少 HBM 往返。
 
@@ -131,7 +131,7 @@ H100 SXM GEMM M=4096 N=4096 K=4096，每元素 2 字节
 
 ## 第 3 章 实测的两根线：从理论到真卡
 
-Roofline 的算力线和带宽线上写的是理论值，真实 GPU 打不到。H100 SXM 厂商标称 BF16 稠密峰值 989 TFLOPS，但最好矩阵乘实测 853 TFLOPS（86%），持续满载 786 TFLOPS（79%）；B200 则是 77% 和 64%。差额来自芯片内部通路带宽、调度与功耗墙限制，并非硬件故障。因此必须把纸面拐点换成实测拐点。
+Roofline 的算力线和带宽线上写的是理论值，真实 GPU 打不到。H100 SXM 厂商标称 BF16 稠密峰值 989 TFLOPS，但最好矩阵乘实测 853 TFLOPS（86%），持续满载 786 TFLOPS（79%）；B200 则是 77% 和 64%。差额来自芯片内部通路带宽、调度与功耗墙限制，属于芯片运行时的正常折损。因此必须把纸面拐点换成实测拐点。
 
 ### 3.1 峰值打不满：MAMF 与 MSMF
 
@@ -207,7 +207,7 @@ H100 SXM，4 个逐元素算子，64M 个 BF16 元素
 
 ![三类瓶颈的治疗路径相反：先用 batch 翻倍判类，再动手](assets/02-ledger/fig-04.svg)
 
-## 第 5 章：融合为什么有效
+## 第 5 章：算子融合的收益来源
 
 ### 5.1 中间结果不落显存
 
@@ -260,15 +260,15 @@ H100 SXM，每个 kernel 固定开销 5 us；BF16 逐元素 a + b 的有效时�
 
 除了以 HBM 为参照的全局 Roofline，还可以分别针对 L2 和共享内存绘制分层 Roofline[[10]](https://arxiv.org/abs/2009.05257)。第 2 章算过，4096 方阵的全局强度是 1365 FLOP/B，但 $`64 \times 64`$ 分块的片上强度只有 32 FLOP/B，差了四十多倍。只看全局 Roofline 会误判为纯算力受限，实际瓶颈却可能卡在 L2 往返上。用 `ncu` 的分层 Achieved Bandwidth（HBM、L2、共享内存）反推各层强度时，注意 L2 字节数统计的是所有经过 L2 的流量（包含从 HBM 穿透上来的部分）。
 
-### 6.3 profile 时的数字为什么不一样
+### 6.3 profile 采样带来的数值偏差
 
-在 `ncu` / `nsys` 监控下跑出的耗时常比裸跑慢 10%～40%，因为硬件性能计数器采集中断和多次重放会打断流水线并驱逐缓存，因此 profiler 测出的耗时应视为上界、吞吐视为下界[[20]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。
+在 `ncu` 或 `nsys` 监控下跑出的耗时常比裸跑慢 10%～40%，因为硬件性能计数器采集中断和多次重放会打断流水线并驱逐缓存，因此 profiler 测出的耗时应视为上界、吞吐视为下界[[20]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。
 
 另一个常见差额来自字节计数口径：`ncu` 的 `dram__bytes_read.sum` 记的是硬件实际搬运的字节，包含 32 字节 sector 对齐浪费[[21]](https://developer.nvidia.com/blog/unlock-gpu-performance-global-memory-access-in-cuda/) 与硬件预取，必然大于等于按元素大小算出的理论下限。
 
 ### 6.4 把 `ncu` 的字节读回账本
 
-以单 token decode 线性层（$`d = 4096, f = 14336`$）为例，理论最小搬运约 117 MB（权重 112 MiB + 输入 8 KiB + 输出 28 KiB）。若 `ncu` 报出的 DRAM 读字节只比 117 MB 多出几个百分点，属于对齐和预取的硬件固有成本；若多出数倍，通常说明全局访存未合并或中间结果溢出，这才是真正可消的等待[[19]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)[[21]](https://developer.nvidia.com/blog/unlock-gpu-performance-global-memory-access-in-cuda/)。完整的 `ncu` / `nsys` 采集与对账流程在 [GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md) 展开。
+以单 token decode 线性层（$`d = 4096, f = 14336`$）为例，理论最小搬运约 117 MB（权重 112 MiB + 输入 8 KiB + 输出 28 KiB）。若 `ncu` 报出的 DRAM 读字节只比 117 MB 多出几个百分点，属于对齐和预取的硬件固有成本；若多出数倍，通常说明全局访存未合并或中间结果溢出，这才是真正可消的等待[[19]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)[[21]](https://developer.nvidia.com/blog/unlock-gpu-performance-global-memory-access-in-cuda/)。完整的 `ncu` 与 `nsys` 采集与对账流程在 [GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md) 展开。
 
 ## 第 7 章 LLM 推理的账：prefill 与 decode
 
@@ -313,7 +313,7 @@ $$
 
 ### 7.3 decode 注意力与 KV cache
 
-decode 每步只来一个 $`1 \times d`$ 的 query 向量，却要把上下文里全部历史 KV cache 读一遍。设上下文长度 $`L_{\text{ctx}} = 32768`$、$`d = 128`$、FP8 存储（1 字节/元素），单个 KV 头占 $`32768 \times 128 \times 2 \times 1\;\text{B} = 8\;\text{MiB}`$；每层 8 个 KV 头共 64 MiB，32 层整模型共 2 GiB。单头下每个历史 token 做 $`4d`$ 次浮点运算、搬 $`2d`$ 字节（FP8），强度恒为 2 FLOP/B（BF16 下为 1 FLOP/B，GQA 32Q:8KV 共享时翻 4 倍至 4 FLOP/B），**与上下文长度无关**——上下文翻倍，KV 搬运和耗时同步翻倍[[23]](https://arxiv.org/abs/2309.06180)。
+decode 每步只来一个 $`1 \times d`$ 的 query 向量，却要把上下文里全部历史 KV cache 读一遍。设上下文长度 $`L_{\text{ctx}} = 32768`$、$`d = 128`$、FP8 存储（每元素 1 字节），单个 KV 头占 $`32768 \times 128 \times 2 \times 1\;\text{B} = 8\;\text{MiB}`$；每层 8 个 KV 头共 64 MiB，32 层整模型共 2 GiB。单头下每个历史 token 做 $`4d`$ 次浮点运算、搬 $`2d`$ 字节（FP8），强度恒为 2 FLOP/B（BF16 下为 1 FLOP/B，GQA 32Q:8KV 共享时翻 4 倍至 4 FLOP/B），**与上下文长度无关**——上下文翻倍，KV 搬运和耗时同步翻倍[[23]](https://arxiv.org/abs/2309.06180)。
 
 ![Decode 注意力强度恒定：上下文翻倍，KV 搬运与耗时同翻倍](assets/02-ledger/fig-07.svg)
 
@@ -377,7 +377,7 @@ NVIDIA 官网给的是 8 卡整板的规格，而且 Tensor Core 数字大多是
 
 带宽这一侧，DGX B200 8 卡共 64 TB/s HBM3e，每卡 8 TB/s[[15]](https://www.nvidia.com/en-us/data-center/dgx-b200/)；GB300 NVL72 72 颗芯片合计最高 576 TB/s，每卡同样是 8 TB/s，用的仍是 HBM3e[[31]](https://www.nvidia.com/en-us/data-center/gb300-nvl72/)。B300 相对 B200 加了显存容量和 FP4 算力，没有加显存带宽；HBM4 要到 Vera Rubin 才出现，见 [GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)。
 
-| 单卡（稠密口径） | 显存带宽 | BF16 峰值 / 拐点 | FP8 峰值 / 拐点 | FP4 峰值 / 拐点 |
+| 单卡（稠密口径） | 显存带宽 | BF16 峰值与拐点 | FP8 峰值与拐点 | FP4 峰值与拐点 |
 |---|---|---|---|---|
 | H100 SXM | 3.35 TB/s | 989 TFLOPS / 295 | 1,979 TFLOPS / 591 | 无原生 FP4 |
 | H200 SXM | 4.8 TB/s | 989 TFLOPS / 206 | 1,979 TFLOPS / 412 | 无原生 FP4 |
@@ -390,7 +390,7 @@ NVIDIA 官网给的是 8 卡整板的规格，而且 Tensor Core 数字大多是
 
 ### 10.2 精度一换，算术强度也跟着换
 
-权重从 BF16 换到 FP8，字节数减半、算术强度翻倍；FP8 拐点也恰好是 BF16 的 2 倍，两边一起翻倍，瓶颈分类不变——FP8 省下的是绝对时间，并非把访存瓶颈变成了算力瓶颈。
+权重从 BF16 换到 FP8，字节数减半、算术强度翻倍；FP8 拐点也恰好是 BF16 的 2 倍，两边一起翻倍，瓶颈分类不变——FP8 省下的是绝对时间，原本受访存制约的算子在 FP8 下依然受访存制约。
 
 NVFP4 每 16 个值共用一个 FP8 缩放因子，折合每个值 4.5 bit（0.5625 字节）[[32]](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/)。对批大小为 $`B`$ 的 decode 权重矩阵乘，每个权重参与 $`2B`$ 次浮点运算：
 

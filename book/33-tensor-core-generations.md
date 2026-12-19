@@ -88,7 +88,7 @@ PTX 文档列出，FP16 的 mma 形状 m16n8k8 要求 sm_75 或更高[[5]](https
 
 对 kernel 作者来说，这意味着为 Volta 写的 m8n8k4 主循环要改。PTX 文档写明 m8n8k4 针对 sm_70 优化，在其他架构上性能可能大幅下降[[5]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)。所以从 Volta 搬到 Turing，主循环里的 mma 形状、fragment 的装载方式要一起换。这是第一次“同一个算子，换一代卡要换一套指令”。
 
-### 脊点为什么反而更高
+### T4 脊点反而高于 V100 的原因
 
 T4 的 FP16 脊点约 65 ÷ 0.32 ≈ 203 FLOP/B，比 V100 的 139 还高，尽管 T4 的峰值只有 V100 的一半左右。原因是 T4 的显存带宽只有 320 GB/s 左右[[6]](https://www.nvidia.com/en-us/data-center/tesla-t4/)。脊点是峰值除以带宽，两者一起决定；只看乘加速率会误判 kernel 落在哪一侧。在 T4 上做推理，小批量的矩阵乘大多落在带宽一侧，INT8 量化省下的字节比省下的乘加更有用。
 
