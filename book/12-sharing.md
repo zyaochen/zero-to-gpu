@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-11（[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md)）处理了主机和 GPU 之间的数据搬运。本篇处理 $`W_{\text{idle}}`$ 里最常见的一类：任务太小，单独占卡时 SM 在空等。卡内的共享解决之后，下一个问题是同一台机器上的多张卡怎样高速互连，交给 GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **多个进程直接共卡只是轮流用**。不同 CUDA 上下文的工作不能同时在计算引擎上执行，所以小进程直接共卡依然吃不满（第 1 章）[[1]](https://docs.nvidia.com/deploy/mps/architecture.html)。
 - **MIG 是硬件切片**。显存 slice 约 1/8、SM slice 约 1/7，一张卡最多七个 GPU 实例，从 crossbar 端口到显存控制器都独占（第 2 章）[[2]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/concepts.html)[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。
@@ -22,11 +22,11 @@
 
 **与系列其他文档的分工**：GPU-09（[GPU-09｜系统｜驱动、CUDA 兼容与 Xid](./09-driver.md)）讲驱动、容器里的版本栈和 Xid，MIG 实例里的 Xid 照那里的流程处理。GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）讲进程内的显存分配，本篇讲进程之间怎样分一张卡。GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）讲单机验收。GPU-19（[GPU-19｜集群｜Kubernetes 上的 GPU：设备插件与拓扑感知调度](./19-k8s.md)）讲 Kubernetes 的设备插件和拓扑感知调度。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲推理系统，多模型共卡的取舍会再出现。
 
-## 第 1 章 · 一张卡在等什么：吃不满整卡的任务
+## 第 1 章 一张卡在等什么：吃不满整卡的任务
 
 GPU-11 讲的是数据在主机和 GPU 之间怎么搬。本篇换一个问题：一张卡上只有一个小任务时，大部分 SM 在空等，这部分时间记在时间账的 $`W_{\text{idle}}`$ 上。小模型推理、交互式开发、强扩展下每个进程分到的工作变少，都会出现这种情况。本章先看清为什么多个进程直接共用一张卡也填不满它，再给出三种共享办法的位置。
 
-### 多个进程直接共卡，为什么还是填不满
+### 多进程直接共卡仍难填满计算资源
 
 每个 CUDA 程序都有自己的上下文。同一个上下文里，不同 stream 的工作可以由 Hyper-Q 的并发调度器同时调度；不同上下文的工作则交给时间片调度器，不能同时在计算引擎上执行[[1]](https://docs.nvidia.com/deploy/mps/architecture.html)。所以两个进程直接共用一张卡，得到的是轮流用整张卡，而不是各用一半。如果单个上下文提交的工作本来就不够占满它分到的资源，GPU 的计算资源就会欠用[[1]](https://docs.nvidia.com/deploy/mps/architecture.html)。
 
@@ -42,7 +42,7 @@ MPS 文档描述的典型对象正是这种程序：每个进程产生的工作�
 
 ![三种共享一张卡的办法：时间片、MPS、MIG](assets/12-sharing/fig-02.svg)
 
-## 第 2 章 · MIG 的硬件切片：显存按八分之一，SM 按七分之一
+## 第 2 章 MIG 的硬件切片：显存按八分之一，SM 按七分之一
 
 MIG 的隔离来自硬件分区，而不是软件限额。本章讲 MIG 切的是什么、切出来的实例由哪几部分组成，以及它给出了哪些隔离保证。
 
@@ -57,13 +57,13 @@ MIG 用两种最小硬件单位描述一张卡：
 
 ### 隔离到什么程度
 
-MIG 下每个 GI 的处理器在整个存储系统里走独立的物理路径：片上 crossbar 端口、L2 缓存 bank、显存控制器和 DRAM 地址总线都唯一分配给单个实例[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。即使相邻实例打满自己的缓存或显存带宽，当前实例的 L2 分配、DRAM 带宽和尾延迟依然可预期；对多租户场景而言，一个租户的负载不会干扰另一个租户的调度与执行[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。
+MIG 下每个 GI 的处理器在整个存储系统里走独立的物理路径：片上 crossbar 端口、L2 缓存 bank、显存控制器和 DRAM 地址总线都唯一分配给单个实例[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。即使相邻实例用满自己的缓存或显存带宽，当前实例的 L2 分配、DRAM 带宽和尾延迟依然可预期；对多租户场景而言，一个租户的负载不会干扰另一个租户的调度与执行[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。
 
 需要注意 CI 与 GI 的隔离边界不同：同一 GI 里的多个 CI 只分 SM，共享该 GI 的显存容量、显存带宽和引擎[[2]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/concepts.html)。把两个互不信任的租户塞进同一个 GI 的两个 CI，其中一个依然能把另一个的显存容量或带宽挤满——跨租户隔离必须切到 GI 一级，CI 只用于同一租户内部的二次切分。
 
 ![MIG 的两级：GPU 实例拿显存和 SM，计算实例只分 SM](assets/12-sharing/fig-03.svg)
 
-## 第 3 章 · Profile 与放置：能切成什么样，由放置表决定
+## 第 3 章 Profile 与放置：能切成什么样，由放置表决定
 
 GI 不能按任意 slice 数创建，只能从驱动提供的 GPU 实例 profile 里选；同一张卡上可以混用多种 profile，只要剩余的 slice 和合法起始位置满足要求[[2]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/concepts.html)。本章读 H100 的 profile 表，再看放置规则怎样造成碎片。
 
@@ -114,7 +114,7 @@ python3 ../12-sharing/sim_mig_plan.py order --demand 3g.40gb 4g.40gb
 
 ![放置决定能建什么：两个 1g 放错位置，3g 就建不出来](assets/12-sharing/fig-04.svg)
 
-## 第 4 章 · 打开 MIG、建实例，以及 CUDA 看到什么
+## 第 4 章：打开 MIG、建实例，以及 CUDA 看到什么
 
 规划好布局之后，要在节点上打开 MIG、建出实例，再让程序和容器用上它们。这一步的坑大多不在原理，而在代际差异和运维细节：开 MIG 要不要重置、重启后还在不在、一个进程能枚举几个 MIG 设备。
 
@@ -153,7 +153,7 @@ CUDA 把一个 CI 连同它所属的 GI 暴露为一个逻辑设备。枚举规�
 
 ![MIG 上线流程：Hopper 起重启后要重建](assets/12-sharing/fig-05.svg)
 
-## 第 5 章 · MPS：让多个进程的 kernel 同时跑
+## 第 5 章 MPS：让多个进程的 kernel 同时跑
 
 第 1 章指出，不同上下文的工作只能分时执行。MPS 绕开这一点：多个进程作为客户端共用一个 server 持有的调度资源，让它们的 kernel 同时占用 SM，把 $`W_{\text{idle}}`$ 压下去。代价是隔离显著弱于 MIG。本章讲 MPS 的结构、客户端上限与故障传播边界。
 
@@ -195,7 +195,7 @@ echo quit | nvidia-cuda-mps-control
 
 ![MPS：客户端并发提交，致命错误一起承担](assets/12-sharing/fig-06.svg)
 
-## 第 6 章 · MPS 的资源划分：按比例、按 SM、按显存
+## 第 6 章 MPS 的资源划分：按比例、按 SM、按显存
 
 MPS 默认不设任何配额，一个大客户端随时可以把全卡 SM 和显存吃满。本章讲三种限制手段：活跃线程比例软上限、静态 SM 硬分区，以及显存上限。
 
@@ -243,7 +243,7 @@ SM 划清了，显存仍是共用池。用 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` �
 
 ![MPS 静态 SM 分区按 chunk 切：H100 SXM5 是 16 个 chunk 余 4 个 SM](assets/12-sharing/fig-07.svg)
 
-## 第 7 章 · 容器与 Kubernetes：可见设备不等于隔离
+## 第 7 章 容器与 Kubernetes：可见设备不等于隔离
 
 生产环境里，共享一张卡几乎都经由容器和 Kubernetes 完成，很少在宿主机手敲命令。本章讲容器怎样选卡、MIG 设备怎样进容器，以及 Kubernetes 时间片共享的真实边界。
 
@@ -257,14 +257,14 @@ Docker 通过 `--gpus`（Docker 19.03 起）或环境变量 `NVIDIA_VISIBLE_DEVI
 
 MIG 于 2020 年加入 Kubernetes 支持[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)。对不支持 MIG 的卡型或不想切卡的集群，GPU Operator 提供时间片共享：管理员给一张 GPU 配置若干副本（官方示例 `replicas: 4`），设备插件便把它上报为 4 份可调度资源[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)。
 
-时间片共享最危险的误用，是把 `replicas: 4` 理解成“四个 pod 各得四分之一张卡”。GPU Operator 文档写得非常明确：**时间片副本之间既没有显存隔离，也没有故障隔离**，GPU 只是把时间平均轮转给所有 pod 里的 GPU 进程[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)——任一 pod 吃光显存或触发 Xid，同卡其余 pod 会一起 OOM 或挂掉。落地时间片时务必打开两项防护配置[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)：
+时间片共享最危险的误用，是把 `replicas: 4` 理解成“四个 pod 各得四分之一张卡”。GPU Operator 文档写得非常明确：**时间片副本之间既没有显存隔离，也没有故障隔离**，GPU 只是把时间平均轮转给所有 pod 里的 GPU 进程[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)——任一 pod 吃光显存或触发 Xid，同卡其余 pod 会一起 OOM 或挂掉。部署时间片共享时务必打开两项防护配置[[9]](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)：
 
 - **`renameByDefault: true`**：将共享资源上报为 `nvidia.com/gpu.shared`，强制 pod 显式声明，避免生产作业被误调度到共享节点；
 - **`failRequestsGreaterThanOne: true`**：拒绝单 pod 申请多个副本，防止使用者误以为申请 2 份副本就能拿到双倍算力。
 
 ![容器和 Kubernetes：看得到不等于隔离](assets/12-sharing/fig-08.svg)
 
-## 第 8 章 · 选型：先定隔离要求，再定利用率
+## 第 8 章 选型：先定隔离要求，再定利用率
 
 前七章分别拆解了 MIG、MPS 和时间片。本章把它们放到同一张对照表里，并用 Roofline 模型看清 MPS 什么时候真能提速、什么时候会被共享 HBM 带宽卡死。
 
@@ -325,13 +325,13 @@ MPS 相对时间片加速比           : 1.00x（整卡算力占比 6.8%）
 
 ![选型顺序：先隔离，再规格，再并发，最后才是能共享就行](assets/12-sharing/fig-09.svg)
 
-## 第 9 章 · 上线前核对清单、代码练习与自测
+## 第 9 章：上线前核对清单、代码练习与自测
 
 ### 核对清单
 
 | 检查项 | 怎样查 | 通过的标志 |
 |---|---|---|
-| 空闲来源已判定 | 单任务独占时的 SM/HBM 占用；多进程直接共卡时是否只是分时（第 1 章） | 确认瓶颈是单进程吃不满或上下文分时，而非已打满 HBM |
+| 空闲来源已判定 | 单任务独占时的 SM/HBM 占用；多进程直接共卡时是否只是分时（第 1 章） | 确认瓶颈是单进程吃不满或上下文分时，而非 HBM 带宽已经用满 |
 | MIG 布局用本型号 profile | 对照本型号 profile 表；`nvidia-smi mig -lgipp`（第 3 章） | profile 名与机型一致，大且位置受限者先建、布局一次建成 |
 | MIG 开机可自动重建 | 重启节点后 `nvidia-smi -L` 核对（第 4 章） | Hopper 节点重启后 MIG 模式、实例与 UUID 自动恢复 |
 | 容器可见设备显式写 UUID | `CUDA_VISIBLE_DEVICES`、`NVIDIA_VISIBLE_DEVICES`（第 4、7 章） | 容器内仅可见分配给自己的设备，而非默认 `all` |

@@ -2,15 +2,15 @@
 
 > 本目录是「从 0 开始 GPU 优化」系列的 Markdown 版，共 35 篇（本篇索引加 GPU-01 到 GPU-34），配图导出为 SVG 放在 `assets/`。全部 34 章（`01-arch/` 到 `34-power-wall-ssd-kv/`）都配有纯 Python 标准库 CPU 模拟器与单元测试，并在 [`colab/`](../colab/) 下提供对应的一键可运行 Colab notebook。
 
-> 🎯 **这篇文档解决什么问题**：全系列只讲一件事，让昂贵的计算单元少等、多干活。GPU-01 到 GPU-34 共三十四篇，按等待发生的位置从芯片内一直排到集群，再推到新硬件和新负载。本页给出贯穿全系列的时间账与五步闭环、六级路线、三十四篇清单、五条读法，以及起步准备、学习节奏和验收题。读完本页，你应该能说出自己手上的问题落在时间账的哪一项，以及先读哪一篇。
+> 🎯 **这篇文档解决什么问题**：全系列只讲一件事，让昂贵的计算单元少等、多干活。GPU-01 到 GPU-34 共三十四篇，按等待发生的位置从芯片内一直排到集群，再推到新硬件和新负载。本页给出贯穿全系列的时间账与五步方法、六级路线、三十四篇清单、五条读法，以及起步准备、学习节奏和验收题。读完本页，你应该能说出自己手上的问题落在时间账的哪一项，以及先读哪一篇。
 
-**使用方式**：先读第 1 章的时间账和五步闭环，再看第 2 章的六级路线；第 3 章的六张表当目录查；第 4 章按手上的问题选一条读法；第 5 章讲为什么硬件每代都要重算；第 6、7 章是起步准备、学习节奏和验收。
+**使用方式**：先读第 1 章的时间账和五步方法，再看第 2 章的六级路线；第 3 章的六张表当目录查；第 4 章按手上的问题选一条读法；第 5 章讲为什么硬件每代都要重算；第 6、7 章是起步准备、学习节奏和验收。
 
 **代码**：配套仓库 [`zero-to-gpu`](../README.md) 按章节编号组织目录（`01-arch/` 到 `34-power-wall-ssd-kv/`），另有 [`common/`](../common/) 提供统一 GPU 规格表。`sim_` 开头的是纯 CPU 模拟器或计算器，`gpu_` 开头和 `.cu` 文件需要真实 GPU，`test_` 开头是单元测试，[`colab/`](../colab/) 下为全部 34 章提供浏览器直跑入口。
 
-**🧭 主线位置**：本页是系列入口。主线是一本时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$ 和一套五步闭环（定天花板、测实际、定位等待、消除或隐藏、复测）。从 GPU-01（[GPU-01｜硬件｜GPU 架构：SM、存储层级与延迟隐藏](./01-arch.md)）开始下潜到单个 SM，由 GPU-24（[GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md)）把整张账算到上线，L6（GPU-25 到 GPU-34）再把同一本账推到 2026 年的新硬件、新推理架构和功耗墙前沿，最后回到本页第 7 章做验收。
+**🧭 主线位置**：本页是系列入口。主线是一本时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$ 和一套五步方法（定天花板、测实际、定位等待、消除或隐藏、复测）。从 GPU-01（[GPU-01｜硬件｜GPU 架构：SM、存储层级与延迟隐藏](./01-arch.md)）开始下潜到单个 SM，由 GPU-24（[GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md)）把整张账算到上线，L6（GPU-25 到 GPU-34）再把同一本账推到 2026 年的新硬件、新推理架构和功耗墙前沿，最后回到本页第 7 章做验收。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **一本账**。任何一个 kernel 或训练步的时间，都能拆成有效计算和四类暴露出来的等待；优化就是让等待变少或藏到计算后面（第 1 章）。
 - **一套方法**。每篇都围绕定天花板、测实际、定位等待、消除或隐藏、复测这五步展开实战核算，前后数字来自配套模拟器或带引用的公开数据（第 1 章）。
@@ -24,7 +24,7 @@
 
 **📎 与系列其他文档的分工**：本页只给定义、路线和目录。时间账和 Roofline 的计算方法在 GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)），四把尺子的采集方法在 GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)），单机基线在 GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)），整张账的收口在 GPU-24（[GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md)），新硬件与前沿协同的重算在 GPU-32（[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)）、GPU-33（[GPU-33｜LLM｜Tensor Core 三代跃迁：Volta→Turing→Ampere→Hopper，为什么每代都要重写 kernel](./33-tensor-core-generations.md)）和 GPU-34（[GPU-34｜LLM｜功耗墙、AFD 与 SSD 直连 KV：MiniMax-M4 时代的硬件协同账本](./34-power-wall-ssd-kv.md)）。
 
-## 第 1 章 · 一本时间账、一套五步闭环：每篇都在回答等在哪、怎么消
+## 第 1 章 一本时间账与五步方法：定位并消除每一项等待
 
 GPU 很贵，贵的部分是计算单元。它闲着的每一段时间，都是在等什么东西：等数据从显存搬进来，等主机发下一个 kernel，等别的卡把数据传过来，或者干脆没有任务。本章把这些等待写成一本账，再给出贯穿全系列的五步方法，最后给出两组全系列共用的口径：带宽阶梯和四把尺子。
 
@@ -46,9 +46,9 @@ $$
 
 ![时间账：有效计算之外，四类暴露的等待](assets/00-index/fig-02.svg)
 
-### 五步闭环：从天花板到复测
+### 五步方法：从天花板到复测
 
-全系列用同一套五步闭环拆解每一个核心案例：
+全系列用同一套五步方法拆解每一个核心案例：
 
 - **定天花板**：用规格和账本算出理论时间，例如 GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）用 Roofline 给每个 kernel 算出算力界和带宽界[[6]](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/EECS-2008-134.html)。
 - **测实际**：用指定工具测出实际时间或带宽，给出命令和指标名，例如 GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）用 Nsight Systems 拿到时间线[[7]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。
@@ -83,9 +83,9 @@ $$
 | Tensor Core Active、DRAM Active | 矩阵单元和 HBM 是否喂饱 | 和 MFU 混用 |
 | MFU、HFU、tokens/s、goodput | 端到端有效产出 | 用稀疏峰值作分母；把重算计入有效计算 |
 
-四把尺子在 GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）定义，GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）讲怎么采，GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）定单机基线，GPU-20（[GPU-20｜集群｜可靠性与可观测：故障、静默错误与 checkpoint](./20-reliability.md)）做集群监控，GPU-24（[GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md)）用来验收。看到 `nvidia-smi` 的 GPU-Util 满格并不代表卡已经吃满：它只说明窗口内有 kernel 在跑，必须同时看 SM Activity、Tensor Core Active 并用 MFU 对照端到端产出。
+四把尺子在 GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）定义，GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）讲怎么采，GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）定单机基线，GPU-20（[GPU-20｜集群｜可靠性与可观测：故障、静默错误与 checkpoint](./20-reliability.md)）做集群监控，GPU-24（[GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md)）用来验收。看到 `nvidia-smi` 的 GPU-Util 满格，只能说明采样窗口内有 kernel 在跑，无法反映计算单元是否饱和；实际评估必须同时看 SM Activity、Tensor Core Active 并用 MFU 对照端到端产出。
 
-## 第 2 章 · 六级路线：等待从芯片内排到集群，再推到新硬件
+## 第 2 章 六级路线：等待从芯片内排到集群，再推到新硬件
 
 时间账的五项不是同时出现的。一个 kernel 先等的是显存，kernel 写好以后等的是主机和驱动，单机调好以后等的是卡与卡之间、机器与机器之间，模型跑起来以后等的是并行方案和推理系统。全系列按这个顺序分成六级，每一级消掉一类等待，把瓶颈交给下一级。
 
@@ -123,7 +123,7 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 
 实战中切忌盲目从 L1 逐级往下调：如果一个 kernel 在整步时间线里占比不到 5%，把它调到极限也不会抬高端到端吞吐；同理，算术强度远低于脊点的访存受限 kernel，瓶颈本来就在带宽一侧，利用率不到算力峰值并不意味着 kernel 写差了。先用 GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）看整步时间线、用 GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）算清天花板，再决定去哪一级动手。
 
-## 第 3 章 · 三十四篇清单：每篇消掉哪一项等待
+## 第 3 章 三十四篇清单：每篇消掉哪一项等待
 
 下面六张表是全系列的目录。「处理的等待」一列对应第 1 章时间账里的一项，「范围」一列写这一篇深挖什么、哪些内容交给别的篇；GPU-01 到 GPU-34 全部 34 篇在配套仓库 `zero-to-gpu` 里各有一个同编号目录，提供 CPU 模拟器、单元测试以及 `colab/` 下的在线 notebook。查表的用法只有一个：先确认手上的问题落在时间账的哪一项，再去读负责那一项的那一篇。
 
@@ -193,19 +193,19 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 | 篇 | 处理的等待 | 范围与配套目录 |
 |---|---|---|
 | GPU-25（[GPU-25｜LLM｜投机解码：αK 与 MTP / EAGLE 谱系](./25-speculative.md)） | decode 逐 token 串行：每步都等一次权重读取 | 无损拒绝采样、接受率 α 与草稿长度 K 收益账、大批次加速比塌缩与 MTP / EAGLE 谱系；配套 [`25-speculative/`](../25-speculative/) |
-| GPU-26（[GPU-26｜系统｜CXL：一致性互连与 KV offload 工程化](./26-cxl.md)） | KV 放不下显存时等更远一级内存 | CXL.io/cache/mem 三协议、Type 1/2/3、Access Coordinates 延迟与带宽账、流式读取 vs 回载/重算拐点；配套 [`26-cxl/`](../26-cxl/) |
+| GPU-26（[GPU-26｜系统｜CXL：一致性互连与 KV offload 工程化](./26-cxl.md)） | KV 放不下显存时等更远一级内存 | CXL.io/cache/mem 三协议、Type 1/2/3、Access Coordinates 延迟与带宽账、流式读取 vs 回载与重算拐点；配套 [`26-cxl/`](../26-cxl/) |
 | GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)） | TP 跨出 8 卡后等慢速网络 | NVL72 机柜级 NVLink 域端口守恒、NVLink-C2C 与 Superchip、TP16/TP72 通信账与 72 卡故障域 MTBF；配套 [`27-nvl72/`](../27-nvl72/) |
 | GPU-28（[GPU-28｜LLM｜推理成本经济学：$ per token 与集群单卡经济](./28-cost.md)） | 等待折算成钱：每 token 成本 | 每百万 token 成本公式、批大小 40 倍单价差、DeepSeek 24 小时公开账本对账与三类应用账单；配套 [`28-cost/`](../28-cost/) |
 | GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)） | 引擎调度引入的等待 | 块哈希 vs Radix Tree 前缀复用、Chunked Prefill 的 TTFT/ITL 预算权衡、CPU-GPU 重叠与缓存感知路由；配套 [`29-engine-choice/`](../29-engine-choice/) |
-| GPU-30（[GPU-30｜LLM｜线性注意力与 KDA：KV 消失之后的 serving](./30-linear-attention.md)） | 长上下文 decode 等 KV 读取 | DeltaNet→GDN→KDA 演进、定长状态 vs 线性 KV 交叉点、状态检查点开销与双池并发容量；配套 [`30-linear-attention/`](../30-linear-attention/) |
+| GPU-30（[GPU-30｜LLM｜线性注意力与 KDA：KV 消失之后的 serving](./30-linear-attention.md)） | 长上下文 decode 等 KV 读取 | DeltaNet、GDN 到 KDA 的演进、定长状态 vs 线性 KV 交叉点、状态检查点开销与双池并发容量；配套 [`30-linear-attention/`](../30-linear-attention/) |
 | GPU-31（[GPU-31｜LLM｜Agent Workload Serving：会话原语与约束解码](./31-agent-serving.md)） | Agent 多轮请求互等与前缀重算 | 长会话 Keep-vs-Drop 停顿分界线、主机内存卸载回载、5 分钟 vs 1 小时 TTL 成本与上下文压缩；配套 [`31-agent-serving/`](../31-agent-serving/) |
 | GPU-32（[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)） | 下一代硬件与分布式推理框架下的时间账 | H100/GB300/Rubin 同口径脊点、NVFP4 4.5 bit 有效位宽、DeepSeek-V3 五步解码拆解与 NVIDIA Dynamo；配套 [`32-rubin-dynamo/`](../32-rubin-dynamo/) |
-| GPU-33（[GPU-33｜LLM｜Tensor Core 三代跃迁：Volta→Turing→Ampere→Hopper，为什么每代都要重写 kernel](./33-tensor-core-generations.md)） | 矩阵单元换代后旧 kernel 等搬运 | Volta→Turing→Ampere→Hopper 四代峰值恒等式、MMA 发射节奏、SMEM 读取压力与 FlashAttention-3 消融；配套 [`33-tensor-core-generations/`](../33-tensor-core-generations/) |
-| GPU-34（[GPU-34｜LLM｜功耗墙、AFD 与 SSD 直连 KV：MiniMax-M4 时代的硬件协同账本](./34-power-wall-ssd-kv.md)） | TDP 功耗降频、1M KV 顶穿 HBM 与 AFD 通信拐点 | MSA2 4 KiB NVMe 页对齐与双层前瞻、AFD FP4 SwiGLU 屋顶线与 EP16 拐点、TDP 跨算子频率溢出与 ABBA 纪律、Fast MegaEngine 136 常驻核；配套 [`34-power-wall-ssd-kv/`](../34-power-wall-ssd-kv/) |
+| GPU-33（[GPU-33｜LLM｜Tensor Core 三代跃迁：Volta→Turing→Ampere→Hopper，为什么每代都要重写 kernel](./33-tensor-core-generations.md)） | 矩阵单元换代后旧 kernel 等搬运 | Volta 至 Hopper 四代峰值恒等式、MMA 发射节奏、SMEM 读取压力与 FlashAttention-3 消融；配套 [`33-tensor-core-generations/`](../33-tensor-core-generations/) |
+| GPU-34（[GPU-34｜LLM｜功耗墙、AFD 与 SSD 直连 KV：MiniMax-M4 时代的硬件协同账本](./34-power-wall-ssd-kv.md)） | TDP 功耗降频、1M KV 超出 HBM 容量与 AFD 通信拐点 | MSA2 4 KiB NVMe 页对齐与双层前瞻、AFD FP4 SwiGLU 屋顶线与 EP16 拐点、TDP 跨算子频率溢出与 ABBA 纪律、Fast MegaEngine 136 常驻核；配套 [`34-power-wall-ssd-kv/`](../34-power-wall-ssd-kv/) |
 
 汇总到时间账：L1 主要消 $`W_{\text{mem}}`$ 并把 $`T_{\text{compute}}`$ 推近峰值，L2 消 $`W_{\text{host}}`$ 和一部分 $`W_{\text{idle}}`$，L3 消机内的 $`W_{\text{comm}}`$ 和发射空隙，L4 消跨机的 $`W_{\text{comm}}`$ 和停机造成的 $`W_{\text{idle}}`$，L5 把这些合到模型级方案里，L6 判断新硬件、新引擎与功耗墙改变了哪一项。
 
-## 第 4 章 · 五条读法：按手上的问题挑一条线
+## 第 4 章 五条读法：按手上的问题挑一条线
 
 三十四篇不必从头读到尾。按手上的问题挑一条线读下去：每条线对应时间账里的一两项等待，顺序是先定天花板、再沿着等待由近及远。不确定的，先从 GPU-02（[性能账本](./02-ledger.md)）和 GPU-14（[Profiling](./14-profiling.md)）开始，算清天花板并拿到时间线后再挑路线。
 
@@ -278,7 +278,7 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 6. GPU-34（[GPU-34｜LLM｜功耗墙、AFD 与 SSD 直连 KV](./34-power-wall-ssd-kv.md)）：功耗墙与国产超节点昇腾 950DT 硬件协同配比。
 7. GPU-28（[GPU-28｜LLM｜推理成本经济学：$ per token 与集群单卡经济](./28-cost.md)）：成本。
 
-## 第 5 章 · 硬件每代都要重算：脊点按数据类型看，不一定逐代上升
+## 第 5 章 硬件每代都要重算：脊点按数据类型分化而非逐代上升
 
 同一份代码换到新一代卡上，瓶颈可能变了。原因是算力和带宽的涨幅不同步，而且不同数据类型涨得不一样。本章先按同一口径算出几代卡的脊点，再给出读规格表的三个口径，最后给出用脊点快速判断优化方向的方法。更细的推导在 GPU-02（[性能账本](./02-ledger.md)）、GPU-32（[Rubin 时代与 Dynamo](./32-rubin-dynamo.md)）和 GPU-33（[Tensor Core 三代跃迁](./33-tensor-core-generations.md)）。
 
@@ -313,9 +313,9 @@ $$
 
 拿到一个 kernel，先数它的运算次数和读写字节数，算出算术强度，再和目标卡同一数据类型的脊点比。远低于脊点，天花板是带宽，方向是少搬字节：融合算子、提高复用、换更小的数据格式。接近或高于脊点，天花板是算力，方向是看实测离峰值还差多少：占用率、指令级并行、Tensor Core 是否喂饱。这个判断不需要等 profiler，换代上新卡时先重算脊点，再重新测量与定位等待。
 
-## 第 6 章 · 起步前的准备：没有整机也能先把账算起来
+## 第 6 章 起步前的准备：没有整机也能先把账算起来
 
-全系列的练习从一张卡上的微基准一直到多机集群。并非每位读者手边都有齐全硬件，因此全部 34 个章节目录都配备了纯 Python 标准库 CPU 模拟器与 Colab notebook，缺卡时也能先把每本账算清、把拐点跑透。
+全系列的练习从一张卡上的微基准一直到多机集群。即便手边没有齐全硬件，读者也能靠全部 34 个章节目录配备的纯 Python 标准库 CPU 模拟器与 Colab notebook，先把每本账算清、把拐点跑透。
 
 ### 前置知识
 
@@ -351,7 +351,7 @@ nvcc -O3 -arch=native -o vec_add vec_add.cu && ./vec_add   # 按本机的卡生�
 
 配套仓库 [`zero-to-gpu`](../README.md) 按章节编号组织为 34 个目录（`01-arch/` 到 `34-power-wall-ssd-kv/`），另有 [`common/`](../common/) 放统一的 GPU 规格表，[`colab/`](../colab/) 放全部 34 章的一键运行 notebook。每个目录自带 `README.md`，写明运行方式、参数和期望输出。脚本按前缀分类：`sim_` 是 CPU 上可跑的模拟器或计算器，`gpu_` 和 `.cu` 需要真实 GPU，`.sh` 是启动或压测脚本，`test_` 是单元测试。没有整机时不要直接跳过 L3 到 L6——先用 `sim_` 脚本建立量级感，有机会上机时再用实测把估算校准成真值。
 
-## 第 7 章 · 学习节奏、验收与核对清单
+## 第 7 章：学习节奏、验收与核对清单
 
 本章把前六章变成可执行的计划：按六级分成六个阶段，每阶段交一组可检查的交付物；每级一道验收题；开始前逐项核对；最后是五道自测题，答不上来的题对应的篇就是起点。
 
@@ -393,7 +393,7 @@ nvcc -O3 -arch=native -o vec_add vec_add.cu && ./vec_add   # 按本机的卡生�
 2. **H100 的 BF16 脊点怎么算**。答：规格页的 1,979 TFLOPS 是稀疏口径，稠密约 989.5，除以 3.35 TB/s，约 295 FLOP/B[[1]](https://www.nvidia.com/en-us/data-center/h100/)。解码的矩阵向量乘每读一个权重只做两次运算，远低于脊点，受带宽限制。
 3. **NVLink 的 900 GB/s 和 450 GB/s 是什么关系**。答：900 是双向合计，单向 450[[1]](https://www.nvidia.com/en-us/data-center/h100/)；集合通信的带宽天花板按单向算，环上只要有一跳退到 PCIe 或网卡，就掉到那一级的带宽，细节见 GPU-13 和 GPU-18。
 4. **MFU 为什么按稠密峰值算**。答：稀疏峰值要求 2:4 结构化稀疏，普通训练用不上，按它算会把 MFU 压低一半；用 FP8 时要写清分母是 FP8 还是 BF16 的稠密峰值（第 5 章）。
-5. **换到新一代卡，脊点一定变大吗**。答：不一定。同为 BF16，Rubin 的脊点约 208，比 GB300 的约 312 还低；FP8 则从约 625 升到约 911[[4]](https://www.nvidia.com/en-us/data-center/gb300-nvl72/)[[5]](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/)。要按数据类型分开看（第 5 章）。
+5. **换到新一代卡，脊点一定变大吗**。答：取决于数据类型。同为 BF16，Rubin 的脊点约 208，比 GB300 的约 312 还低；FP8 则从约 625 升到约 911[[4]](https://www.nvidia.com/en-us/data-center/gb300-nvl72/)[[5]](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/)。要按数据类型分开看（第 5 章）。
 
 读完每一级后务必亲手完成该级的验收题与交付物，把方法在自己的机器或模拟器上完整走通一遍。下一步从 GPU-01（[GPU-01｜硬件｜GPU 架构：SM、存储层级与延迟隐藏](./01-arch.md)）开始，先看清 SM 为什么靠大量线程藏访存延迟，再到 GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）把天花板算出来。
 

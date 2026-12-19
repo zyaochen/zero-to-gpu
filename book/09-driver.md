@@ -4,11 +4,11 @@
 
 **使用方式**：第 1 章讲 CUDA 程序依赖的几层和启动时的初始化开销。第 2 到 4 章讲版本栈：三种兼容、前向兼容包、容器。第 5 到 7 章讲 Xid：怎么读、应用类的 13 和 31、显存类错误。第 8 章讲 DCGM 诊断，第 9 章给核对清单、代码练习和自测。
 
-**代码**：配套目录 [`../09-driver/`](../09-driver/) 包含 [`sim_compat.py`](../09-driver/sim_compat.py)（向后兼容 / 次版本兼容 / 非单调前向兼容矩阵检查与 Jetson 规则）、[`sim_xid.py`](../09-driver/sim_xid.py)（真实 `NVRM: Xid (PCI:...): <code>` 日志解析与官方目录即时/调查动作分诊）和 [`test_driver.py`](../09-driver/test_driver.py)（14 条单元测试），只需 Python 标准库；[`check_node.sh`](../09-driver/check_node.sh) 用于在 GPU 节点上一键体检。
+**代码**：配套目录 [`../09-driver/`](../09-driver/) 包含 [`sim_compat.py`](../09-driver/sim_compat.py)（向后兼容、次版本兼容与非单调前向兼容矩阵检查，以及 Jetson 规则）、[`sim_xid.py`](../09-driver/sim_xid.py)（真实 `NVRM: Xid (PCI:...): <code>` 日志解析与官方目录的即时和调查动作分诊）和 [`test_driver.py`](../09-driver/test_driver.py)（14 条单元测试），只需 Python 标准库；[`check_node.sh`](../09-driver/check_node.sh) 用于在 GPU 节点上一键体检。
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-01 到 GPU-08 处理的都是 kernel 跑起来以后的等待，GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）讲完了注意力内核。本篇进入系统层，处理 $`W_{\text{idle}}`$ 里最贵的一类：环境不配套导致作业起不来，GPU 故障导致作业中断、节点下线。环境稳定之后，下一个问题是作业内部的显存分配，交给 GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **`nvidia-smi` 的 CUDA 版本是驱动支持的上限**。它已改名为 CUDA UMD Version，不是应用实际用的运行时版本；CUDA 13.4 起 Linux 驱动不再随工具包分发（第 1 章）[[1]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)[[2]](https://docs.nvidia.com/deploy/cuda-compatibility/why-cuda-compatibility.html)。
 - **新驱动跑旧程序没有条件，旧驱动跑新程序有条件**。同一主版本内是次版本兼容，CUDA 13.x 要 580 及以上的驱动，不能用 PTX JIT、要指定目标架构 SASS（第 2 章）[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)[[4]](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-11（[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md)）讲 PCIe 链路，Xid 79 和 32 的硬件侧排查会用到。GPU-12（[GPU-12｜系统｜MIG、MPS 与容器](./12-sharing.md)）讲 MIG 和容器切分。GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）讲 NVLink，Xid 74 属于那里。GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）讲单机验收，DCGM 基线在那里展开。GPU-19（[GPU-19｜集群｜Kubernetes 上的 GPU：设备插件与拓扑感知调度](./19-k8s.md)）讲 Kubernetes 上的 GPU Operator，GPU-20（[GPU-20｜集群｜可靠性与可观测：故障、静默错误与 checkpoint](./20-reliability.md)）讲集群级的故障、静默错误和 checkpoint。
 
-## 第 1 章 · 任务在等什么：起不来和掉卡
+## 第 1 章 任务在等什么：起不来和掉卡
 
 前面八篇处理的等待都发生在 kernel 跑起来以后。本篇处理更早、也更贵的一类：任务根本跑不起来，或者跑到一半 GPU 报错退出。前者多是驱动、CUDA 和容器的版本没对上，后者由驱动以 Xid 的形式写进内核日志。两者都让整张卡、甚至整个作业空转，记在时间账的 $`W_{\text{idle}}`$ 上，而且一停就是分钟到小时级。
 
@@ -43,7 +43,7 @@ CUDA 兼容性文档的说法是，运行一个 CUDA 应用需要支持 CUDA 的
 
 还有一种不报错、只是慢的等待。在没有图形界面常驻的无头服务器上，所有 GPU 客户端退出后，驱动会把 GPU 去初始化[[12]](https://docs.nvidia.com/deploy/driver-persistence/overview.html)。下一个程序再碰这张卡时要重新初始化，因为要擦除 ECC，每张卡有 1 到 3 秒的启动开销；去初始化还会丢掉一部分非持久状态，下次初始化时回到默认值[[12]](https://docs.nvidia.com/deploy/driver-persistence/overview.html)。NVIDIA 提供了持久化守护进程 `nvidia-persistenced` 让 GPU 保持初始化，并明确后续开发和修复都集中在这个守护进程上[[13]](https://docs.nvidia.com/deploy/driver-persistence/persistence-daemon.html)。批量起短任务、频繁做健康检查的集群，必须确认它随系统常驻运行。
 
-## 第 2 章 · 三种兼容：新驱动跑旧程序容易，旧驱动跑新程序有条件
+## 第 2 章 三种兼容：新驱动跑旧程序容易，旧驱动跑新程序有条件
 
 升级驱动要停机、要验证，数据中心通常比工具包和框架升级得慢。所以最常遇到的问题是：驱动没动，镜像里的 CUDA 变新了，能不能跑。本章按 NVIDIA 的定义把兼容分成三种，讲清每种的条件和失败时的报错。
 
@@ -61,7 +61,7 @@ CUDA 兼容性文档的说法是，运行一个 CUDA 应用需要支持 CUDA 的
 
 ### 次版本兼容：同一个主版本内，有最低驱动
 
-从 CUDA 11 开始，用同一主版本内任一工具包构建的应用，可以在不低于最低驱动版本的系统上运行，但功能集有限制[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。最低版本按主版本给出：CUDA 13.x 要 R580 及以上[[4]](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html)；CUDA 12.x 是 R525 到 R580 之间[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)，最低确切版本是 525.60.13[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)；CUDA 11.x 是 R450 到 R525 之间[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。文档里的例子是随 CUDA 13.0 发布的 580.65.06 驱动跑 13.4 的运行时，`deviceQuery` 打出 `13.0 / 13.4`，结果 PASS[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。
+从 CUDA 11 开始，用同一主版本内任一工具包构建的应用，可以在不低于最低驱动版本的系统上运行，但功能集有限制[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。最低版本按主版本给出：CUDA 13.x 要 R580 及以上[[4]](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html)；CUDA 12.x 是 R525 到 R580 之间[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)，最低确切版本是 525.60.13[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)；CUDA 11.x 是 R450 到 R525 之间[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。文档里的例子是随 CUDA 13.0 发布的 580.65.06 驱动跑 13.4 的运行时，`deviceQuery` 打出 13.0 / 13.4，结果 PASS[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。
 
 在这之前，CUDA 10.x 每个次版本都要求新的最低驱动，管理员每次都得升驱动[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。对照用的驱动分支表：CUDA 13.0 对应 R580，13.1 对应 R590，13.2 对应 R595，13.3 对应 R610，13.4 对应 R615，13.5 对应 R620[[4]](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html)。旧分支上只能用到旧的功能，13.5 的新功能和新平台要 R620 或更新的驱动[[4]](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html)。
 
@@ -77,13 +77,13 @@ CUDA 兼容性文档的说法是，运行一个 CUDA 应用需要支持 CUDA 的
 
 驱动低于最低版本时，应用会在初始化时直接失败，例如 `deviceQuery` 报 `cudaGetDeviceCount returned 3` 和 `initialization error`[[3]](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。因此验证环境不能只看 `deviceQuery` 通过，还必须跑通应用自己的冒烟测试。
 
-## 第 3 章 · 前向兼容包：跨主版本时，查矩阵而不是猜
+## 第 3 章 前向兼容包：跨主版本时，查矩阵而不是猜
 
 驱动停在旧的主版本、应用要新的主版本，就要用前向兼容。前向兼容从 CUDA 10.0 开始提供[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)，做法是在系统里多装一份新版本的用户态驱动库。本章讲这个包是什么、怎么装、什么时候不能用。
 
 ### 包里是什么，装到哪
 
-前向兼容只适用于 NVIDIA 数据中心 GPU、部分 NGC Server Ready 的 RTX 卡和 Jetson[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)，普通消费级卡不在其列。兼容包名为 `cuda-compat-<主版本>-<次版本>`，从与该 CUDA 版本配套的驱动生成，例如 `cuda-compat-13-5` 用 620 版驱动库构建，装到 `/usr/local/cuda-13.5/compat/` 下[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)。包里包含 `libcuda.so`、PTX JIT 编译器等用户态库。
+前向兼容只适用于 NVIDIA 数据中心 GPU、部分 NGC Server Ready 的 RTX 卡和 Jetson[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)，普通消费级卡不在其列。兼容包名为 cuda-compat-<主版本>-<次版本>，从与该 CUDA 版本配套的驱动生成，例如 `cuda-compat-13-5` 用 620 版驱动库构建，装到 `/usr/local/cuda-13.5/compat/` 下[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)。包里包含 `libcuda.so`、PTX JIT 编译器等用户态库。
 
 这个包只提供库，不会自动配置系统去找它们[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)。必须显式通过 `export LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat` 让应用加载新的 `libcuda.so`[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)；装了包却没设路径，应用加载的仍是宿主机旧库，前向兼容等于没开。由于前向兼容定义在内核态驱动和用户态 CUDA 驱动之间，次版本兼容的 PTX JIT 限制在这里不再适用[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)——需要 PTX JIT 的应用即使同主版本，也可以借助兼容包绕过第 2 章的限制。
 
@@ -121,11 +121,11 @@ python3 ../09-driver/sim_compat.py check --driver 570 --cudart 13.5 --compat-pkg
 
 ### 报错码和部署方式
 
-前向兼容只覆盖 CUDA，OpenGL、Vulkan 互操作这类需要内核态支持的功能不在其列[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)。部署出错时有两个专门的错误码：`803`（`CUDA_ERROR_SYSTEM_DRIVER_MISMATCH`）表示内核态驱动与用户态 CUDA 驱动不匹配；`804`（`CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE`）表示系统按前向兼容配置了，但当前 GPU 卡型不支持[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)。
+前向兼容只覆盖 CUDA，OpenGL、Vulkan 互操作这类需要内核态支持的功能不在其列[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)。部署出错时有两个专门的错误码：803（`CUDA_ERROR_SYSTEM_DRIVER_MISMATCH`）表示内核态驱动与用户态 CUDA 驱动不匹配；804（`CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE`）表示系统按前向兼容配置了，但当前 GPU 卡型不支持[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)。
 
 NVIDIA 推荐共享部署：系统里放一份版本最高的兼容包供所有工具包共用[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)。按应用各自加载不同的包也可以，但旧的兼容包不支持新驱动——整机升级驱动时必须移除系统里旧的前向兼容包，并检查各应用启动脚本里的 `LD_LIBRARY_PATH`[[5]](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)。每次配好之后，用 `deviceQuery` 确认显示的驱动版本已经切到兼容包的版本。
 
-## 第 4 章 · 容器里的版本栈：驱动来自宿主机，运行时来自镜像
+## 第 4 章 容器里的版本栈：驱动来自宿主机，运行时来自镜像
 
 训练和推理大多跑在容器里。容器把第 1 章的四层拆成两半：内核态驱动和 `libcuda.so` 来自宿主机，运行时、库和框架来自镜像。本章看 NVIDIA Container Toolkit 怎么把这两半拼起来，以及版本不配套时容器为什么起不来。
 
@@ -147,7 +147,7 @@ NVIDIA 推荐共享部署：系统里放一份版本最高的兼容包供所有�
 
 NGC 容器起不来时，常见报错类似 `This container was built for NVIDIA driver Release 450.51 or later, but version 418.126.02 was detected and compatibility mode is UNAVAILABLE`[[14]](https://docs.nvidia.com/deploy/cuda-compatibility/frequently-asked-questions.html)。文档给出的根因只有两个：宿主机驱动版本不满足要求，或者这台机器没有数据中心 GPU[[14]](https://docs.nvidia.com/deploy/cuda-compatibility/frequently-asked-questions.html)（前向兼容不适用）。排障时先读镜像的 `NVIDIA_REQUIRE_CUDA` 和宿主机的 KMD/UMD 版本，再对照第 2、3 章决定升驱动、换镜像还是启用兼容包。
 
-## 第 5 章 · 读 Xid：先看目录给的动作，再决定查谁
+## 第 5 章 读 Xid：先看目录给的动作，再决定查谁
 
 GPU 在运行中出错，驱动会往内核日志写一条 Xid。本章讲 Xid 是什么、在哪看、怎么读，以及 NVIDIA 的 Xid 目录怎样把上百个编号归成几类处置动作。第 6、7 章再分别展开应用类和显存类 Xid。
 
@@ -155,7 +155,7 @@ GPU 在运行中出错，驱动会往内核日志写一条 Xid。本章讲 Xid �
 
 Xid 是 NVIDIA 驱动写到操作系统内核日志或事件日志里的错误报告[[15]](https://docs.nvidia.com/deploy/xid-errors/introduction.html)。它可能指向硬件问题、NVIDIA 软件问题，也可能是用户程序的问题，且同一个编号的含义在各驱动版本间保持一致[[15]](https://docs.nvidia.com/deploy/xid-errors/introduction.html)。单看 Xid 编号往往不足以直接定案，应把 Xid 分类当作进一步排查的起点[[15]](https://docs.nvidia.com/deploy/xid-errors/introduction.html)。NVSwitch 的错误另有一套 SXid，只适用于 Hopper 及更早的 GPU[[15]](https://docs.nvidia.com/deploy/xid-errors/introduction.html)。
 
-在 Linux 上，Xid 进内核日志，按发行版不同落到 `journalctl`、`/var/log/messages` 或 `/var/log/syslog`；用 `NVRM: Xid` 去 `grep` 就能找全[[16]](https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html)。一条典型记录形如 `NVRM: Xid (0000:03:00): 14, Channel 00000001`：括号里是 PCI 总线、设备、功能号（不是数字 GPU 编号），`14` 是 Xid 编号，后面是该 Xid 的附加字段[[16]](https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html)。日志里第一条 Xid 前面还有一行带 GPU GUID 的记录[[16]](https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html)，用它把 PCI 地址精确对应到物理卡。
+在 Linux 上，Xid 进内核日志，按发行版不同落到 `journalctl`、`/var/log/messages` 或 `/var/log/syslog`；用 `NVRM: Xid` 去 `grep` 就能找全[[16]](https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html)。一条典型记录形如 `NVRM: Xid (0000:03:00): 14, Channel 00000001`：括号里是 PCI 总线、设备、功能号（不是数字 GPU 编号），14 是 Xid 编号，后面是该 Xid 的附加字段[[16]](https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html)。日志里第一条 Xid 前面还有一行带 GPU GUID 的记录[[16]](https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html)，用它把 PCI 地址精确对应到物理卡。
 
 ### 目录给两种动作：即时和调查
 
@@ -168,11 +168,11 @@ Ampere 及更新的 GPU 有一份官方 Xid 目录[[7]](https://docs.nvidia.com/
 | 43 | 应用触发软件故障，GPU 仍健康 | `IGNORE` | `CONTACT_SUPPORT` |
 | 45 | 应用被终止后的清理 | 单独出现时 `RESTART_FM`，否则按伴随 Xid 处理 | 无 |
 | 48 | 双比特 ECC 错误 | 专门流程（第 7 章） | 专门流程 |
-| 63 / 64 | 行重映射记录成功 / 失败 | `IGNORE` / `RESET_GPU` | `IGNORE` / `CONTACT_SUPPORT` |
+| 63 / 64 | 行重映射记录成功或失败 | `IGNORE` / `RESET_GPU` | `IGNORE` / `CONTACT_SUPPORT` |
 | 74 | NVLink 错误 | NVLink 专门流程 | `CONTACT_SUPPORT` |
 | 79 | GPU 从总线上掉了 | `RESTART_BM` | `CONTACT_SUPPORT` |
 | 92 | 单比特 ECC 错误率过高 | `IGNORE` | `CONTACT_SUPPORT` |
-| 94 / 95 | 已隔离 / 未隔离的显存错误 | `RESTART_APP` / `RESET_GPU` | `IGNORE`（作为连带错误） |
+| 94 / 95 | 已隔离与未隔离的显存错误 | `RESTART_APP` / `RESET_GPU` | `IGNORE`（作为连带错误） |
 | 119 | GSP RPC 超时 | `RESET_GPU` | `INVESTIGATE_SW` |
 
 表中各行取自 Xid 目录[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。几个常见细节：Xid 43 表示应用自己触发了故障，GPU 仍然健康；Xid 45 在 Ctrl-C、GPU 重置、`SIGKILL` 时都会出现，多数只是正常清理；Xid 79 常由 PCIe 链路硬件故障引起，要结合系统事件日志（SEL）和内核 PCIe 日志看；Xid 32 主要和 PCIe 信号质量有关，一般不是用户程序造成的[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。
@@ -211,13 +211,13 @@ Xid 154 不单独出现，它和别的 Xid 一起记录，汇总这些 Xid 需�
 
 需要上报支持时，以 root 运行 `nvidia-bug-report.sh` 收集日志；该脚本一般很快，但最长可能耗时一小时，卡住时加 `--safe-mode` 换安全收集路径[[16]](https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html)。疑似硬件问题时，联系硬件厂商走诊断流程[[16]](https://docs.nvidia.com/deploy/xid-errors/working-with-xid-errors.html)。
 
-## 第 6 章 · Xid 13 和 31：先当应用的 bug 查
+## 第 6 章 Xid 13 和 31：先当应用的 bug 查
 
 训练作业里最常见的 Xid 是 13 和 31。两者的即时动作都是重启应用，调查动作都指向专门调试流程[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。本章把这个流程讲完整：怎样先排除应用自身的问题，什么时候才怀疑驱动和硬件。
 
 ### 两种 Xid 的含义
 
-Xid 13 是图形/计算引擎异常，用于记录一般的用户程序故障，典型情况是越界访问、非法指令或非法寄存器；只有在罕见情况下才是硬件或系统软件 bug[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。Xid 31 是 GPU 显存页错误，由 MMU 报出，通常是应用访问了非法地址（野指针、越界、释放后读写），罕见情况下源于驱动或硬件页表异常[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。
+Xid 13 是图形与计算引擎异常，用于记录一般的用户程序故障，典型情况是越界访问、非法指令或非法寄存器；只有在罕见情况下才是硬件或系统软件 bug[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。Xid 31 是 GPU 显存页错误，由 MMU 报出，通常是应用访问了非法地址（野指针、越界、释放后读写），罕见情况下源于驱动或硬件页表异常[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。
 
 这和 Xid 43 不同：43 表示应用触发了软件故障，必须终止，但 GPU 仍处于健康状态[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)。13 和 31 后面常跟着一条 45，那是驱动在清理被终止的应用[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)，不需要单独处理。遇到 Xid 13/31 切忌直接重启节点或重置 GPU——不仅白白浪费时间，作业换台机器还是会在同一步挂掉，反而把现场抹掉了。
 
@@ -247,7 +247,7 @@ cuda-gdb --pid <PID>
 - 同一张卡上换别的作业。只有这张卡出错，说明问题跟着卡走，进一步检查这张卡是否有显存类 Xid（第 7 章）并跑 DCGM 诊断（第 8 章）。
 - Xid 13 和 31 同时伴随 48、94、95 这类显存错误时，先按第 7 章处理显存错误，13 和 31 可能只是坏页引发的连带结果。
 
-## 第 7 章 · 显存错误：先隔离、再下线、等重置时修
+## 第 7 章 显存错误：先隔离、再下线、等重置时修
 
 HBM 出现不可纠正的 ECC 错误时，老一代 GPU 只能整卡重置。从 Ampere 开始，NVIDIA 加了三层机制：错误隔离、动态页下线、行重映射。本章讲这三层分别做什么、对应哪些 Xid，以及运维上什么时候可以让卡继续跑、什么时候必须排空重置。
 
@@ -281,7 +281,7 @@ Xid 48 是不可纠正的双比特 ECC 错误，要重置 GPU 或重启节点才
 
 查看这些状态用 `nvidia-smi -q -d ROW_REMAPPER` 或 `--query-remapped-rows`[[1]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。注意计数是 InfoROM 里的记录数，不是硬件里已经生效的重映射数[[17]](https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/user-visible-statistics.html)。分桶计数显示每个 bank 还剩多少备用行，文档里的例子有 640 个 bank 全在 Max 档，也有 635 个 bank 剩 8 行、3 个剩 7 行、2 个只剩 1 行的退化卡[[17]](https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/user-visible-statistics.html)。
 
-## 第 8 章 · 放回调度之前：DCGM 诊断分四级
+## 第 8 章 放回调度之前：DCGM 诊断分四级
 
 前三章的处置都以“恢复”结束：重启应用、重置 GPU、重启节点。如果只在节点上架时跑一次检查，故障恢复后不做验收就直接放回调度，坏卡就会变成“黑洞节点”，反复把接上去的作业在几分钟内拖死。NVIDIA 的 DCGM 诊断就是用来把这道关的，在负载部署前后评估节点就绪程度[[11]](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-diagnostics.html)。
 
@@ -321,7 +321,7 @@ dcgmi diag -r 3 -p diagnostic.test_duration=300.0
 - **Xid 指向硬件、或 GPU 重置之后**：跑 `r3`，覆盖压测和显存带宽，8 卡机预留半小时以上。
 - **新节点上线、返修回来**：跑 `r3` 或 `r4`，保存输出作为这台机器的健康基线。显存类的 RMA 判定另由 Field Diagnostic 完成（第 7 章）[[20]](https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/rma-policy-thresholds-for-row-remapping.html)。
 
-## 第 9 章 · 上线前核对清单、代码练习与自测
+## 第 9 章：上线前核对清单、代码练习与自测
 
 把前八章的版本兼容判定、容器约束、Xid 分级与 DCGM 复测压成一张核对清单，再通过配套脚本动手演练一遍。
 

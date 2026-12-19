@@ -32,3 +32,4 @@ jobs:
             (cd "$(dirname "$t")" && pytest -q "$(basename "$t")")
           done
       - run: python tools/check_book.py --all
+      - run: python tools/check_style.py --all

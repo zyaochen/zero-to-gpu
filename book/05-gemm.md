@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-04（[GPU-04｜硬件｜访存与归约：合并访存、共享内存与 warp 归约](./04-memory.md)）把单次搬运做到不浪费（合并访存、bank 冲突、归约）。本篇处理乘加单元等数据的等待：分块让同一个数被反复使用，流水让搬运和计算重叠。读完后 FP32 CUDA Core 路径上的等待基本消完，由 GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）换到 Tensor Core 路径。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **天花板先用对精度**。H100 SXM 的 FP32 峰值 67 TFLOPS，拐点 $`67 / 3.35 = 20\;\text{FLOP/B}`$；989 TFLOPS 是 BF16 Tensor Core 的数[[1]](https://www.nvidia.com/en-us/data-center/h100/)。$`4096^3`$ 的计算下限 2.05 ms，访存下限 201.3 MB。
 - **朴素实现强度仅 0.25 FLOP/B**。每次乘加都去显存取两个数，A、B 共读约 549.8 GB；Boehm 在 A6000 上的朴素 SGEMM 只有 cuBLAS 的 1.3%[[2]](https://siboehm.com/articles/22/CUDA-MMM)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）给出 Roofline 和时间账的口径；GPU-03（[GPU-03｜硬件｜CUDA 编程模型：线程层级、stream 与编译链](./03-cuda.md)）讲波次和尾效应；GPU-04（[GPU-04｜硬件｜访存与归约：合并访存、共享内存与 warp 归约](./04-memory.md)）讲合并访存、共享内存 bank 和 L2 驻留控制。本篇假设单次搬运已经合并，重点是搬运次数和搬运时机。GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）把乘加单元换成 Tensor Core，复用本篇的分块和流水思路。
 
-## 第 1 章 · GEMM 的瓶颈在等什么
+## 第 1 章：GEMM 的瓶颈在等什么
 
 GEMM 是 $`C = A \times B`$（$`A \in \mathbb{R}^{M \times K}`$，$`B \in \mathbb{R}^{K \times N}`$，$`C \in \mathbb{R}^{M \times N}`$），总浮点运算量 $`2MNK`$。本篇用 FP32、不用 Tensor Core 的写法把分块与流水的道理讲透，Tensor Core 版本留给 GPU-06。
 
@@ -52,7 +52,7 @@ H100 SXM 规格页同时列出多种峰值：FP32 CUDA Core 是 **67 TFLOPS**，
 
 阶梯里幅度最大的两跳发生在第 3 步到第 5 步：数据搬上片后被复用多少次，直接决定了 kernel 能贴近峰值多远。
 
-## 第 2 章 · 朴素与分块：访存复用的底层
+## 第 2 章 朴素与分块：访存复用的底层
 
 ### 朴素 GEMM 与块分块公式
 
@@ -118,7 +118,7 @@ Block 布局：32 × 32 = 1024 blocks
 
 $`128 \times 128`$ 子块将 HBM 访存从 549.8 GB 压到 4.36 GB（削减 126 倍），搬运耗时降到 1.30 ms、低于 2.05 ms 计算下限，强度 31.51 FLOP/B 正式越过 20.0 FLOP/B 拐点。
 
-### 为什么到不了 201.3 MB 与共享内存预算
+### 201.3 MB 下限不可达的原因与共享内存预算
 
 201.3 MB 要求 $`A`$、$`B`$ 的每个元素只从显存读一次，但 4096 方阵的 $`A`$、$`B`$ 各占 67 MB，远超 H100 每 SM 228 KiB 共享内存与全卡 50 MB L2。真实 kernel 的显存流量落在分块公式值（4.36 GB）与理论下限（201.3 MB）之间，因为并发运行的线程块共享部分行片与列片，L2 会挡掉大量重复读——例如 Boehm 在 A6000 上实测 4092² 的 cuBLAS kernel，全程从全局内存读取约 500 MB（理论最少 278 MB）[[2]](https://siboehm.com/articles/22/CUDA-MMM)。
 
@@ -126,7 +126,7 @@ $`128 \times 128`$ 子块将 HBM 访存从 549.8 GB 压到 4.36 GB（削减 126 
 
 块分块只解决了 HBM 这一层。如果块内每个线程仍只负责一个输出元素，每做一次乘加就要从共享内存读两个数，共享内存读指令与带宽立刻成为新瓶颈——Boehm 的共享内存缓存版（kernel 3）也仅做到 cuBLAS 的 12.8%[[2]](https://siboehm.com/articles/22/CUDA-MMM)。
 
-## 第 3 章 · 线程分块：数据复用倍增
+## 第 3 章 线程分块：数据复用倍增
 
 **线程分块**（thread tiling）把复用再往片上推一级，推到寄存器里：每个线程负责 $`C`$ 子块里的 $`T_M \times T_N`$ 个输出。沿 $`K`$ 每推进 1 步，线程从共享内存取 $`A`$ 的 $`T_M`$ 个数和 $`B`$ 的 $`T_N`$ 个数放进寄存器，在寄存器里做完 $`T_M \times T_N`$ 次外积乘加：
 
@@ -175,11 +175,11 @@ $`8 \times 8`$ 线程分块把每次乘加的共享内存读从 2.000 次压到 
 
 ![8×8 线程分块：每次乘加只读 0.25 次共享内存](assets/05-gemm/fig-04.svg)
 
-代价落在寄存器上：$`8 \times 8`$ 光累加器就占 64 个 FP32 寄存器，加上 `a[8]`、`b[8]` 两组操作数 16 个及地址/循环变量，每线程轻松消耗上百个寄存器，而单线程硬件硬上限是 255 个 32 位寄存器[[5]](https://docs.nvidia.com/cuda/hopper-tuning-guide/)。一旦超限，编译器会把变量溢出到片外 local memory，刚省下的访存又全加了回来。编译时务必加 `--ptxas-options=-v` 核对每线程寄存器数与 0 字节溢出，并在 `ncu` 中确认共享内存读指令数和停顿同步下降[[2]](https://siboehm.com/articles/22/CUDA-MMM)。
+代价落在寄存器上：$`8 \times 8`$ 光累加器就占 64 个 FP32 寄存器，加上 `a[8]`、`b[8]` 两组操作数 16 个以及地址和循环变量，每线程轻松消耗上百个寄存器，而单线程硬件硬上限是 255 个 32 位寄存器[[5]](https://docs.nvidia.com/cuda/hopper-tuning-guide/)。一旦超限，编译器会把变量溢出到片外 local memory，刚省下的访存又全加了回来。编译时务必加 `--ptxas-options=-v` 核对每线程寄存器数与 0 字节溢出，并在 `ncu` 中确认共享内存读指令数和停顿同步下降[[2]](https://siboehm.com/articles/22/CUDA-MMM)。
 
-## 第 4 章 · 双缓冲 Pipeline：把搬运藏到计算后面
+## 第 4 章 双缓冲 Pipeline：把搬运藏到计算后面
 
-### 为什么 GEMM 必须靠线程内软件流水
+### GEMM 依赖线程内软件流水的原因
 
 前两章消掉了「搬得太多」，剩下的问题是「等得太久」：每个 $`K`$ 段都要先从显存把下一片 $`A`$、$`B`$ 搬进共享内存才能算。常规算子靠驻留大量 warp（高占用率）来隐藏访存延迟，但正如 CUTLASS 文档所指出的，分块 GEMM 单线程累加器就要吃掉寄存器预算的一半以上，占用率天生偏低，靠 SM 切换 warp 藏延迟的余量很小[[3]](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html)。
 
@@ -207,7 +207,7 @@ for (int k = 0; k < K / BK; ++k) {
 
 ### 共享内存与缓冲级数的账
 
-运行 [`../05-gemm/sim_occupancy.py`](../05-gemm/sim_occupancy.py) 的 `shared-memory` 子命令，直接核对 H100 上各分块在单/两/三级缓冲下的共享内存消耗及 opt-in 门槛[[5]](https://docs.nvidia.com/cuda/hopper-tuning-guide/)[[6]](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)：
+运行 [`../05-gemm/sim_occupancy.py`](../05-gemm/sim_occupancy.py) 的 `shared-memory` 子命令，直接核对 H100 上各分块在单级、两级和三级缓冲下的共享内存消耗及 opt-in 门槛[[5]](https://docs.nvidia.com/cuda/hopper-tuning-guide/)[[6]](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)：
 
 ```bash
 python3 ../05-gemm/sim_occupancy.py shared-memory
@@ -228,7 +228,7 @@ python3 ../05-gemm/sim_occupancy.py shared-memory
 
 Boehm 做到 cuBLAS 的 93.7% 时尚未实现双缓冲，并在文末将其列为剩余核心优化项[[2]](https://siboehm.com/articles/22/CUDA-MMM)。实测中若 `ncu` 的 Warp State Statistics 显示 Long Scoreboard（等全局内存）和 Barrier 停顿占比高，即说明搬运未被盖住，应加双缓冲或加深流水级数，改完后再同步核对共享内存翻倍是否压低了占用率。
 
-## 第 5 章 · 占用率与寄存器权衡
+## 第 5 章：占用率与寄存器权衡
 
 ### H100 多块驻留占用率模型
 
@@ -257,7 +257,7 @@ TM×TN     Block    估算Regs    对齐Regs    块/SM    活跃Warp      占用
 
 ![寄存器翻倍，占用率减半](assets/05-gemm/fig-06.svg)
 
-### 为什么低占用率也能跑满，以及何时出问题
+### 低占用率下跑满算力的条件与失效边界
 
 并行度来自线程级并行（TLP）和指令级并行（ILP）两条路。Volkov 在 GTC 2010 的经典报告中给出两组量化证据：在 G80 上，即使无 ILP，25% 占用率也已接近峰值，每线程具备 3 条独立运算时 8% 占用率就够；CUBLAS 2.0 相对 1.1 版将每块线程从 512 降到 64、占用率从 67% 腰斩至 33%，吞吐反而从 128 升到 204 Gflop/s（1.6 倍）[[8]](https://www.nvidia.com/content/gtc-2010/pdfs/2238_gtc2010.pdf)。$`8 \times 8`$ 线程分块的内层循环每步发出 64 条写往不同累加器的独立乘加，提供了极高的 ILP，配合双缓冲软件流水，25% 占用率足以喂饱乘加单元[[3]](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html)。
 
@@ -300,7 +300,7 @@ TM×TN     Block      累加器    估算Regs    块/SM    活跃Warp      占�
 
 观察 $`8 \times 8`$ 三行：每块 128、256、512 线程时，单 SM 驻留块数分别为 4、2、1，活跃 warp 数同为 16（25.0% 占用率），但块越小、每块同步范围越小，且在矩阵尺寸偏小时更容易避免尾波浪费。评估一组资源配置看三项硬指标：编译零溢出、`ncu` Occupancy 理论与实测吻合、kernel 实际耗时缩短[[10]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
 
-## 第 6 章 · 共享内存分块与 K 维分割
+## 第 6 章：共享内存分块与 K 维分割
 
 ![BK 与流水级数推高共享内存：128×256×16 双缓冲顶到 48 KB](assets/05-gemm/fig-07.svg)
 
@@ -328,7 +328,7 @@ Boehm 在二维线程分块版里先取 $`B_K = 8`$，随后在自动调参阶�
 
 在块发射顺序上，CUTLASS 定义了 **threadblock swizzle**，把相邻发射的块映射到紧凑二维区域，让并发运行的块共享 L2 里的同一批 $`A`$ 行片和 $`B`$ 列片[[3]](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html)。但收益视 L2 压力而定——Boehm 在 A6000 上试过同样的交错，因该卡 L2 命中率原本已有约 80%、未见提速，最终删掉了这段代码[[2]](https://siboehm.com/articles/22/CUDA-MMM)。是否引入 swizzle，先用 `ncu` 看 L2 命中率和 `dram__bytes_read.sum` 再决定。
 
-## 第 7 章 · 向量化与 L2 缓存
+## 第 7 章：向量化与 L2 缓存
 
 ### GEMM 里的三处 128 位向量化
 
@@ -340,11 +340,11 @@ Boehm 在二维线程分块版里先取 $`B_K = 8`$，随后在自动调参阶�
 
 ### 共享内存 bank 冲突与 L2 定位
 
-转置写入 `smemA` 时同一 warp 按列写，相邻线程跨一整行，极易撞进同一个 bank 触发串行化[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/)。如果简单在每行尾部只补 1 个 `float`（4 字节），虽能消掉 32 位写入的 bank 冲突，却会破坏 16 字节对齐、让后续的 128 位向量化 `LDS.128` 失效；因此要配合向量化，行尾 padding 必须按 4 个 `float`（16 字节）步进，或者改用零空间浪费的异或 swizzle 映射（把列下标与行下标做按位异或，读写两侧共用同一映射），让 128 位加载既满足对齐又落进不同 bank。Boehm 的 kernel 6 跑到 19 TFLOPs 后 profiler 仍报共享内存 bank 冲突，这正是 cuBLAS 规避掉而手写版尚未解决的差距之一[[2]](https://siboehm.com/articles/22/CUDA-MMM)。验证时同时核对 SASS 出现 `LDS.128` / `LDG.E.128` 以及 `ncu` 共享内存冲突数下降。
+转置写入 `smemA` 时同一 warp 按列写，相邻线程跨一整行，极易撞进同一个 bank 触发串行化[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/)。如果简单在每行尾部只补 1 个 `float`（4 字节），虽能消掉 32 位写入的 bank 冲突，却会破坏 16 字节对齐、让后续的 128 位向量化 `LDS.128` 失效；因此要配合向量化，行尾 padding 必须按 4 个 `float`（16 字节）步进，或者改用零空间浪费的异或 swizzle 映射（把列下标与行下标做按位异或，读写两侧共用同一映射），让 128 位加载既满足对齐又落进不同 bank。Boehm 的 kernel 6 跑到 19 TFLOPs 后 profiler 仍报共享内存 bank 冲突，这正是 cuBLAS 规避掉而手写版尚未解决的差距之一[[2]](https://siboehm.com/articles/22/CUDA-MMM)。验证时同时核对 SASS 出现 `LDS.128` 与 `LDG.E.128` 以及 `ncu` 共享内存冲突数下降。
 
 H100 的 50 MB L2[[5]](https://docs.nvidia.com/cuda/hopper-tuning-guide/) 装不下 4096 方阵的 $`A`$、$`B`$（各 67 MB），只能辅助同时在跑的线程块复用刚读过的行列片；流式大 GEMM 不适合开 L2 持久化窗口（会挤占其余片空间，详见 GPU-04 第 9 章）。但在 batch 极小、权重矩阵 $`B`$ 远小于 50 MB 且会被多批输入反复读取的场景下，L2 命中率本身就决定实际有效带宽，第 10 章的分组发射策略正是用来提升这一层复用。
 
-## 第 8 章 · 从估算到实测：校准与验收流程
+## 第 8 章 从估算到实测：校准与验收流程
 
 [`sim_gemm.py`](../05-gemm/sim_gemm.py) 和 [`sim_occupancy.py`](../05-gemm/sim_occupancy.py) 把纸面公式写成可复跑的计算器，但最终验收必须在真实 GPU 上用 Nsight Compute 把每个估算量与硬件计数器一一配对[[10]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)[[13]](https://developer.nvidia.com/blog/unlock-gpu-performance-global-memory-access-in-cuda/)：
 
@@ -365,7 +365,7 @@ H100 的 50 MB L2[[5]](https://docs.nvidia.com/cuda/hopper-tuning-guide/) 装不
 
 工程验收以同卡同精度 **cuBLAS** 为参照（同时留意 GPU-02 第 3 章的 MAMF/MSMF 功耗墙，参照和自研 kernel 用相同预热和持续时长测）。一份可复现的验收报告至少记录五项：GPU 型号与频率状态、CUDA 与驱动版本、矩阵尺寸与数据类型、cuBLAS 参照耗时、自研 kernel 耗时及上表实测列。
 
-## 第 9 章 · 自动调参与性能边界
+## 第 9 章：自动调参与性能边界
 
 一个分块 GEMM 至少有 $`B_M, B_N, B_K, T_M, T_N`$、流水级数和每块线程数七个联动参数，最优组合随 GPU 型号与矩阵尺寸剧烈变化，绝不能在一张卡上调好就写死给所有卡用。
 
@@ -384,13 +384,13 @@ H100 的 50 MB L2[[5]](https://docs.nvidia.com/cuda/hopper-tuning-guide/) 装不
 
 调参有清晰边界：它只能在固定 kernel 结构内挑参数，跨不过结构上限——从 84.8% 到 93.7% 靠的是引入 warp 分块改结构[[2]](https://siboehm.com/articles/22/CUDA-MMM)，而从 FP32 CUDA Core 的 67 TFLOPS 跨越到 TF32 / BF16 Tensor Core（H100 稠密 495 / 989 TFLOPS[[1]](https://www.nvidia.com/en-us/data-center/h100/)）必须换执行路径（GPU-06）。
 
-## 第 10 章 · 离 cuBLAS 差在哪
+## 第 10 章：离 cuBLAS 差在哪
 
 Boehm 的手写阶梯止步于 cuBLAS 的 93.7%[[2]](https://siboehm.com/articles/22/CUDA-MMM)，最后 6.3% 来自三处工程细节与一个对标口径坑：
 
 ### 10.1 双缓冲流水与异步搬运
 
-单缓冲每轮「加载 → `__syncthreads()` → 计算」串行浪费了内存控制器与计算单元的硬件并行性[[16]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html)。CUTLASS 在共享内存和寄存器两层均做双缓冲，Ampere 起配合 `cp.async` 异步拷贝管道（Triton 用 `num_stages` 控制流水深度）彻底把显存搬运藏到计算后面[[3]](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html)[[4]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)[[17]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/pipelines.html)[[18]](https://docs.nvidia.com/cuda/ampere-tuning-guide/)。
+单缓冲每轮按「加载、`__syncthreads()`、计算」顺序串行执行，浪费了内存控制器与计算单元的硬件并行性[[16]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html)。CUTLASS 在共享内存和寄存器两层均做双缓冲，Ampere 起配合 `cp.async` 异步拷贝管道（Triton 用 `num_stages` 控制流水深度）彻底把显存搬运藏到计算后面[[3]](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html)[[4]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)[[17]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/pipelines.html)[[18]](https://docs.nvidia.com/cuda/ampere-tuning-guide/)。
 
 ### 10.2 L2 分组发射策略
 
@@ -417,7 +417,7 @@ cuBLAS 内置了庞大的按形状派发表：Boehm 用 `nsys` 追踪 4096 以�
 
 实战按三级 `ncu` 工作流推进：第一级看高层吞吐与耗时（SpeedOfLight），第二级定位停顿原因（Warp State Statistics），第三级才深入 SASS 查 `LDS`/`LDG`/`FFMA` 指令比例。
 
-## 第 11 章 · 📌 上线前核对清单、代码练习与自测
+## 第 11 章：📌 上线前核对清单、代码练习与自测
 
 ### 📌 上线前核对清单
 
@@ -449,7 +449,7 @@ python3 sim_occupancy.py shared-memory
 推荐动手做三项对比：
 
 1. 运行 `test_gemm.py`，确认 10/10 全部通过（验证访存公式、FP32 vs BF16 拐点、SMEM 复用、H100 多块占用率与寄存器溢出）。
-2. 把 `sim_gemm.py blocked` 的 `--bm`/`--bn` 从 `64` 调到 `128` 再到 `256`，观察实际 HBM 流量如何成比例减半、算术强度如何跨过 20.0 FLOP/B。
+2. 把 `sim_gemm.py blocked` 的 `--bm` 和 `--bn` 从 64 调到 128 再到 256，观察实际 HBM 流量如何成比例减半、算术强度如何跨过 20.0 FLOP/B。
 3. 有 GPU 机器时，运行 `./benchmark.sh` 编译并对比 `sgemm_naive.cu` 与 `ncu` 实测计数器。
 
 ### 自测题

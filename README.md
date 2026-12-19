@@ -59,14 +59,14 @@
 | `23-inference/` | GPU-23 推理系统 | KV cache 账本、PD 配比计算器 |
 | `24-capstone/` | GPU-24 综合：从选卡到上线 | 选卡、并行、吞吐与成本的综合计算器 |
 | `25-speculative/` | GPU-25 投机解码 | 无损拒绝采样验证、MTP/EAGLE 接受率与批量坍缩账本（CPU） |
-| `26-cxl/` | GPU-26 CXL 与 KV 卸载 | HBM/DRAM/CXL 容积、链式最小带宽、流式读取 vs 重载/重算拐点（CPU） |
+| `26-cxl/` | GPU-26 CXL 与 KV 卸载 | HBM/DRAM/CXL 容积、链式最小带宽、流式读取 vs 重载与重算拐点（CPU） |
 | `27-nvl72/` | GPU-27 NVL72 与 Grace-Blackwell | 72 卡域端口守恒、TP16/TP72 解码延迟与故障域 MTBF 账本（CPU） |
 | `28-cost/` | GPU-28 推理成本经济学 | `$/1M tok`、批量 40× 敏感度、DeepSeek 24h 账本与场景对比（CPU） |
 | `29-engine-choice/` | GPU-29 推理引擎选型 | 前缀块复用、Chunked Prefill ITL/TTFT 权衡与多实例路由模拟（CPU） |
 | `30-linear-attention/` | GPU-30 线性注意力与 KDA | 定长状态 vs 线性 KV 交叉点、检查点开销与双池容量求解（CPU） |
 | `31-agent-serving/` | GPU-31 Agent Workload Serving | 长会话 KV 保留 vs 重算拐点、缓存 TTL 回本与上下文压缩账本（CPU） |
 | `32-rubin-dynamo/` | GPU-32 Rubin 时代与 Dynamo | H100/GB300/Rubin 同口径脊点、NVFP4 4.5 bit 与 DeepSeek-V3 五步解码（CPU） |
-| `33-tensor-core-generations/` | GPU-33 Tensor Core 三代跃迁 | V100→H100 峰值验证、MMA 发射间隔、SMEM 带宽压力与 FA3 消融（CPU） |
+| `33-tensor-core-generations/` | GPU-33 Tensor Core 三代跃迁 | V100 到 H100 峰值验证、MMA 发射间隔、SMEM 带宽压力与 FA3 消融（CPU） |
 | `34-power-wall-ssd-kv/` | GPU-34 功耗墙、AFD 与 SSD 直连 KV | MSA2 4 KiB 块对齐与前瞻、AFD EP8/16/32 拐点、TDP 功耗频率溢出与 ABBA 模拟器（CPU） |
 
 34 个章节目录全部配备纯 Python 标准库 `sim_*.py` 模拟器和 `test_*.py` 单元测试，在只有 CPU 的机器上即可全部跑通；需要真卡的脚本以 `gpu_` 开头或是 `.cu`、`.sh` 文件，文件头写明依赖版本。每个目录的 README 给出运行命令和实测输出，CI 自动校验全部单元测试与文档规范。

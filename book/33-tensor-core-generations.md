@@ -10,7 +10,7 @@
 
 **🧭 主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）讲 Tensor Core 与低精度指令，本篇是它的延伸：往回看 Volta 到 Hopper 四代，解释乘加单元每代变快以后，$`W_{\text{mem}}`$ 为什么会在旧 kernel 里变大。上一篇 GPU-32（[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)）讲 Rubin 时代 kernel 要随硬件和模型重写，本篇回到 Tensor Core 本身，看这种重写从哪一代就开始了。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **每 SM 速率每代翻倍**。每 SM 每时钟 FP16 乘加从 V100 的 512 次到 A100 的 1,024 次、H100 的 2,048 次（第 1 章）。[[2]](https://images.nvidia.com/content/volta-architecture/pdf/volta-architecture-whitepaper.pdf)[[3]](https://developer.nvidia.com/blog/nvidia-ampere-architecture-in-depth/)[[4]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
 - **Volta 定下分工**。V100 有 640 个 Tensor Core，CUDA 9 的 `wmma` 让一个 warp 做 16×16 的矩阵乘；`mma.sync.m8n8k4` 从 `sm_70` 就有（第 2 章）。[[2]](https://images.nvidia.com/content/volta-architecture/pdf/volta-architecture-whitepaper.pdf)[[5]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)
@@ -24,7 +24,7 @@
 
 **📎 与系列其他文档的分工**：GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）讲 Roofline 和脊点。GPU-05（[GPU-05｜硬件｜GEMM 逐步优化：从朴素循环到 warp 分块](./05-gemm.md)）讲 GEMM 的分块。GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）讲 Tensor Core 指令与 FP8、FP4，以及 Blackwell 的 tcgen05 和 Tensor Memory。GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）讲 Triton、CUTLASS 和 CuTe。GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）讲注意力 kernel。本篇只讲 Volta 到 Hopper 每代改了什么、kernel 为什么要跟着重写。
 
-## 第 1 章 · 这一层在等什么：乘加单元每代翻倍，喂数据的路径要跟着重写
+## 第 1 章 这一层在等什么：乘加单元每代翻倍，喂数据的路径要跟着重写
 
 Tensor Core 是 SM 里专做小矩阵乘加的单元。从 Volta 到 Hopper，它每个时钟能做的乘加次数一代比一代多，但每次乘加需要的操作数仍然要从 HBM 经过共享内存、寄存器送进来。乘加单元变快以后，旧 kernel 里“先搬、再算”的写法会让它空等。本章先把四代的乘加速率换到同一个口径，再说明这种空等在时间账里记在哪一项。
 
@@ -50,7 +50,7 @@ $$
 
 放进时间账：在 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$ 里，Tensor Core 忙着的时间是 $`T_{\text{compute}}`$；它算完一块、下一块操作数还没到寄存器的时间属于「搬运与计算串行」，记在 $`W_{\text{mem}}`$。每代乘加变快，$`T_{\text{compute}}`$ 缩短，如果搬运和同步方式不变，$`W_{\text{mem}}`$ 在总时间里的占比就必然放大。
 
-## 第 2 章 · Volta：一个 warp 做一块 16×16 的矩阵乘
+## 第 2 章 Volta：一个 warp 做一块 16×16 的矩阵乘
 
 Volta 是第一代带 Tensor Core 的数据中心 GPU。它定下了后面几代沿用的分工：矩阵乘以 warp 为单位发出，操作数先放进每个线程的寄存器，再交给 Tensor Core。本章看 V100 的规格、它的编程接口，以及在这一代就已经存在的“搬运和计算排在同一条指令流里”的问题。
 
@@ -70,7 +70,7 @@ V100 用 80 个 SM[[2]](https://images.nvidia.com/content/volta-architecture/pdf
 
 放进时间账：V100 上 kernel 的 $`W_{\text{mem}}`$ 主要来自 HBM 带宽和共享内存的装载，脊点约 138.9，矩阵够大的 GEMM 可以落在计算一侧。搬运和计算串在同一条指令流里，这一代还不显眼，但它决定了后面每一代要改的地方。写 `wmma` 代码时切忌把 fragment 当成可以随意按索引读写的普通数组——PTX 文档写明 `wmma.mma` 寄存器参数持有的是「未指定布局」的 fragment[[5]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)，逐元素后处理应先 store 回共享内存，或改用文档公开了线程映射关系的 `mma.sync`。
 
-## 第 3 章 · Turing：乘加单元没变快，变的是精度和指令形状
+## 第 3 章 Turing：乘加单元没变快，变的是精度和指令形状
 
 Turing 的 Tensor Core 每 SM 每时钟的 FP16 乘加次数和 Volta 一样，变化在两处：多了 INT8 和 INT4 两种整数精度，PTX 里多了 m16n8k8 这类新形状和配套的 ldmatrix。推理用的 T4 是这一代的数据中心卡。本章用 T4 说明一件容易被忽略的事：乘加速率不变，带宽变低，脊点照样会往上走。
 
@@ -88,13 +88,13 @@ PTX 文档列出，FP16 的 mma 形状 m16n8k8 要求 sm_75 或更高[[5]](https
 
 对 kernel 作者来说，这意味着为 Volta 写的 m8n8k4 主循环要改。PTX 文档写明 m8n8k4 针对 sm_70 优化，在其他架构上性能可能大幅下降[[5]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)。所以从 Volta 搬到 Turing，主循环里的 mma 形状、fragment 的装载方式要一起换。这是第一次“同一个算子，换一代卡要换一套指令”。
 
-### 脊点为什么反而更高
+### T4 脊点反而高于 V100 的原因
 
 T4 的 FP16 脊点约 65 ÷ 0.32 ≈ 203 FLOP/B，比 V100 的 139 还高，尽管 T4 的峰值只有 V100 的一半左右。原因是 T4 的显存带宽只有 320 GB/s 左右[[6]](https://www.nvidia.com/en-us/data-center/tesla-t4/)。脊点是峰值除以带宽，两者一起决定；只看乘加速率会误判 kernel 落在哪一侧。在 T4 上做推理，小批量的矩阵乘大多落在带宽一侧，INT8 量化省下的字节比省下的乘加更有用。
 
 放进时间账：Turing 没有让 $`T_{\text{compute}}`$ 在同精度下变短，但 INT8、INT4 让同样字节数里装下更多元素，直接压小 $`W_{\text{mem}}`$。把 Volta 上调好的 kernel 原样搬到 T4 上通常会大跌眼镜，原因恰恰有二：`mma.sync.m8n8k4` 在 `sm_70` 以外架构上会显著掉速，且 T4 脊点高达 203.1，必须先按脊点确认瓶颈，在带宽侧切 INT8、在计算侧换 `m16n8k8` 与 `ldmatrix`。
 
-## 第 4 章 · Ampere：每个 Tensor Core 大了四倍，搬运第一次可以异步
+## 第 4 章 Ampere：每个 Tensor Core 大了四倍，搬运第一次可以异步
 
 A100 是这条线上变化最大的一代之一。每个 Tensor Core 每时钟的乘加次数变成 Volta 的 4 倍，每 SM 的算力翻倍；同时，搬运这一侧第一次有了专门的异步指令 cp.async 和共享内存里的异步屏障。本章看规格、新的数据类型和稀疏，再看 cp.async 改变了主循环的哪一段。
 
@@ -118,7 +118,7 @@ Volta 和 Turing 上，把一块数据从全局内存搬进共享内存，要由
 
 放进时间账：`cp.async` 让「全局内存到共享内存」这一段可以和计算重叠，$`W_{\text{mem}}`$ 里属于 HBM 延迟的那部分能藏起来；寄存器不再中转，也给计算留出了寄存器。还藏不掉的是地址计算和搬运指令本身占用的发射机会。核算 A100 利用率时注意不要拿带 2:4 稀疏的 624 TFLOPS 作稠密 GEMM 的分母，稠密天花板应始终用 312 TFLOPS。
 
-## 第 5 章 · Hopper：四个 warp 一起发一条乘加，搬运交给 TMA
+## 第 5 章 Hopper：四个 warp 一起发一条乘加，搬运交给 TMA
 
 H100 的每 SM 乘加速率又翻了一倍。这一次，NVIDIA 没有只把指令形状再放大一点，而是把乘加和搬运都改成了异步的、粒度更大的操作：乘加由四个 warp 组成的 warpgroup 一起发出，搬运由专门的 TMA 单元按整块完成，同步用带事务计数的屏障。本章看这三件事分别解决什么问题。
 
@@ -142,7 +142,7 @@ TMA（Tensor Memory Accelerator）是一个新的硬件单元，在全局内存�
 
 放进时间账：`wgmma` 和 TMA 都是异步的，搬运、乘加、softmax 这类其他运算可以由不同的 warp 并行推进，$`W_{\text{mem}}`$ 能藏到 $`T_{\text{compute}}`$ 后面；发射乘加和搬运所需的指令数大幅减少，计算线程不再被搬运占住。同 A100 一样，核算 H100 稠密 FP16 利用率的分母是 989.5 TFLOPS，而不是规格页带星号的稀疏口径 1,979 TFLOPS[[10]](https://www.nvidia.com/en-us/data-center/h100/)。代价则是 kernel 的整体结构要重来，见第 7 章。
 
-## 第 6 章 · 乘加涨得比带宽快：三笔账算出“等搬运”从哪来
+## 第 6 章 乘加涨得比带宽快：三笔账算出“等搬运”从哪来
 
 前四章逐代讲了改了什么。本章换个角度，把四代放在一起算三笔账：整卡的脊点、每个 SM 发射乘加指令的节奏、每个 SM 从共享内存取操作数的速度。三笔账都指向同一个结论：乘加单元涨得比喂数据的路径快，旧写法会在新卡上等搬运。全部是主编按规格做的估算，计算见代码。
 
@@ -198,7 +198,7 @@ H100 tile sweep: 32x32->256.0 | 64x64->128.0 | 64x128->96.0 | 64x256->80.0 | 128
 
 三笔账合起来：峰值涨幅（7.92×）大于 HBM 带宽涨幅（3.72×），脊点右移 2.13×；每 SM 乘加速率每代翻倍，旧指令的发射节奏和共享内存读取带宽跟着翻倍。这也是为什么只看 HBM 脊点判断「计算受限」的大 GEMM 在新卡上仍可能利用率不高——卡住 Tensor Core 的往往是片上的发射间隔或共享内存读取。放进时间账：第一笔账对应 HBM 侧的 $`W_{\text{mem}}`$，第二、三笔对应片上的 $`W_{\text{mem}}`$ 与指令发射空转，kernel 只有按这一代结构重写才能把它们全部喂饱。
 
-## 第 7 章 · 每代要重写的三层：指令、操作数布局、同步与流水
+## 第 7 章 每代要重写的三层：指令、操作数布局、同步与流水
 
 前面几章分别讲了每代的新指令。对写 kernel 的人来说，问题是：从上一代搬到下一代，要改哪些地方，哪些可以保留。本章把要改的东西分成三层，逐层对照四代，再说明为什么 Hopper 的 kernel 不能原样带到下一代。GEMM 的分块方法交给 GPU-05（[GPU-05｜硬件｜GEMM 逐步优化：从朴素循环到 warp 分块](./05-gemm.md)），CUTLASS、Triton 的抽象交给 GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)），本章只讲每代必须改的部分。
 
@@ -224,7 +224,7 @@ Ampere 风格的流水，CUTLASS 文档描述为两级双缓冲：共享内存�
 
 放进时间账：三层里，指令层决定 $`T_{\text{compute}}`$ 能不能到峰值，布局层和流水层决定 $`W_{\text{mem}}`$ 能藏掉多少。即便只调用现成库，也不能以为换了新卡就能全自动吃到红利——库里往往只有热点算子按新架构重写过，其余算子仍在跑旧的通用实现，上线前必须用 profiler 把热点 kernel 名称和目标架构逐个拉出来核对。
 
-## 第 8 章 · 五步案例：为 Ampere 写的注意力 kernel 在 H100 上只用到 35%
+## 第 8 章 五步案例：为 Ampere 写的注意力 kernel 在 H100 上只用到 35%
 
 本章用一个有公开前后数字的案例走完五步：FlashAttention-2 是按 Ampere 的写法实现的注意力 kernel，放到 H100 上利用率只有 35%；FlashAttention-3 按 Hopper 的指令和流水重写后，FP16 最高到 740 TFLOPs/s。选注意力而不选 GEMM，是因为它有论文给出的逐项消融数据，每一步改动带来多少收益都能对上。数字全部来自 FlashAttention-3 论文，注意力 kernel 的算法本身交给 GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）。
 
@@ -265,7 +265,7 @@ Combined ablation gain vs pipeline-only: +16.0% TFLOPS (-13.8% time)
 
 放进时间账：FlashAttention-2 在 H100 上的大部分时间是 $`W_{\text{mem}}`$（搬运和计算串行）加上 softmax 占住的停顿；FlashAttention-3 用 TMA 和 warp 分工把 $`W_{\text{mem}}`$ 藏到 $`T_{\text{compute}}`$ 后面，用乒乓把慢 253.6 倍的 SFU 指数计算藏到另一个 warpgroup 的矩阵乘后面，利用率从 35.0% 跃升到 74.8%。
 
-## 第 9 章 · 代际对照表：把四代压到一张表里，拿到下一代规格时照着填
+## 第 9 章 代际对照表：把四代压到一张表里，拿到下一代规格时照着填
 
 前八章分散给出了各代的规格、指令和写法。本章把它们压成一张表，按同一口径逐行对照，并说明拿到下一代 GPU 的规格时，这张表的每一行该去哪里找、怎样核对。表里的数都已在前文给出来源；只有反推的时钟和每 SM 速率是主编推算，已在各章注明。
 
@@ -287,7 +287,7 @@ SM 数：V100 80[[2]](https://images.nvidia.com/content/volta-architecture/pdf/v
 
 放进时间账：表里前半部分给出每代的 $`T_{\text{compute}}`$ 下限和 $`W_{\text{mem}}`$ 门槛（脊点），后半部分给出藏起 $`W_{\text{mem}}`$ 的手段。拿到新一代硬件规格时，不能只填规格那几行就按峰值估算升级收益——峰值只是下限，必须把指令、搬运、同步与 kernel 结构每一行都填满，再补上同口径的实测数字和测量条件。
 
-## 第 10 章 · 上线前核对清单与自测
+## 第 10 章：上线前核对清单与自测
 
 前九章沿着“乘加单元每代变快、喂数据的路径要跟着重写”展开：第 1 章换算每 SM 的乘加速率，第 2 到 5 章逐代讲 Volta、Turing、Ampere、Hopper 改了什么，第 6 章算三笔账，第 7 章把要重写的东西分成三层，第 8 章用 FlashAttention 走了一轮五步，第 9 章压成一张代际对照表。本章把这些变成上线前的核对清单，再给出练习和自测题。
 

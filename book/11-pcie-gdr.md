@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）处理了显存的分配和碎片。本篇处理 $`W_{\text{host}}`$ 里链路这一段：GPU 和主机内存、网卡、存储之间搬数据时的等待；跨机通信经主机中转时，这段等待还会叠到 $`W_{\text{comm}}`$ 上。链路理顺后，下一个问题是多个作业怎么共享 GPU，交给 GPU-12（[GPU-12｜系统｜MIG、MPS 与容器](./12-sharing.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **PCIe 的天花板按单向、编码后算**。Gen5 x16 每个方向 63.015 GB/s，H100 的显存带宽约是它的 47.6 倍；再扣 TLP 包头与数据链路层约 8% 到 10% 的流控开销，实际目标应取规格、负载下实际协商的代际宽度和同型号实测三者中最小的（第 1 章）[[1]](https://en.wikipedia.org/wiki/PCI_Express)[[2]](https://www.cl.cam.ac.uk/research/srg/netos/projects/pcie-bench/neugebauer2018understanding.pdf)。
 - **`topo -m` 填的是符号，不是距离**。`NV#`、`PIX`、`PXB`、`PHB`、`NODE`、`SYS` 按路径经过的部件区分；`NCCL_P2P_LEVEL` 用同一套符号定义 P2P 的最大距离，超出就经主机内存中转（第 2 章）[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)[[4]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-03（[GPU-03｜硬件｜CUDA 编程模型：线程层级、stream 与编译链](./03-cuda.md)）讲 pinned 内存和异步拷贝在编程模型里的用法，本篇讲拷贝走的那条物理链路。GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）讲显存本身的管理。GPU-12（[GPU-12｜系统｜MIG、MPS 与容器](./12-sharing.md)）讲多个作业共享 GPU。GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）讲卡间的 NVLink 和 NVSwitch，GPU-17（[GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md)）讲跨机的 RDMA 网络，两篇都会用到本篇的拓扑读法和 GPUDirect RDMA。
 
-## 第 1 章 · 主机链路的天花板：PCIe 每代带宽怎么读
+## 第 1 章 主机链路的天花板：PCIe 各代带宽的换算口径
 
 GPU-10 把显存内部的等待理清了。本章往外走一层：数据从 CPU 内存、网卡、硬盘进到显存，都要过 PCIe。先把这条链路的天花板算清，后面七章讲的拓扑、NUMA、IOMMU、GPUDirect 和 ACS，都在解释实测为什么到不了天花板。
 
@@ -30,7 +30,7 @@ GPU-10 把显存内部的等待理清了。本章往外走一层：数据从 CPU
 
 PCIe 每代把单条通道（lane）的传输速率翻倍：Gen3 是 8.0 GT/s，Gen4 是 16.0 GT/s，Gen5 是 32.0 GT/s，Gen6 进一步升级到 64.0 GT/s PAM4 调制与 256 字节定长 FLIT 帧[[1]](https://en.wikipedia.org/wiki/PCI_Express)。PCIe 3.0/4.0/5.0 统一使用 `128b/130b` 物理层编码，线路编码开销仅约 1.54%（$`2/130`$）；Gen6 则通过 236 B 有效载荷 / 256 B FLIT（含 FEC 与 CRC）实现高信号完整性。汇总 x16 槽位各代单向编码后带宽（与 [`sim_pcie_bw.py`](../11-pcie-gdr/sim_pcie_bw.py) `peak` 子命令一致）[[1]](https://en.wikipedia.org/wiki/PCI_Express)：
 
-| PCIe 代际 | 单 lane 线速 | 编码 / 帧方案 | x16 原始线速 | x16 单向编码后上限 | 相对 Gen5 倍数 |
+| PCIe 代际 | 单 lane 线速 | 编码与帧方案 | x16 原始线速 | x16 单向编码后上限 | 相对 Gen5 倍数 |
 |---|---|---|---|---|---|
 | PCIe Gen3 | 8.0 GT/s | `128b/130b` | 16.000 GB/s | 15.754 GB/s | 0.25× |
 | PCIe Gen4 | 16.0 GT/s | `128b/130b` | 32.000 GB/s | 31.508 GB/s | 0.50× |
@@ -72,13 +72,13 @@ Neugebauer 等人当年的实测来自 PCIe 3.0 平台[[2]](https://www.cl.cam.a
 - **负载下** `nvidia-smi -q` 中 `GPU Link` 的 `Current` 对应的速率与宽度[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)；
 - 同型号健康机器上用 pinned 内存跑 CUDA `bandwidthTest` 测得的 H2D/D2H 实测值[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)。
 
-## 第 2 章 · 拓扑：topo -m 的六种连接与 NCCL 的 P2P 判定
+## 第 2 章 拓扑：topo -m 的六种连接与 NCCL 的 P2P 判定
 
 第 1 章算的是一条链路的天花板。一台 8 卡机器里，两张卡之间、卡和网卡之间走的路各不相同：有的只过一个 PCIe switch，有的要绕到 CPU，有的还要跨 socket。本章讲怎么读出每一对设备之间走哪条路，以及 NCCL 据此决定要不要用点对点（P2P）传输。
 
 ### `topo -m` 的图例：六种连接，按经过的部件分
 
-`nvidia-smi topo -m` 打印所有 GPU 和网卡之间的连接矩阵，以及每张 GPU 的 CPU 和内存亲和性[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。矩阵里填的不是距离数值，而是按经过硬件部件由近到远排列的六种符号[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)：
+`nvidia-smi topo -m` 打印所有 GPU 和网卡之间的连接矩阵，以及每张 GPU 的 CPU 和内存亲和性[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。矩阵里填入的六种连接符号按经过硬件部件由近到远排列，直观标明数据路径跨越的层级[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)：
 
 - **`NV#`**：经过 `#` 条绑定在一起的 NVLink（如 `NV18`）。
 - **`PIX`**：最多只经过一个 PCIe switch。
@@ -125,7 +125,7 @@ GPU -> 最近 NIC 亲和（NCCL_NET_GDR_LEVEL=PIX）：
 - **`nvidia-smi topo -p2p p`（PCIe）与 `-p2p n`（NVLink）**：核对非对角线状态是否为 `OK`[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)。
 - **`NCCL_TOPO_DUMP_FILE=/tmp/nccl_topo.xml`**：导出 NCCL 自己从 `/sys` 探测到的拓扑 XML 与 `topo -m` 比对[[4]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。容器或虚拟机若没挂好 `/sys` 或暴露的是虚拟拓扑，NCCL 会误判 GPU 与网卡的物理邻近关系并选出次优路径[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)，遇到“裸机快、容器慢”时先对比这两份文件。
 
-## 第 3 章 · NUMA：设备读远端内存时的折损与绑核
+## 第 3 章 NUMA：设备读远端内存时的折损与绑核
 
 第 2 章的 `NODE` 和 `SYS` 两种连接都和 NUMA 有关。双路服务器上，每颗 CPU 带着自己的内存控制器和 PCIe 根复合体。GPU 或网卡挂在哪颗 CPU 下，它访问那颗 CPU 的内存就是本地，访问另一颗的就要过 socket 之间的互连[[2]](https://www.cl.cam.ac.uk/research/srg/netos/projects/pcie-bench/neugebauer2018understanding.pdf)。本章讲这种不对称有多大，以及怎么用绑核把它消掉。
 
@@ -148,17 +148,17 @@ H2D 拷贝是 GPU 拷贝引擎从主机内存做 DMA 读，D2H 则是 DMA 写。
 
 绑核时切忌只用 `taskset` 或 `--cpunodebind` 绑 CPU 而不绑内存——那样 pinned 缓冲区仍按默认策略分配，很容易落到另一颗 CPU 的内存上，导致拷贝带宽纹丝不动。正确做法是在分配 pinned 缓冲区之前，用 `numactl` 同时指定 `--cpunodebind` 和 `--membind`[[13]](https://man7.org/linux/man-pages/man8/numactl.8.html)，确认 DataLoader worker 继承了绑定，再用 `numastat` 复核进程内存落点。
 
-## 第 4 章 · pinned 内存与 IOMMU：DMA 地址这一关
+## 第 4 章 pinned 内存与 IOMMU：DMA 地址这一关
 
 第 3 章解决了内存放在哪个节点。本章看另一件事：设备做 DMA 时用的是什么地址，这个地址要不要翻译。pinned 内存决定主机页能不能被设备直接访问；IOMMU 决定设备发出的地址要不要再查一次表。两者都影响 H2D 的速度，IOMMU 还关系到 P2P 的正确性。
 
-### pinned 内存：为什么比可分页内存快，以及别滥用
+### pinned 内存：高于可分页内存的带宽来源与使用边界
 
 CUDA Best Practices Guide 明确指出：页锁定（pinned）内存的主机与设备传输带宽最高（PCIe Gen3 x16 上约 12 GB/s）[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)。两者的本质差别在 DMA 能否直接访问目标物理页：
 - **可分页内存（pageable）**：操作系统随时可能把虚拟页换出或迁移物理地址，GPU 的拷贝引擎不能直接对它做 DMA。驱动必须先由 CPU 把数据 `memcpy` 到一块内部预留的 pinned 中转缓冲（staging buffer），再由 GPU DMA 搬进显存；大块拷贝虽然会切成若干 chunk 做流水重叠，但整条通路同时受限于 CPU 内存复制速度与 PCIe DMA 速度，吞吐明显落后于直拷（可用 `sim_pcie_bw.py pinned` 对比不同主机 `memcpy` 带宽下的落差）。
 - **pinned 内存**：通过 `cudaHostAlloc()` 分配，或对已有缓冲区调用 `cudaHostRegister()` 就地锁页[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)，物理页框被钉死在内存中，GPU 拷贝引擎直接发起 DMA，既省掉一次 CPU `memcpy`，也使 `cudaMemcpyAsync` 真正具备异步重叠能力（详见 GPU-03 第 7 章）。
 
-同时要注意 pinned 内存是稀缺资源，锁得过多会压缩 OS 可换出页、拖累整机页缓存和进程调度，且 `cudaHostAlloc` / `cudaHostRegister` 本身涉及内核页表操作、开销很重[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)。实践上应预分配固定大小的 pinned 池（如 PyTorch DataLoader 开 `pin_memory=True`）反复复用，绝不在训练热循环里每步现分配现释放。
+同时要注意 pinned 内存是稀缺资源，锁得过多会压缩 OS 可换出页、拖累整机页缓存和进程调度，且 `cudaHostAlloc` 与 `cudaHostRegister` 本身涉及内核页表操作、开销很重[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)。实践上应预分配固定大小的 pinned 池（如 PyTorch DataLoader 开 `pin_memory=True`）反复复用，绝不在训练热循环里每步现分配现释放。
 
 ### IOMMU：小块读降速之外，裸机 P2P 首要是正确性
 
@@ -182,7 +182,7 @@ dmesg | grep -i -E "iommu|dmar|default domain"
 
 内核启动参数加入 `iommu=pt`（等价于 `iommu.passthrough=1`）即可让裸机 DMA 默认走直通模式绕过地址翻译[[14]](https://docs.kernel.org/admin-guide/kernel-parameters.html)；改完重启后用上面命令复核输出为 `Passthrough`（或无翻译域），再跑第 7 章的 P2P 校验。
 
-## 第 5 章 · GPUDirect RDMA：网卡直接读写显存
+## 第 5 章 GPUDirect RDMA：网卡直接读写显存
 
 前四章讲的都是 GPU 和主机内存之间的路。跨机通信时，数据要从网卡进显存，或从显存发给网卡。如果中间先落一次主机内存，$`W_{\text{host}}`$ 就会直接叠到 $`W_{\text{comm}}`$ 上。本章讲 GPUDirect RDMA 怎么省掉这一跳，以及它对拓扑和软件的要求。
 
@@ -208,7 +208,7 @@ NCCL 通过 `NCCL_NET_GDR_LEVEL` 决定在多远的距离内启用 GPUDirect RDM
 3. 检查启动脚本中的 `NCCL_IB_HCA` 与 rank 绑核配置，确保每张 GPU 优先使用同一 PCIe switch 下的本地网卡，不出现 0 号卡去抢 7 号卡对应网卡的错位；
 4. 开启 `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET` 抽查初始化日志，确认出现 `GDRDMA` 启用记录而非 `NET/IB` 回退到主机缓冲。
 
-## 第 6 章 · GPUDirect Storage：存储直接写进显存
+## 第 6 章 GPUDirect Storage：存储直接写进显存
 
 第 5 章把网卡和显存之间的中转省掉了。存储是另一条进显存的路：训练数据、checkpoint、推理时换入的权重，都要从 NVMe 或网络文件系统读进来。本章讲 GPUDirect Storage（GDS）省掉的是什么、什么情况下会悄悄退回老路，以及怎么核对。
 
@@ -220,21 +220,21 @@ NCCL 通过 `NCCL_NET_GDR_LEVEL` 决定在多远的距离内启用 GPUDirect RDM
 
 ### 兼容模式：能跑，但没直达
 
-GDS 提供了兼容模式：一旦底层文件系统（如未启用 O_DIRECT 支持或不在兼容列表内）、内核驱动或目标缓冲区类型（例如 CUDA 托管内存 `cudaMallocManaged` 或系统普通分配内存）不满足要求，cuFile 会静默退回普通 POSIX 读写并经主机内存 bounce buffer 中转，程序照跑不报错[[16]](https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html)。所以“代码改用了 cuFile”绝不等于“数据真走了 GDS”，落地验收必须查三处[[7]](https://docs.nvidia.com/gpudirect-storage/pdf/troubleshooting-guide.pdf)：
+GDS 提供了兼容模式：一旦底层文件系统（如未启用 O_DIRECT 支持或不在兼容列表内）、内核驱动或目标缓冲区类型（例如 CUDA 托管内存 `cudaMallocManaged` 或系统普通分配内存）不满足要求，cuFile 会静默退回普通 POSIX 读写并经主机内存 bounce buffer 中转，程序照跑不报错[[16]](https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html)。所以“代码改用了 cuFile”绝不等于“数据真走了 GDS”，上线验收必须逐一核查以下三处[[7]](https://docs.nvidia.com/gpudirect-storage/pdf/troubleshooting-guide.pdf)：
 
 - **环境体检**：运行 `gdscheck.py -p`，核对平台内核、NVMe/Weka/Lustre/NFS 驱动支持状态以及 `allow_compat_mode` 开关；同时用 `lspci -t` 核对 GPU 与本地 NVMe 是否挂在同一个 PCIe switch 下[[15]](https://docs.nvidia.com/gpudirect-storage/pdf/design-guide.pdf)。
 - **对照组实测**：检查 `/etc/cufile.json` 中的 `allow_compat_mode`，用 `CUFILE_FORCE_COMPAT_MODE=1` 强制走兼容模式，与关闭该变量时的 `gdsio` 或 checkpoint 读取吞吐、主机 CPU 占用做 A/B 对照——如果两者读速和 CPU 占用几乎一致，八成是已经悄悄退回兼容路径。
 - **日志核验**：查看运行时生成的 `cufile.log`，一旦出现 `cufile IO mode: POSIX` 字样，即确凿证明本次 I/O 退回了 POSIX 兼容模式，需按日志给出的原因逐项排查文件系统挂载参数或缓冲注册方式。
 
-另外，切忌在没有先看 profiler 时间线（GPU-14）的情况下盲目上 GDS：很多训练任务读数据慢，瓶颈并不在磁盘搬运到显存，而在 CPU 侧图像/视频解码、文本 tokenize 或数据增强。如果 CPU 预处理已经堵死了 DataLoader，把存储读写换成 GDS 端到端步时间也不会动；只有在确认纯读取大文件（如几十到上百 GB 的模型权重与 checkpoint 加载）卡在主机内存拷贝带宽或页缓存抖动时，GDS 才能打出立竿见影的收益。
+另外，切忌在没有先看 profiler 时间线（GPU-14）的情况下盲目上 GDS：很多训练任务读数据慢，瓶颈并不在磁盘搬运到显存，而在 CPU 侧的图像与视频解码、文本 tokenize 或数据增强。如果 CPU 预处理已经堵死了 DataLoader，把存储读写换成 GDS 端到端步时间也不会动；只有在确认纯读取大文件（如几十到上百 GB 的模型权重与 checkpoint 加载）卡在主机内存拷贝带宽或页缓存抖动时，GDS 才能打出立竿见影的收益。
 
-## 第 7 章 · ACS：P2P 被绕到根复合体
+## 第 7 章 ACS：P2P 被绕到根复合体
 
 第 4 章讲了 IOMMU 让裸机 P2P 出错的情况。NCCL 排障文档把 P2P 问题的两大根因归为裸机 IOMMU 与 PCIe 访问控制服务（ACS）[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)。
 
 ### ACS 把 switch 内的 P2P 流量改道
 
-没开 ACS 时，同一个 PCIe switch 下两张卡的读写直接在 switch 内部转发，兑现 `PIX`/`PXB` 的拓扑优势。打开 ACS 后，switch 会强制把所有 PCIe P2P 流量先上行重定向回 CPU 根复合体，经 IOMMU / 根复合体做访问检查后再下行折返到目标卡——不仅白白把一跳变成三跳、把有效带宽腰斩甚至打成零头，在部分主板上还会直接触发死锁或 NCCL 挂起[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)。最坑的是 `nvidia-smi topo -m` 只看物理 PCIe 树拓扑、完全看不出 ACS 改道：表里明明写着 `PIX`，实际流量却在绕 `PHB`。
+没开 ACS 时，同一个 PCIe switch 下两张卡的读写直接在 switch 内部转发，兑现 `PIX` 与 `PXB` 的拓扑优势。打开 ACS 后，switch 会强制把所有 PCIe P2P 流量先上行重定向回 CPU 根复合体，经 IOMMU / 根复合体做访问检查后再下行折返到目标卡——不仅白白把一跳变成三跳、把有效带宽腰斩甚至打成零头，在部分主板上还会直接触发死锁或 NCCL 挂起[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)。最坑的是 `nvidia-smi topo -m` 只看物理 PCIe 树拓扑、完全看不出 ACS 改道：表里明明写着 `PIX`，实际流量却在绕 `PHB`。
 
 排查这类“拓扑正常却 P2P 奇慢或卡死”的故障，有一个立竿见影的对照实验：先设 `NCCL_P2P_DISABLE=1` 临时禁用 P2P 重跑一次通信测试。如果关掉 P2P 之后作业立刻不再挂起、甚至速度比开着 P2P 更快，几乎可以锁定根因就在裸机 IOMMU 翻译（第 4 章）或 PCIe switch 的 ACS 开关上。
 
@@ -256,7 +256,7 @@ sudo setpci -s 03:00.0 ECAP_ACS+0x6.w=0000
 ./nvbandwidth -t device_to_device_memcpy_read_ce
 ```
 
-## 第 8 章 · 两类机器：DGX H100 与 GH200 的主机链路
+## 第 8 章 两类机器：DGX H100 与 GH200 的主机链路
 
 前七章的方法对任何机器都适用。本章拿两台公开资料齐全的机器练手：DGX H100 是 8 卡双路 CPU 的经典训练节点，GH200 把 CPU 和 GPU 放进同一块超级芯片。两者的主机链路形态不同，排查 $`W_{\text{host}}`$ 的重心也跟着变。
 
@@ -270,11 +270,11 @@ DGX H100 用户指南列出的核心硬件[[9]](https://docs.nvidia.com/dgx/dgxh
 
 ### GH200：CPU 和 GPU 之间换成了 NVLink-C2C
 
-GH200 把 72 核 Grace CPU 和 Hopper GPU 集成在同一块超级芯片模组上，两者之间不再走 PCIe，而是通过 **NVLink-C2C** 高速一致性互连直连[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)。厂商标称一致性接口带宽 900 GB/s，是 PCIe Gen5 的 7 倍[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)——拿第 1 章的规范值一核对即可验证口径：PCIe Gen5 x16 双向编码后约 126 GB/s，$`900 / 126 \approx 7.1`$，由此可知 900 GB/s 是双向合计口径，和单向 H2D 比较时应按单向 450 GB/s 预算。GH200 同时向软件暴露 CPU LPDDR5X 与 GPU HBM3 之间硬件一致的统一地址空间（单模组合计最高 624 GB 快速内存）[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)，传统架构里昂贵的 pinned 中转与整块 H2D 搬运代价大幅缩小，$`W_{\text{host}}`$ 的排查重心随之转向外置网卡/存储接入以及热数据在 HBM3 与 Grace 内存之间的放置策略（避免高频权重或 KV cache 落在带宽更低的主机内存侧）。
+GH200 把 72 核 Grace CPU 和 Hopper GPU 集成在同一块超级芯片模组上，两者之间不再走 PCIe，而是通过 **NVLink-C2C** 高速一致性互连直连[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)。厂商标称一致性接口带宽 900 GB/s，是 PCIe Gen5 的 7 倍[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)——拿第 1 章的规范值一核对即可验证口径：PCIe Gen5 x16 双向编码后约 126 GB/s，$`900 / 126 \approx 7.1`$，由此可知 900 GB/s 是双向合计口径，和单向 H2D 比较时应按单向 450 GB/s 预算。GH200 同时向软件暴露 CPU LPDDR5X 与 GPU HBM3 之间硬件一致的统一地址空间（单模组合计最高 624 GB 快速内存）[[10]](https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/)，传统架构里昂贵的 pinned 中转与整块 H2D 搬运代价大幅缩小，$`W_{\text{host}}`$ 的排查重心随之转向外置网卡与存储设备的接入路径，以及热数据在 HBM3 与 Grace 内存之间的放置策略（避免高频权重或 KV cache 落在带宽更低的主机内存侧）。
 
 无论拿到的是 DGX H100、OEM HGX 还是 GH200，绝不要把整机厂商的出厂状态当成“已经调优完毕”：同一型号不同批次的节点，只要 BIOS 版本、内核启动参数或操作系统镜像稍有差别，IOMMU 翻译模式、PCIe MPS 大小或 switch 的 ACS 开关就可能悄悄漂移，而 `nvidia-smi topo -m` 打印出来的矩阵看起来完全一模一样。每台新机上架前都应跑一遍第 9 章巡检并与同型号健康基线比对存档。
 
-## 第 9 章 · 上线前核对清单、代码练习与自测
+## 第 9 章：上线前核对清单、代码练习与自测
 
 把前八章的链路速率、拓扑、NUMA、IOMMU、ACS 和 GPUDirect 检查压成上线巡检清单，再用配套 CPU 模拟器亲手算一遍 PCIe 协议上限和符号拓扑分类。
 

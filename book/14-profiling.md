@@ -8,13 +8,13 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）讲完了单机内卡与卡之间的互连。本篇给出测量这本账的工具：时间线上的空隙记在 $`W_{\text{host}}`$ 和 $`W_{\text{idle}}`$，单个核的瓶颈归到 $`T_{\text{compute}}`$ 或 $`W_{\text{mem}}`$。工具有了，下一个问题是 PyTorch 运行时本身怎样产生这些空隙和热点，交给 GPU-15（[GPU-15｜单机｜PyTorch 运行时](./15-runtime.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **GPU 利用率只说明有没有 kernel 在跑**。它统计采样周期内至少有一个 kernel 执行的时间占比，不看用了多少 SM（第 1 章）[[1]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。
 - **时间线只抓稳态的一段**。用 `--capture-range` 或 NVTX 限定范围，`nsys stats` 生成 kernel、API 和逐条时间线三类表，算空隙必须用带起始时间戳的逐条记录做区间并集（第 2 章）[[2]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。
 - **先填空隙，再抠核**。空隙分同步、发射、CPU 三类；V100 上 2.9 µs 的短核逐个同步时每个花 9.6 µs，用 CUDA Graph 降到 3.4 µs（第 3 章）[[3]](https://developer.nvidia.com/blog/cuda-graphs/)。
 - **`ncu` 会把核重放多遍**。显存能恢复，L1/L2 缓存不能；默认串行执行并锁定时钟，因此时长以 `nsys` 为准，`ncu` 只看比例与瓶颈类型（第 4 章）[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
-- **读 `ncu` 报告按 SOL → 占用率 → stall 原因的顺序**。`long_scoreboard` 主导代表访存延迟受限，不一定是显存带宽打满（第 5 章）[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
+- **读 `ncu` 报告按 SOL、占用率、stall 原因的顺序展开**。`long_scoreboard` 主导代表访存延迟受限，很多时候显存带宽其实尚未用满（第 5 章）[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
 - **Roofline 屋顶按实际精度选**。H100 SXM 稠密 BF16 脊点约 295.2 FLOP/byte，FP8 约 590.7，非 Tensor 的 FP32 只有 20.0（第 6 章）[[5]](https://www.nvidia.com/en-us/data-center/h100/)[[6]](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/EECS-2008-134.html)。
 - **常驻监控看 SM Activity 和 Tensor Activity**。SM Activity 0.8 以上是用好 GPU 的必要条件；DCGM 采集 profiling 指标时会与 Nsight 冲突，抓数前先 `dcgmi profile --pause`（第 8 章）[[7]](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html)。
 
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）讲 Roofline 和三类瓶颈的原理，本篇讲怎样用工具测出来。GPU-04（[GPU-04｜硬件｜访存与归约：合并访存、共享内存与 warp 归约](./04-memory.md)）和 GPU-05（[GPU-05｜硬件｜GEMM 逐步优化：从朴素循环到 warp 分块](./05-gemm.md)）讲访存和 GEMM 的具体优化，`ncu` 报告指出的问题在那里改。GPU-15（[GPU-15｜单机｜PyTorch 运行时](./15-runtime.md)）讲 PyTorch 运行时，GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）讲单机验收，GPU-20（[GPU-20｜集群｜可靠性与可观测：故障、静默错误与 checkpoint](./20-reliability.md)）讲集群可观测性。
 
-## 第 1 章 · 先问时间去哪了：四种工具各看一层
+## 第 1 章 先问时间去哪了：四种工具各看一层
 
 前面几篇已经理清了单卡算力、显存、主机链路和多卡互连的天花板。实际调优时，第一步是量清一次训练或推理的时间到底花在哪里。这一步有四种互补工具，分别对应从宏观到微观的四个层次，顺序必须由粗到细。
 
@@ -41,7 +41,7 @@
 
 ![四种工具各看一层：利用率只说明有没有 kernel 在跑](assets/14-profiling/fig-02.svg)
 
-## 第 2 章 · Nsight Systems：抓一段干净的时间线
+## 第 2 章 Nsight Systems：抓一段干净的时间线
 
 时间线是整个性能分析的起点。抓得太长，报告动辄几 GB、打开缓慢，初始化和编译阶段的热身开销也会把统计表彻底污染；抓得太短，又看不到稳态周期。
 
@@ -50,7 +50,7 @@
 基本用法是 `nsys profile -t cuda,nvtx -o 报告名 python train.py`，`-t` 可按需组合 `cuda`、`nvtx`、`osrt`、`cudnn`、`cublas` 等追踪层[[2]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。在 `torchrun` 多卡训练里，通常只给 local rank 0 包上 `nsys`、其余 rank 正常跑，以免 8 份海量 trace 同时写盘拖慢节点[[2]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。
 
 限定稳态窗口常用两种办法[[2]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)：
-- **`--capture-range=cudaProfilerApi`**：跳过前几步热身后，在稳态循环里用 `torch.cuda.cudart().cudaProfilerStart()` / `cudaProfilerStop()` 圈出 2–3 步；
+- **`--capture-range=cudaProfilerApi`**：跳过前几步热身后，在稳态循环里用 `torch.cuda.cudart().cudaProfilerStart()` 和 `cudaProfilerStop()` 圈出 2–3 步；
 - **`--capture-range=nvtx`**：在已埋好 NVTX 标注的代码上直接按 range 名称触发启停。
 
 ### 三类统计表与区间并集对账
@@ -88,7 +88,7 @@ python3 ../14-profiling/sim_prof_parse.py nsys --csv ../14-profiling/sample_nsys
 
 ![nsys：只抓稳态一段，空隙要用逐条记录算](assets/14-profiling/fig-03.svg)
 
-## 第 3 章 · 读时间线：同步、发射和 CPU 三种空隙
+## 第 3 章 读时间线：同步、发射和 CPU 三种空隙
 
 时间线上 GPU 轨出现空白时，千万不要急着去优化单个 kernel——核越快、空白占比反而越大，整步耗时纹丝不动。先把 CPU 线程轨和 GPU 轨上下对齐，按 CPU 轨正在做的事把空隙分成三类：
 
@@ -106,11 +106,11 @@ NVIDIA 的 CUDA Graphs 博客给出了一组经典实测（V100、CUDA 10.1）[[
 
 ![2.9 µs 的短核：逐个同步时每个 9.6 µs，CUDA Graph 降到 3.4 µs](assets/14-profiling/fig-04.svg)
 
-## 第 4 章 · Nsight Compute：重放、开销和权限
+## 第 4 章 Nsight Compute：重放、开销和权限
 
 时间线空隙处理干净后，从 `cuda_gpu_kern_sum` 挑出耗时最靠前的几个热点核，交给 Nsight Compute（`ncu`）深挖内部硬件计数器。理解 `ncu` 的重放机制，就能避开“怎么跑这么慢”和“为什么和 `nsys` 时长对不上”两个高频困惑。
 
-### 为什么要重放，以及缓存为何无法还原
+### 内核重放机制与缓存状态差异
 
 GPU 硬件一次能同时采集的计数器组有限，软件插桩计数器更会大幅拉长执行，因此 `--set full` 的全部指标不可能在一遍里收齐[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。默认的 **kernel replay** 会把同一个核自动重放多遍：第一遍前备份该核可能触及的显存内容，后续每一遍开始前把被改写过的显存还原，保证每遍输入一致；但 **L1、L2 缓存状态无法回滚**[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)，所以后面几遍常因缓存变热而比第一遍快（加 `--cache-control all` 可在每遍重放前主动刷空缓存以换取最高可复现性[[9]](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)）。
 
@@ -118,13 +118,13 @@ GPU 硬件一次能同时采集的计数器组有限，软件插桩计数器更�
 
 | 重放模式（`--replay-mode`） | 工作方式 | 适用场景与主要约束 |
 |---|---|---|
-| `kernel`（默认） | 仅针对命中的单个核保存/还原显存并重放多遍 | 绝大多数独立算子；L1/L2 缓存无法还原，默认串行化执行 |
+| `kernel`（默认） | 仅针对命中的单个核保存与还原显存并重放多遍 | 绝大多数独立算子；L1/L2 缓存无法还原，默认串行化执行 |
 | `application` | 重复启动整支目标程序，每次运行收一部分计数器 | 需要贴近整程上下文状态，要求 kernel 启动顺序与显存分配完全确定 |
 | `range` | 捕获一整段指定范围内的 API 与并发核，整段一起重放 | 存在多流并发依赖、协作组或通信同步（单独串行重放会死锁）的核 |
 
 如果某个多流生产者-消费者核或含设备间同步的通信核在默认 `kernel` 模式下直接卡死，不要误以为程序本身有死锁，换到 `range` 重放模式即可正常采集。
 
-### 为什么 `ncu` 的耗时不能直接和 `nsys` 对账
+### `ncu` 耗时与 `nsys` 的口径差异
 
 同一热点核在 `ncu` 里测出的时间往往与 `nsys` 不一致，原因有三点[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)[[9]](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)：
 1. `ncu` 默认把所有核**串行执行**（`nsys` 保留真实多流并发）；
@@ -152,15 +152,15 @@ dcgmi profile --resume
 
 ![ncu 的重放：显存能恢复，缓存不能](assets/14-profiling/fig-05.svg)
 
-## 第 5 章 · 读 `ncu` 报告：SOL、占用率和 stall 原因
+## 第 5 章 读 `ncu` 报告：SOL、占用率和 stall 原因
 
 `ncu --set full` 的报告包含十余个大节，直接按固定三步读下来就能迅速定性，不会迷失在几百个计数器里[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
 
 ### 第一步：GPU Speed Of Light Throughput（SOL）
 
 SOL 用百分比展示计算吞吐（Compute / SM）和访存吞吐（Memory）各自逼近硬件理论峰值的程度，并标出最忙碌的子管线[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)：
-- **Compute SOL 高（如 >= 60%）**：转进 *Compute Workload Analysis*，结合 Tensor Pipe Active 区分是 Tensor Core 打满（`TENSOR`）还是 FP32/INT/SFU 管线打满（`COMPUTE`）；
-- **Memory SOL 高（如 >= 60%）**：转进 *Memory Workload Analysis*，排查究竟是 HBM/L2 带宽用尽、缓存命中率低，还是访存指令发射打满（`MEM`）；
+- **Compute SOL 高（如 >= 60%）**：转进 *Compute Workload Analysis*，结合 Tensor Pipe Active 区分是 Tensor Core 满载（`TENSOR`）还是 FP32/INT/SFU 管线满载（`COMPUTE`）；
+- **Memory SOL 高（如 >= 60%）**：转进 *Memory Workload Analysis*，排查究竟是 HBM/L2 带宽用尽、缓存命中率低，还是访存指令发射满载（`MEM`）；
 - **两侧 SOL 都不高（均 < 60%）**：既没算满也没搬满，说明核被延迟或低并行度卡在了屋顶下方（`LATENCY`），立刻看第二步和第三步。
 
 ### 第二步：Occupancy（占用率）
@@ -170,7 +170,7 @@ SOL 用百分比展示计算吞吐（Compute / SM）和访存吞吐（Memory）�
 ### 第三步：Warp State Statistics（stall 原因）
 
 Warp State Statistics 给出 warp 每周期停顿在哪些具体原因上[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)，抓排名前两三项即可看清本质：
-- **`long_scoreboard`**：warp 正在等待一次 L1TEX 长延迟访存（global/local/texture）返回结果[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。这里极易误判：看到 `long_scoreboard` 排第一并不自动等于“显存带宽打满”——如果 SOL-Memory 本身并不高，说明问题在**访存延迟藏不住**，盲目压缩数据字节数未必提速，应优先通过增加并行 warp、循环展开（ILP）或软件流水预取来隐藏延迟[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
+- **`long_scoreboard`**：warp 正在等待一次 L1TEX 长延迟访存（global/local/texture）返回结果[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。这里极易误判：看到 `long_scoreboard` 排第一并不自动等于“显存带宽用满”——如果 SOL-Memory 本身并不高，说明问题在**访存延迟藏不住**，盲目压缩数据字节数未必提速，应优先通过增加并行 warp、循环展开（ILP）或软件流水预取来隐藏延迟[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
 - **`math_pipe_throttle`**：所有就绪 warp 的下一条指令都排队等同一条已满载的计算管线，这是典型的算力受限信号[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
 
 ### 三步联读的五分类决策表
@@ -180,14 +180,14 @@ Warp State Statistics 给出 warp 每周期停顿在哪些具体原因上[[4]](h
 | 瓶颈分类 | 典型判据 | Roofline 位置 | 第一优先动作 |
 |---|---|---|---|
 | `LAUNCH` | 大量微核（如单核 < 10 µs）且 `nsys` 见密集发射缝隙 | 核外主机瓶颈 | 算子融合（`torch.compile` / Triton）或 CUDA Graph |
-| `MEM` | `SOL-Memory >= 60%` 且高于 `SOL-Compute` | 撞显存带宽斜坡（脊点左侧） | 合并访存、提升复用/算子融合、降精度减字节 |
+| `MEM` | `SOL-Memory >= 60%` 且高于 `SOL-Compute` | 撞显存带宽斜坡（脊点左侧） | 合并访存、提升复用与算子融合、降精度减字节 |
 | `TENSOR` | `SOL-Compute >= 60%` 且 `Tensor Pipe Active >= 40%` | 逼近 Tensor Core 算力屋顶 | 已接近硬件上限；进一步收益靠换 FP8/FP4 或算法剪枝 |
 | `COMPUTE` | `SOL-Compute >= 60%` 且 `Tensor Pipe Active < 40%` | 逼近非 Tensor 算力屋顶 | 检查是否可改走 Tensor Core、消冗余 SFU/标量指令 |
 | `LATENCY` | Compute 与 Memory SOL 均 < 60%，常伴随低 Occupancy 或高 `long_scoreboard` | 屋顶下方空白区 | 提占用率（控寄存器/SMEM）、循环展开或软件流水藏延迟 |
 
 ![读 ncu 报告：SOL、占用率、stall 原因](assets/14-profiling/fig-06.svg)
 
-## 第 6 章 · Roofline：先算清这个核的上限
+## 第 6 章 Roofline：先算清这个核的上限
 
 `ncu` 给出的百分比都是相对本单元峰值的比例，但一个核**理论上应该撞算力屋顶还是带宽斜坡**，取决于它的算术强度（Arithmetic Intensity，AI）与所选精度对应的 Roofline 脊点。
 
@@ -205,7 +205,7 @@ $$P_{\text{attainable}} = \min\!\big(P_{\text{peak}}(\text{precision}),\; \text{
 
 算两个典型核的落点，同时注意**理论理想算术强度与实测算术强度的差距**：
 - **FP32 向量加法** `c = a + b`：每元素读 8 字节、写 4 字节共 12 字节，做 1 次浮点加，$`\text{AI} = 1/12 \approx 0.083\;\text{FLOP/byte}`$，远在所有脊点左侧，唯一合理的优化目标是把显存带宽推向 3.35 TB/s（或做算子融合把中间写回干掉）。
-- **BF16 $`N \times N`$ 方阵乘法**：计算量 $`2N^3`$，理想读写三个矩阵共 $`3N^2 \times 2 = 6N^2`$ 字节，理想 $`\text{AI} = N / 3`$。$`N = 4096`$ 时约 1,365 FLOP/byte，远高于 295.2，落在 BF16 屋顶右侧，应追求打满 Tensor Core。实际在 `ncu` 的 Roofline 图里看到的实测算术强度通常会低于理想值 $`N/3`$——因为真实分块无法把整个矩阵一次留在片上 L2 或共享内存，缓存驱逐会带来额外的 DRAM 重读字节。如果 `ncu` 显示一个本该高算术强度的核却向左漂到了脊点左侧，说明数据复用失效（分块过小、跨步访问或 L2 命中率低），优先检查分块策略与访存合并，而不是急着改指令流水。
+- **BF16 $`N \times N`$ 方阵乘法**：计算量 $`2N^3`$，理想读写三个矩阵共 $`3N^2 \times 2 = 6N^2`$ 字节，理想 $`\text{AI} = N / 3`$。$`N = 4096`$ 时约 1,365 FLOP/byte，远高于 295.2，落在 BF16 屋顶右侧，应追求跑满 Tensor Core。实际在 `ncu` 的 Roofline 图里看到的实测算术强度通常会低于理想值 $`N/3`$——因为真实分块无法把整个矩阵一次留在片上 L2 或共享内存，缓存驱逐会带来额外的 DRAM 重读字节。如果 `ncu` 显示一个本该高算术强度的核却向左漂到了脊点左侧，说明数据复用失效（分块过小、跨步访问或 L2 命中率低），优先检查分块策略与访存合并，而不是急着改指令流水。
 
 用 [`../14-profiling/sim_prof_parse.py`](../14-profiling/sim_prof_parse.py) 解析 [`sample_ncu_metrics.csv`](../14-profiling/sample_ncu_metrics.csv)，可以看到五分类（`LAUNCH` / `MEM` / `TENSOR` / `COMPUTE` / `LATENCY`）与按精度选脊点的 Roofline 账本完全自洽：
 
@@ -230,7 +230,7 @@ python3 ../14-profiling/sim_prof_parse.py ncu --csv ../14-profiling/sample_ncu_m
 
 ![H100 SXM 的两个脊点：BF16 约 295，FP32 是 20 FLOP/byte](assets/14-profiling/fig-07.svg)
 
-## 第 7 章 · PyTorch profiler 和 NVTX：把 kernel 对回代码
+## 第 7 章 PyTorch profiler 和 NVTX：把 kernel 对回代码
 
 `nsys` 和 `ncu` 呈现的是经过 C++ 模板展开后的底层 kernel 名，很难一眼看出是模型里哪一层调用的。PyTorch profiler 负责把 CUDA 核按算子聚合，NVTX 负责在系统时间线上直接挂出代码阶段名，两者合在一起完成“从硬件时间到源码行”的映射。
 
@@ -265,15 +265,15 @@ print(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=10))
 
 ### NVTX：零负担常驻代码的时间线分段器
 
-NVTX 是跨平台的源码标注库，**不挂分析工具时默认是空操作**，几乎不引入运行时开销，适合长期保留在训练框架的数据加载、前向、反向、优化器边界处[[13]](https://nvidia.github.io/NVTX/)。用 `torch.cuda.nvtx.range_push` / `range_pop` 打好标签后[[11]](https://docs.pytorch.org/docs/main/profiler.html)，`nsys profile -t cuda,nvtx` 就会在时间线上画出带文字的阶段带，一眼定位第 3 章的 CPU 空隙落在哪一段[[2]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)；`ncu --nvtx-include` 还能直接按这个标签过滤采集目标核[[9]](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)。
+NVTX 是跨平台的源码标注库，**不挂分析工具时默认是空操作**，几乎不引入运行时开销，适合长期保留在训练框架的数据加载、前向、反向、优化器边界处[[13]](https://nvidia.github.io/NVTX/)。用 `torch.cuda.nvtx.range_push` 与 `range_pop` 打好标签后[[11]](https://docs.pytorch.org/docs/main/profiler.html)，`nsys profile -t cuda,nvtx` 就会在时间线上画出带文字的阶段带，一眼定位第 3 章的 CPU 空隙落在哪一段[[2]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)；`ncu --nvtx-include` 还能直接按这个标签过滤采集目标核[[9]](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)。
 
 ![PyTorch profiler 的 schedule：只记录稳态的几步](assets/14-profiling/fig-08.svg)
 
-## 第 8 章 · 常驻监控：GPU 利用率、SM Activity 和 DCGM
+## 第 8 章 常驻监控：GPU 利用率、SM Activity 和 DCGM
 
 Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长期观察“卡有没有真干活”，要靠低开销的 DCGM 硬件级 profiling 计数器，而不能拿 `nvidia-smi` 利用率当效率 KPI。
 
-### 四个常驻指标怎么联读
+### 四个常驻指标的联读方法
 
 - **GPU 利用率（`nvidia-smi`）**：过去一个采样周期（1 s 到 1/6 s 视产品而定）内至少有一个 kernel 在跑的时间占比，按卡分别报告[[1]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。它只说明卡有没有彻底闲着；此外若监控报表把 8 卡利用率简单求平均（如 1 卡 100% + 7 卡 0% 报成 12.5%），还会把单卡满载和整机低效混为一谈。
 - **SM Activity（`DCGM_FI_PROF_SM_ACTIVE`，ID 1002）**：每个 SM 上至少有一个 warp 活跃的时间比例，在全卡所有 SM 上求平均[[7]](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html)。注意活跃包含等访存的 warp；DCGM 文档给出的经验线是 **0.8 以上是用好 GPU 的必要不充分条件，低于 0.5 多半没用好**[[7]](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html)。
@@ -294,7 +294,7 @@ Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长�
 
 ![常驻监控：利用率之外，再看 SM、Tensor、DRAM Activity](assets/14-profiling/fig-09.svg)
 
-## 第 9 章 · 一次分析的顺序：从时间账到一个核
+## 第 9 章 一次分析的顺序：从时间账到一个核
 
 把前八章的工具串成标准五步接力，每一步的输出严格决定下一步的动作：
 
@@ -302,7 +302,7 @@ Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长�
 2. **时间线抓拍（`nsys`）**：用 `cudaProfilerApi` 或 NVTX 只抓稳态 2–3 步（第 2 章），按区间并集算出真实空闲占比，把空隙归为同步、发射或 CPU 三类（第 3 章）。空隙占比可观时**先填空隙**，改完立刻重抓时间线复测。
 3. **热点排榜与代码映射（`nsys stats` + PyTorch profiler / NVTX）**：从 `cuda_gpu_kern_sum` 按总耗时降序挑出 Top-N 热点核，结合按 `self_cuda_time_total` 排序的算子表和 NVTX 区间对回源码（第 7 章）。
 4. **单核深挖（`ncu`）**：暂停 DCGM 后，用 `-k`、`-s`、`-c` 只采热点核的稳态启动（第 4 章），依次读 SOL、Occupancy 与 Warp Stall 原因（第 5 章）。
-5. **Roofline 定上限**：按核实际精度算出脊点（第 6 章），判断该向左减访存/做融合，还是向右提算力/换 Tensor Core，还是在屋顶下方消停顿/提占用率。
+5. **Roofline 定上限**：按核实际精度算出脊点（第 6 章），判断该向左减少访存并做算子融合，还是向右提升算力并换用 Tensor Core，还是在屋顶下方消除停顿并提高占用率。
 
 ### 什么时候该停手
 
@@ -310,7 +310,7 @@ Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长�
 
 ![一次完整分析：先填空隙，再按时间线上的总时间挑核](assets/14-profiling/fig-10.svg)
 
-## 第 10 章 · 上线前核对清单、代码练习与自测
+## 第 10 章：上线前核对清单、代码练习与自测
 
 ### 核对清单
 
@@ -322,7 +322,7 @@ Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长�
 | 微核发射空隙已治理 | 检查密集 `cudaLaunchKernel` 串；评估算子融合或 CUDA Graph（第 3 章） | 核间细碎缝隙显著收窄，端到端步时间下降 |
 | `ncu` 定向少量采集 | `-k`、`-s`、`-c` 或 `--nvtx-include`，配合 `--clock-control base`（第 4 章） | 只采热点核稳态启动；耗时对账以 `nsys` 为准 |
 | 性能计数器权限合规 | 排查 `ERR_NVGPUCTRPERM` 与 `NVreg_RestrictProfilingToAdminUsers`（第 4 章） | 按集群安全策略授权可用 |
-| 瓶颈归因与 Roofline 自洽 | SOL → Occupancy → Stall，并按核实际精度算脊点（第 5、6 章） | H100 SXM BF16 295.2 / FP8 590.7 / FP32 20.0 不混用 |
+| 瓶颈归因与 Roofline 自洽 | 依次联读 SOL、Occupancy 与 Stall，并按核实际精度算脊点（第 5、6 章） | H100 SXM BF16 295.2 / FP8 590.7 / FP32 20.0 不混用 |
 | 热点核准确对回源码 | PyTorch profiler 按 `self_cuda_time_total` 排序 + NVTX 分段（第 7 章） | 每个热点核都能对应到模型层与代码行 |
 | 常驻监控与 Nsight 不冲突 | 抓 Nsight 前 `dcgmi profile --pause`，完成后 `--resume`（第 8 章） | 无硬件计数器资源占用报错 |
 
@@ -343,7 +343,7 @@ Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长�
 
 **2. 怎样让 `nsys` 只抓训练稳态的几步？多进程训练时怎样减少数据量？**
 
-答：跳过热身步后，在代码中用 `cudaProfilerStart()` / `cudaProfilerStop()` 配合 `--capture-range=cudaProfilerApi`（或用 NVTX 配合 `--capture-range=nvtx`）只记录 2–3 个稳态步；`torchrun` 多进程训练时只给代表性的单个 rank（如 local rank 0）套上 `nsys`，其余 rank 正常运行[[2]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。
+答：跳过热身步后，在代码中用 `cudaProfilerStart()` 与 `cudaProfilerStop()` 配合 `--capture-range=cudaProfilerApi`（或用 NVTX 配合 `--capture-range=nvtx`）只记录 2–3 个稳态步；`torchrun` 多进程训练时只给代表性的单个 rank（如 local rank 0）套上 `nsys`，其余 rank 正常运行[[2]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。
 
 **3. 时间线上 GPU 有一串很短的核，核与核之间有缝，CPU 行上密密地排着 `cudaLaunchKernel`。这是哪一类空隙？有哪两种处理办法？**
 
@@ -355,7 +355,7 @@ Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长�
 
 **5. 一个核的 `long_scoreboard` 排在最前，SOL 的访存百分比却不高。它是带宽受限还是延迟受限？该怎么改？**
 
-答：是**访存延迟受限**，不是显存带宽受限。`long_scoreboard` 说明 warp 在等 L1TEX 长延迟访存返回，而带宽本身并未打满[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。优化方向不是缩减数据字节数，而是通过提高占用率、循环展开（指令级并行）或异步预取流水来隐藏访存延迟。
+答：是**访存延迟受限**，而不是显存带宽受限。`long_scoreboard` 说明 warp 在等 L1TEX 长延迟访存返回，此时显存带宽本身还有余量[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。优化重点在于通过提高占用率、循环展开（指令级并行）或异步预取流水来隐藏访存延迟，单纯缩减数据字节数收效有限。
 
 **6. H100 SXM 上一个 FP32 核的算术强度高于 20、低于 295 FLOP/byte，它受算力还是带宽限制？换成 BF16 Tensor Core 的核呢？**
 

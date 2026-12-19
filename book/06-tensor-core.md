@@ -2,13 +2,13 @@
 
 > 🎯 **这篇文档解决什么问题**：H100 上同样的乘加，Tensor Core 比 FP32 SIMT 快一个数量级，FP8 再翻一倍。算力涨得这么快，矩阵乘的瓶颈就从“算不过来”变成“喂不过来”：操作数要从显存搬到共享内存、再送进 Tensor Core，搬运和计算一旦串行，峰值就只是纸面数字。本篇沿两条线回答这个问题。一条是指令：从 `mma.sync` 到 `wgmma` 再到 `tcgen05`，每一代怎样让搬运和计算并行、让线程少干搬运的活。另一条是数值：FP8、FP4 让每个数更小，搬得更快、算得更快，代价是精度，要靠缩放和高精度累加兜住。读完应当能说清一条 Tensor Core 指令从哪取操作数、结果放哪、谁在等，能读懂 FP8 和 FP4 的格式与缩放方案，并知道上线前要验收什么。
 >
-> **使用方式**：第 1 章算两笔账（算力账和喂数账），第 2 到 4 章按代讲指令，第 5 到 7 章讲低精度格式、缩放和精度兜底，第 8 章是核对清单、代码练习和自测。写 kernel 的读者重点看第 1 到 4 章；做训练或推理精度方案的读者可以从第 5 章读起。Volta 到 Hopper 每一代为什么要重写 kernel，GPU-33（[GPU-33｜LLM｜Tensor Core 三代跃迁：Volta→Turing→Ampere→Hopper，为什么每代都要重写 kernel](./33-tensor-core-generations.md)）有更完整的演进史；本篇的重点在 Hopper 和 Blackwell。
+> **使用方式**：第 1 章算两笔账（算力账和喂数账），第 2 到 4 章按代讲指令，第 5 到 7 章讲低精度格式、缩放和精度保障，第 8 章是核对清单、代码练习和自测。写 kernel 的读者重点看第 1 到 4 章；做训练或推理精度方案的读者可以从第 5 章读起。Volta 到 Hopper 每一代为什么要重写 kernel，GPU-33（[GPU-33｜LLM｜Tensor Core 三代跃迁：Volta→Turing→Ampere→Hopper，为什么每代都要重写 kernel](./33-tensor-core-generations.md)）有更完整的演进史；本篇的重点在 Hopper 和 Blackwell。
 >
 > **代码**：配套目录 [`../06-tensor-core/`](../06-tensor-core/) 包含 [`sim_tc.py`](../06-tensor-core/sim_tc.py)（稠密峰值、片段寄存器占用、片上喂数强度与流水周期模型）、[`sim_quantize.py`](../06-tensor-core/sim_quantize.py)（FP32/BF16/FP16/FP8/FP4 精确范围、缩放开销与 DeepSeek-V3 FP8 配方）和 [`test_tc.py`](../06-tensor-core/test_tc.py)（10 个单元测试），纯 Python 标准库，CPU 可直接运行。
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）的时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$ 里，本篇处理 $`W_{\text{mem}}`$ 在片上的那一段：**搬运与计算串行**。GPU-05（[GPU-05｜硬件｜GEMM 逐步优化：从朴素循环到 warp 分块](./05-gemm.md)）用分块和双缓冲把乘加单元等数据的时间藏到计算后面；换成 Tensor Core 之后，计算快了一个数量级，同样的搬运方式就藏不住了。本篇的办法有两条：让硬件替线程搬、让指令一次吃更多数据（异步化），以及让每个数变小（低精度）。读完后，GEMM 内核怎样用库和 DSL 写出来交给 GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)），注意力这类不规则的融合内核交给 GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **算力几乎都在 Tensor Core**。H100 SXM 的 FP32 是 67 TFLOPS，BF16 Tensor Core 稠密约 989 TFLOPS，FP8 约 1979 TFLOPS[[1]](https://www.nvidia.com/en-us/data-center/h100/)（规格表的 Tensor Core 数字含稀疏，除以 2 得稠密值）。
 - **瓶颈在喂数**。H100 每个 SM 每周期能做 2048 个 FP16 乘加，共享内存每周期只能送 128 字节；操作数如果每次都从共享内存直接取，分块至少要 64×64 才喂得上（第 1 章）。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-01（[GPU-01｜硬件｜GPU 架构：SM、存储层级与延迟隐藏](./01-arch.md)）讲了 `cp.async` 和 TMA 怎样把搬运从线程手里拿走，本篇讲它们怎样和 Tensor Core 指令配合。GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）的 Roofline 是本篇第 1 章算账用的尺子。GPU-05（[GPU-05｜硬件｜GEMM 逐步优化：从朴素循环到 warp 分块](./05-gemm.md)）的分块是本篇的前提。GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）讲用 Triton、CUTLASS 和 CuTe 把这些指令写出来，GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）讲注意力内核，GPU-21（[GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)）讲 FP8 在大模型训练并行里的用法。
 
-## 第 1 章 · Tensor Core 在等什么：算力账和喂数账
+## 第 1 章 Tensor Core 在等什么：算力账和喂数账
 
 讨论 Tensor Core 之前先算两笔账。算力账回答“最多能多快”，喂数账回答“操作数送得上吗”。前者看规格表就有，后者要拿每个 SM 每周期的计算量和共享内存每周期能送的字节数对比。两笔账对不上的部分，就是本篇要消掉的等待。
 
@@ -82,7 +82,7 @@ SMEM 喂得上                                 ✓ 满足
 
 这一步定下了天花板和等待位置：H100 SXM 稠密 BF16 峰值约 989 TFLOPS、FP8 约 1979 TFLOPS，片上每周期 4096 次运算对 128 字节共享内存供给，决定了后续三代指令必须往更大分块与更深异步演进。
 
-## 第 2 章 · warp 级同步指令：wmma 与 mma.sync
+## 第 2 章 warp 级同步指令：wmma 与 mma.sync
 
 Hopper 之前，Tensor Core 都由一个 warp 驱动：32 个线程各自拿着矩阵的一小片，一起发一条指令，一起等结果。本章讲这一代指令的两个要点：片段怎样分到线程上，以及搬运和计算怎样靠软件流水重叠。这些是读懂 `wgmma` 和 `tcgen05` 改了什么的基础。
 
@@ -130,7 +130,7 @@ C/D (元素 / 寄存器)           4 / 4 (.f32)
 
 这一代的局限也在这里。所有工作都压在同一批 warp 上：同一个 warp 既要发 `cp.async`，又要发 `ldmatrix`，还要发 `mma.sync`，三类指令挤同一批发射槽；等待始终卡在“操作数进寄存器”这一步。累加器在寄存器里，一个 warp 负责的输出块越大，寄存器越紧，GPU-01 第 5 章讲的寄存器台阶会把 occupancy 往下拉。Luo 等人的结论是，Hopper 上 `wmma` 和 `mma` 接口仍然可用，但 Tensor Core 的全部潜力只有 `wgmma` 能发挥[[3]](https://arxiv.org/abs/2402.13499)，第 3 章给出实测数字。
 
-## 第 3 章 · Hopper：wgmma 与 TMA 让搬运和计算并行
+## 第 3 章 Hopper：wgmma 与 TMA 让搬运和计算并行
 
 Hopper 在两头同时动手：搬运交给 TMA，由硬件生成地址、一次搬一整块；计算换成 `wgmma`，由 4 个 warp 一起发一条更大的异步指令，B 直接从共享内存取。两者靠异步栅栏交接，kernel 的结构从“每个 warp 既搬又算”变成“一部分 warp 搬，一部分 warp 算”。
 
@@ -195,13 +195,13 @@ done
 
 `wgmma` 的累加器仍在寄存器里。一个 $`64 \times 256`$ 的 FP32 累加器有 $`64 \times 256 = 16{,}384`$ 个元素，分到一个 warpgroup 的 128 个线程上，每个线程占 128 个寄存器。每线程寄存器上限是 255 个（GPU-01 第 2 章），累加器占去一半，留给地址、循环变量和流水的就不多了，输出分块也很难再加大。Blackwell 把累加器从寄存器里搬走，是第 4 章的内容。
 
-## 第 4 章 · Blackwell：tcgen05 与 Tensor Memory
+## 第 4 章 Blackwell：tcgen05 与 Tensor Memory
 
 第 3 章留下一个问题：`wgmma` 的累加器在寄存器里，一个大分块就要占去每个线程一半的寄存器。Blackwell 的第五代 Tensor Core 给出的答案是专用的片上存储 Tensor Memory（TMEM），累加器放在那里；配套的 `tcgen05` 指令由单个线程发起。本章讲 TMEM 的结构、`tcgen05` 的形状和操作数位置，以及这对 kernel 结构意味着什么。
 
 ### Tensor Memory：每 CTA 512 列 × 128 行
 
-PTX 文档对 TMEM 的描述是：第五代 Tensor Core 专用的片上存储，组织成二维矩阵，行叫 lane，列叫 column；在 `sm_100a` / `sm_100f` 上，每个 CTA 有 512 列、128 行，每格 32 位[[2]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)。算下来是 $`512 \times 128 \times 4 = 262{,}144`$ 字节，即 256 KB。Blackwell Ultra 的架构博客也写明每个 SM 有 256 KB TMEM，紧贴计算单元[[14]](https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era/)。
+PTX 文档对 TMEM 的描述是：第五代 Tensor Core 专用的片上存储，组织成二维矩阵，行叫 lane，列叫 column；在 `sm_100a` 和 `sm_100f` 上，每个 CTA 有 512 列、128 行，每格 32 位[[2]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)。算下来是 $`512 \times 128 \times 4 = 262{,}144`$ 字节，即 256 KB。Blackwell Ultra 的架构博客也写明每个 SM 有 256 KB TMEM，紧贴计算单元[[14]](https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era/)。
 
 TMEM 要显式管理：必须由 CTA 里的一个 warp 用专门的分配指令申请，按列分配，单位是 32 列，列数必须是 2 的幂；分配一列就占下这一列的全部 128 个 lane；kernel 退出前必须显式释放[[2]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)，而且申请和释放要由同一个 warp 做[[15]](https://research.colfax-intl.com/cutlass-tutorial-writing-gemm-kernels-using-tensor-memory-for-nvidia-blackwell-gpus/)。数据在 TMEM 和寄存器之间靠 `tcgen05.ld`、`tcgen05.st` 搬，其中 `tcgen05.ld` 是从 TMEM 到寄存器的异步集体加载[[2]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)。访问有限制：TMEM 按 lane 均分成 4 块，warpgroup 里的每个 warp 只能访问其中一块，4 个 warp 合起来才能访问全部 lane[[2]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)。所以把整个累加器读回寄存器，要一整个 warpgroup 一起做[[15]](https://research.colfax-intl.com/cutlass-tutorial-writing-gemm-kernels-using-tensor-memory-for-nvidia-blackwell-gpus/)。
 
@@ -234,7 +234,7 @@ TMEM 要显式管理：必须由 CTA 里的一个 warp 用专门的分配指令�
 
 三者都异步：`tcgen05.mma` 完成后用 `tcgen05.commit` 通知一个 `mbarrier`，收尾的 warp 等到这个 `mbarrier` 再发 `tcgen05.ld`[[2]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)。Colfax 的总结是，TMEM 和 `tcgen05.mma` 对矩阵乘做的事，就是 TMA 对拷贝做过的事：变成单线程发起、异步、不占寄存器的操作，寄存器主要留给调度和融合的收尾运算[[15]](https://research.colfax-intl.com/cutlass-tutorial-writing-gemm-kernels-using-tensor-memory-for-nvidia-blackwell-gpus/)。好处是寄存器压力从“装下整个累加器”降到“装下收尾时的一小片”，分块可以更大、流水可以更深；代价是同步关系更多，TMEM 的分配和释放也要自己写对。CUTLASS 的示例 70 有 FP16 和 FP8 两个 Blackwell GEMM 参考实现[[16]](https://github.com/NVIDIA/cutlass/tree/main/examples/70_blackwell_gemm)，Colfax 的系列教程从 CuTe 示例出发逐行讲了 TMEM 的用法[[15]](https://research.colfax-intl.com/cutlass-tutorial-writing-gemm-kernels-using-tensor-memory-for-nvidia-blackwell-gpus/)。实际工作中，这一层通常交给 CUTLASS、cuBLAS 或 GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）讲的 DSL。
 
-## 第 5 章 · 低精度格式：位数怎样换成速度、范围和精度
+## 第 5 章 低精度格式：位数怎样换成速度、范围和精度
 
 第 2 到 4 章靠指令把搬运藏到计算后面。本篇的另一条路是让每个数变小：同样的字节装下更多元素，Tensor Core 每周期也能多算一倍。本章先算这笔账能省下什么、省不下什么，再看各格式的位怎样分配，以及每种分配在范围和精度上让出了什么。
 
@@ -281,9 +281,9 @@ fp4-e2m1       4             6             1           0.5         0.5
 
 E4M3 多一位尾数，精度高、范围窄；E5M2 多一位指数，范围宽、精度低。FP8 论文的推荐用法是权重和激活用 E4M3，梯度用 E5M2[[4]](https://arxiv.org/abs/2209.05433)。论文也说明了为什么要两种格式：不同网络需要的动态范围不同；有的网络只用 E4M3 或只用 E5M2 就能训练，有的网络两种都要[[4]](https://arxiv.org/abs/2209.05433)。这条推荐也不是唯一答案：DeepSeek-V3 在所有张量上都用 E4M3，换取更高的精度，范围的不足交给细粒度缩放[[6]](https://arxiv.org/abs/2412.19437)（第 6 章）。
 
-不加缩放直接把高精度张量转成 FP8，训练往往直接不收敛或推理掉点：E4M3 上限只到 448、最小次正规数是 $`2^{-9}`$[[4]](https://arxiv.org/abs/2209.05433)，最大值几千的激活超出部分直接截断或溢出，而落在 $`10^{-4}`$ 量级的梯度几乎全部下溢成 0。FP4 更极端——4 位只有 16 个编码，按就近舍入，绝对值小于 0.25 的数都会变成 0，0.25 到 0.75 之间全部落到 0.5；一个绝对值大多不到 0.1 的权重张量直接转过去几乎全是 0。FP8 和 FP4 能落地，前提都是在转换前乘上缩放因子，把数值移进格式的可表示范围[[4]](https://arxiv.org/abs/2209.05433)，这是第 6 章的主题。
+不加缩放直接把高精度张量转成 FP8，训练往往直接不收敛或推理掉点：E4M3 上限只到 448、最小次正规数是 $`2^{-9}`$[[4]](https://arxiv.org/abs/2209.05433)，最大值几千的激活超出部分直接截断或溢出，而落在 $`10^{-4}`$ 量级的梯度几乎全部下溢成 0。FP4 更极端——4 位只有 16 个编码，按就近舍入，绝对值小于 0.25 的数都会变成 0，0.25 到 0.75 之间全部落到 0.5；一个绝对值大多不到 0.1 的权重张量直接转过去几乎全是 0。FP8 和 FP4 能够投入实用，前提都是在转换前乘上缩放因子，把数值移进格式的可表示范围[[4]](https://arxiv.org/abs/2209.05433)，这是第 6 章的主题。
 
-## 第 6 章 · 缩放：让数值落进格式的范围
+## 第 6 章 缩放：让数值落进格式的范围
 
 第 5 章的结论是，FP8 和 FP4 的范围太窄，张量不能直接转换。补救办法是缩放：转换前乘一个缩放因子，把数值移到格式能表示的区间，算完再除回去。本章讲缩放因子怎样选、按多大一组元素共用一个，以及硬件怎样把缩放并进 Tensor Core 的乘加里。
 
@@ -311,11 +311,11 @@ FP8 论文的做法是：高精度的值转换成 FP8 之前，先乘一个缩�
 
 报告同时承认，部分和在 Tensor Core 和 CUDA Core 之间频繁搬动，仍然限制了计算效率[[6]](https://arxiv.org/abs/2412.19437)，并建议未来的芯片让 Tensor Core 直接接收缩放因子，做分组缩放的矩阵乘[[6]](https://arxiv.org/abs/2412.19437)。Blackwell 做到了这一点。`tcgen05.mma` 有块缩放的版本，`kind` 包括 `mxf8f6f4`、`mxf4` 和 `mxf4nvf4`，A 和 B 的缩放因子作为操作数从 Tensor Memory 读入[[2]](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)。第五代 Tensor Core 直接在硬件里处理 NVFP4 的元素分组、动态缩放和 4 位矩阵运算[[5]](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/)——缩放因子和累加器一样进了 TMEM，不再占寄存器，也不再需要 CUDA Core 中途插手。
 
-## 第 7 章 · 精度兜底：高精度主权重、高精度累加和对照验收
+## 第 7 章 精度保障：高精度主权重、高精度累加和对照验收
 
-缩放解决的是“数能不能表示”。低精度还有两处会丢精度：权重更新太小，加到权重上被舍掉；矩阵乘的部分和累加得太长，误差越滚越大。这两处的补救从 FP16 混合精度起就有了，FP8 训练沿用并加强。本章讲这些兜底措施，最后讲上线前怎样验收。
+缩放解决的是“数能不能表示”。低精度还有两处会丢精度：权重更新太小，加到权重上被舍掉；矩阵乘的部分和累加得太长，误差越滚越大。这两处的补救从 FP16 混合精度起就有了，FP8 训练沿用并加强。本章讲这些精度保障措施，最后讲上线前怎样验收。
 
-### FP16 混合精度的三件套
+### FP16 混合精度的三项核心技术
 
 Micikevicius 等人 2017 年的混合精度训练论文提出了三项技术：保留一份 FP32 的主权重，用 loss scaling 防止梯度值变成 0，FP16 运算配 FP32 累加[[18]](https://arxiv.org/abs/1710.03740)。三项各对应一个具体问题：
 
@@ -329,7 +329,7 @@ BF16 的指数和 FP32 一样宽，表示权重、激活和梯度都不需要缩
 
 ### FP8：累加精度要自己补
 
-到了 FP8，三件套还在，累加这一项出了新问题。许多团队看到文档里 Tensor Core 累加器标着 FP32，就默认 FP8 矩阵乘的累加也是全精度的，结果小矩阵单测正常，一换到大模型的长内维 $`K`$ 误差就明显放大。DeepSeek-V3 的技术报告实测发现，H800 上 FP8 GEMM 的累加只保留约 14 位，远低于 FP32[[6]](https://arxiv.org/abs/2412.19437)；内维 $`K`$ 越大问题越明显[[6]](https://arxiv.org/abs/2412.19437)。在他们的初步测试里，两个 $`K = 4096`$ 的随机矩阵相乘，最大相对误差接近 2%[[6]](https://arxiv.org/abs/2412.19437)。
+到了 FP8，这三项措施依然需要，累加这一项却出了新问题。许多团队看到文档里 Tensor Core 累加器标着 FP32，就默认 FP8 矩阵乘的累加也是全精度的，结果小矩阵单测正常，一换到大模型的长内维 $`K`$ 误差就明显放大。DeepSeek-V3 的技术报告实测发现，H800 上 FP8 GEMM 的累加只保留约 14 位，远低于 FP32[[6]](https://arxiv.org/abs/2412.19437)；内维 $`K`$ 越大问题越明显[[6]](https://arxiv.org/abs/2412.19437)。在他们的初步测试里，两个 $`K = 4096`$ 的随机矩阵相乘，最大相对误差接近 2%[[6]](https://arxiv.org/abs/2412.19437)。
 
 DeepSeek-V3 的补法是定期提升精度：Tensor Core 先用有限位宽累加，每累加 $`N_C = 128`$ 个元素，把部分和拷到 CUDA Core 的 FP32 寄存器里做全精度累加[[6]](https://arxiv.org/abs/2412.19437)。FP8 的 `wgmma` 每条 $`K = 32`$（第 3 章），128 个元素就是 4 条 `wgmma` 提升一次。第 6 章的缩放因子也在这一步乘上，两件事合成一次操作。
 
@@ -366,7 +366,7 @@ FP32 全精度训练状态 (GB)                           10736.0
 
 代码目录里 `sim_quantize.py noise` 的输出是简化均匀量化模型给出的噪声趋势估算，可以用来比较不同位宽的相对差别，不能代替上面的实测验收。
 
-## 第 8 章 · 核对清单、练习与自测
+## 第 8 章：核对清单、练习与自测
 
 把前七章的算力账、指令代际、缩放与累加精度压成一张上线前的核对清单，配上可以直接运行的 CPU 模拟练习与自测题。
 
