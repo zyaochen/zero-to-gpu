@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$，GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）给出了 Roofline 这把尺子。本篇处理的是 $`W_{\text{host}}`$ 这一项（主机端同步等待、kernel 发射延迟、PCIe 数据搬运挡住计算）。消掉或隐藏主机侧等待后，瓶颈转向 kernel 内部 SM 等显存数据的时间（$`W_{\text{mem}}`$），交给 GPU-04（[GPU-04｜硬件｜访存与归约：合并访存、共享内存与 warp 归约](./04-memory.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **主机只负责提交，GPU 负责执行**。kernel launch 和异步拷贝立即返回，任务还在 stream 里排队，真正执行的时刻由 GPU 决定（第 1 章）。[[1]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html)[[2]](https://docs.nvidia.com/cuda/cuda-runtime-api/api-sync-behavior.html)
 - **线程层级是一份可扩展的并行约定**。块之间没有先后顺序保证，也不能互相等待，所以同一份代码在 40 个 SM 和 132 个 SM 的卡上都能跑，SM 多的卡同时跑的块多（第 2 章）。[[3]](https://dl.acm.org/doi/10.1145/1365490.1365500)[[4]](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html)
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-01（[GPU-01｜硬件｜GPU 架构：SM、存储层级与延迟隐藏](./01-arch.md)）讲 warp 驻留与访存延迟隐藏，本篇讲主机与设备之间的交互；GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）给出 Roofline 和理论时间，本篇用实测工具定位主机侧的等待；GPU-04（[GPU-04｜硬件｜访存与归约：合并访存、共享内存与 warp 归约](./04-memory.md)）处理 kernel 内部等显存的时间；GPU-15（[GPU-15｜单机｜PyTorch 运行时](./15-runtime.md)）深入 PyTorch 运行时的开销和调用链，本篇第 10 章只对上 CUDA 概念。
 
-## 第 1 章 · 主机和设备在互相等什么
+## 第 1 章：主机和设备在互相等什么
 
 线上常见这样一幕：GPU 利用率看着不低，`nsys` 时间线上 kernel 和 kernel 之间却有空隙，拷贝和 kernel 一个接一个，没有交叠。这些空隙就是时间账里的 $`W_{\text{host}}`$：GPU 在等主机发下一个任务，或者等数据从主机内存搬过来。本章先讲主机和 GPU 怎样交接工作，再把 $`W_{\text{host}}`$ 拆成三个来源，后面各章分头处理。
 
@@ -69,7 +69,7 @@ kernel_func<<<dim3(1024, 1, 1), dim3(256, 1, 1)>>>(args);
 
 这两个参数定义的是一份可扩展的并行约定：块之间没有执行顺序的保证，也不能互相等待，所以同一份代码在 SM 多的卡上同时跑的块多，在 SM 少的卡上分几批跑[[3]](https://dl.acm.org/doi/10.1145/1365490.1365500)[[4]](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html)。块数按问题规模取，不按 SM 数取，代码才能换卡不改。
 
-## 第 2 章 · 线程层级与硬件调度
+## 第 2 章：线程层级与硬件调度
 
 ### 2.1 从代码到硬件的合约
 
@@ -117,7 +117,7 @@ SM 上能同时驻留多少块，由线程数、块数、寄存器和共享内�
 
 以每块 256 线程、每线程 32 寄存器、每块 48 KB 共享内存为例：寄存器允许 $`65536 / (256 \times 32) = 8`$ 块，线程数允许 $`2048 / 256 = 8`$ 块，共享内存每块实占 $`48 + 1 = 49\;\text{KB}`$、允许 $`\lfloor 228 / 49 \rfloor = 4`$ 块。最紧的是共享内存，驻留 4 块、32 个 warp，occupancy 为 50%（完整取整规则见 [GPU-01](./01-arch.md) 第 2、5 章）。Runtime 提供 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 与 `cudaOccupancyMaxPotentialBlockSize` 自动查询[[13]](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__OCCUPANCY.html)。
 
-## 第 3 章 · 向量加法的性能阶梯
+## 第 3 章：向量加法的性能阶梯
 
 ### 3.1 单线程基线：一次只有一个请求在路上
 
@@ -178,7 +178,7 @@ add<<<numBlocks, blockSize>>>(N, x, y);
 
 Harris 的示例用 `cudaMallocManaged` 分配统一内存：如果未预取，kernel 首次触页会触发缺页迁移，把页迁移耗时全部算进 kernel 时间。加上 `cudaMemPrefetchAsync` 预取到 GPU 后，多块版耗时才落到 50 µs 以内（上述三组数字均为预取后实测）[[5]](https://developer.nvidia.com/blog/even-easier-introduction-cuda/)。生产代码通常采用 `cudaMalloc` 加显式拷贝，统一内存的适用边界见 [GPU-10｜系统｜显存管理](./10-memory-mgmt.md)。
 
-## 第 4 章 · 块调度、波次与尾效应
+## 第 4 章：块调度、波次与尾效应
 
 网格块数和硬件容量对不齐时，最后一波只有部分 SM 在干活，其余 SM 空等，这段时间记在 $`W_{\text{idle}}`$ 里。
 
@@ -218,7 +218,7 @@ Configuration checks:
 
 grid-stride 的额外整数循环判断在访存型 kernel 里通常藏在显存等待后面；改完后对照 `nsys` 耗时和 `ncu` 的 `launch__waves_per_multiprocessor`，确认波数对齐且总时间确实下降。
 
-## 第 5 章 · 编译链：PTX、SASS 与 fatbin
+## 第 5 章 编译链：PTX、SASS 与 fatbin
 
 同一个 `.cu` 程序换卡报 `no kernel image is available` 或首次启动卡顿数秒，根源都在编译产物与兼容规则。
 
@@ -242,7 +242,7 @@ grid-stride 的额外整数循环判断在访存型 kernel 里通常藏在显存
 
 当 fatbin 里缺少当前卡的 cubin 时，驱动首次加载会实时编译 PTX 并把结果写进本地缓存；但新机器、无持久化缓存的新容器或驱动升级后缓存失效，首次启动延迟全部落入 $`W_{\text{host}}`$[[19]](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html)。频繁拉起推理进程的服务务必把所有线上卡型的 cubin 编进 fatbin。与加载时间相关的还有 **lazy loading**（CUDA 11.7 引入，12.2 起 Linux 默认开启，可用环境变量 `CUDA_MODULE_LOADING` 控制）[[21]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/lazy-loading.html)，只在真正调用某个模块时才加载，大幅压低大型框架的进程初始化耗时。
 
-## 第 6 章 · stream、event 与默认 stream 的陷阱
+## 第 6 章：stream、event 与默认 stream 的陷阱
 
 ### stream：按顺序执行的工作队列
 
@@ -293,7 +293,7 @@ cudaEventElapsedTime(&ms, start, end);  // milliseconds, ~0.5 us resolution
 - **`cudaStreamSynchronize(stream)`**：主机只等指定 stream 清空，不挡其他 stream[[1]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html)[[6]](https://developer.nvidia.com/blog/how-overlap-data-transfers-cuda-cc/)；非阻塞查询用 `cudaStreamQuery` / `cudaEventQuery`。
 - **`cudaStreamWaitEvent(stream, event)`**：主机完全不等，仅让目标 stream 之后的命令在设备侧等到 `event` 完成后再启动[[1]](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html)。典型写法是 `cudaEventRecord(copy_done, s_copy); cudaStreamWaitEvent(s_compute, copy_done);`，让数据依赖留在 GPU 侧闭环，且 `s_copy` 排在 `copy_done` 之后的新拷贝不会挡住 `s_compute`。反之，两个 stream 共享全局内存却不加 event 依赖，读侧可能读到旧值。
 
-## 第 7 章 · 拷贝与计算重叠
+## 第 7 章：拷贝与计算重叠
 
 ### 重叠的三个前提与带宽对照
 
@@ -371,7 +371,7 @@ Scenario                                                     V1       V2
 
 现代卡上虽不再敏感于 V1/V2 发射顺序，但三条前提缺一不可，且切块粒度要让单块拷贝与计算量级相当（切太碎会放大 launch 固定开销），上线前务必用 `nsys` 时间线确认拷贝与计算确实交叠。
 
-## 第 8 章 · CUDA Graph 与 launch 开销消除
+## 第 8 章：CUDA Graph 与 launch 开销消除
 
 ### 一组实测：先删同步，再上 Graph
 
@@ -420,7 +420,7 @@ CUDA Graph 把一串操作（kernel、拷贝、memset、event、主机回调）�
 
 图里固化的是指针地址而非指针指向的数据：原地更新权重或往同一块输入缓冲区写新数据，图无需修改；参数变但拓扑不变时，用 `cudaGraphExecUpdate` 增量更新而无需重新实例化；运行时设备侧分支可用条件节点（IF / WHILE / SWITCH），全程不回主机[[24]](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html)；动态 batch 负载则按几个固定档位预先捕获多张图，用少量 padding 换免重建。在 PyTorch 中可用 `torch.cuda.graph` 手动捕获[[25]](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/)，或使用 `torch.compile(mode="reduce-overhead")` 自动包装 CUDA Graph（代价是多占一部分工作区缓存显存）[[26]](https://docs.pytorch.org/docs/2.9/generated/torch.compile.html)。
 
-## 第 9 章 · 错误检查与排错
+## 第 9 章：错误检查与排错
 
 ### 错误状态：报在下一次检查的地方
 
@@ -448,7 +448,7 @@ CUDA 运行时按主机线程维护错误状态，`cudaGetLastError()` 读取并
 
 `nsys` 负责时间线分析：`nsys profile ./app` 生成 `.nsys-rep` 报告，配合 `--capture-range=cudaProfilerApi` 与 `cudaProfilerStart` / `cudaProfilerStop` 跳过预热只抓稳态窗口[[30]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)，逐项核对同步空隙、拷贝重叠与发射缝隙。
 
-## 第 10 章 · PyTorch 中的 CUDA 概念
+## 第 10 章：PyTorch 中的 CUDA 概念
 
 PyTorch 把前几章的底层机制全部映射成了框架开关[[28]](https://docs.pytorch.org/docs/2.15/notes/cuda.html)：
 
@@ -458,7 +458,7 @@ PyTorch 把前几章的底层机制全部映射成了框架开关[[28]](https://
 - **CUDA Graph 与 `torch.compile`**：`torch.cuda.graph` 用流捕获固化指针地址、跳过 Python / C++ / CUDA 驱动逐层分发开销；`torch.compile(mode="reduce-overhead")` 自动启用它（代价是缓存额外工作区显存）[[26]](https://docs.pytorch.org/docs/2.9/generated/torch.compile.html)[[28]](https://docs.pytorch.org/docs/2.15/notes/cuda.html)。
 - **缓存分配器与 `nvidia-smi`**：PyTorch 缓存分配器释放张量时不做设备同步，空闲显存保留在分配器池内，所以 `nvidia-smi` 仍显示已用；看张量真实占用用 `memory_allocated()` / `max_memory_allocated()`，看分配器池总量用 `memory_reserved()` / `max_memory_reserved()`。`empty_cache()` 只把空闲缓存还给其他进程，不能增加 PyTorch 自己可用的显存，不要在训练循环里调用[[28]](https://docs.pytorch.org/docs/2.15/notes/cuda.html)。
 
-## 第 11 章 · 上线前核对清单、代码练习与自测
+## 第 11 章：上线前核对清单、代码练习与自测
 
 ### 📌 核对清单
 

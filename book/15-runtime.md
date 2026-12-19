@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）给出了测这本账的工具。本篇处理 $`W_{\text{host}}`$ 里由 PyTorch 运行时产生的部分：同步、发射和串行拷贝，并用算子融合同步削减 $`W_{\text{mem}}`$。单卡运行时理顺之后，下一步是对一整台机器做验收，交给 GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **CPU 只负责排队**。GPU 操作默认异步，不同步就计时只量到排队时间；调试报错行号用 `CUDA_LAUNCH_BLOCKING=1`（第 1 章）[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。
 - **GPU 等 CPU 有两种原因**。同步点清空队列；短核的发射追不上执行，V100 上 2.9 µs 的核逐个同步时每个花 9.6 µs（第 2 章）[[2]](https://developer.nvidia.com/blog/cuda-graphs/)[[3]](https://docs.pytorch.org/docs/main/generated/torch.cuda.set_sync_debug_mode.html)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-03（[GPU-03｜硬件｜CUDA 编程模型：线程层级、stream 与编译链](./03-cuda.md)）讲 CUDA 的 stream 和编译链，本篇讲 PyTorch 怎样封装和使用它们。GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）讲 Triton，Inductor 生成的 GPU 代码正是 Triton 核。GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）讲缓存分配器，`record_stream` 的必要性源自那里。GPU-11（[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md)）讲 pinned 内存和 PCIe 物理链路。GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）讲 `nsys`/`ncu`，本篇每项改造都要用它对照验证。
 
-## 第 1 章 · 异步执行：CPU 只负责排队
+## 第 1 章 异步执行：CPU 只负责排队
 
 GPU-14 给出了看时间线的工具。打开一份真实训练的 `nsys` 报告，很多空隙并不出在 GPU 算得慢，而是出在 PyTorch 运行时：Python 逐行解释、框架分派算子、驱动把 kernel 塞进命令队列。理顺这条路径，先要抓住 PyTorch 的默认执行模型——**CPU 只负责入队就立刻返回**。
 
@@ -38,7 +38,7 @@ PyTorch CUDA semantics 文档明确说明：GPU 操作默认是异步的，调�
 
 ![异步执行：CPU 排队就返回，不同步的计时只量到排队](assets/15-runtime/fig-02.svg)
 
-## 第 2 章 · 同步点和发射开销：GPU 在等 CPU
+## 第 2 章 同步点和发射开销：GPU 在等 CPU
 
 异步重叠的前提是“CPU 始终跑在 GPU 前头”。打破这个前提的原因只有两类：一类是代码里混进了**同步点**强行清空队列，另一类是每个核太短、CPU **发射追不上执行**。
 
@@ -46,7 +46,7 @@ PyTorch CUDA semantics 文档明确说明：GPU 操作默认是异步的，调�
 
 凡是需要把 GPU 里的数值拉回 CPU 的操作都会触发同步，典型包括 `.item()`、`.cpu()`、打印 GPU 张量、用张量布尔值做 Python `if` 分支，以及 `nonzero()` 等依赖运行期数据结果的算子。训练循环里最常见的反模式是每一步都调用 `loss.item()` 打日志：每次调用都会逼着 CPU 死等 GPU 把之前排好的全部 kernel 跑空，时间线上每步末尾立刻出现一道明显的空白缝。正确做法是把 loss 留在 GPU 上做张量累加，每隔 N 步再取一次，或只在真正写日志的步读取。
 
-扫描代码里隐藏的同步点，可以打开 PyTorch 提供的实验开关 `torch.cuda.set_sync_debug_mode("warn")`（或 `"error"`，等价于 `1` / `2`）[[3]](https://docs.pytorch.org/docs/main/generated/torch.cuda.set_sync_debug_mode.html)——它虽不能捕获 100% 的同步路径，但足以在测试步里把绝大多数误写的 `.item()` 和隐式拷贝揪出来。
+扫描代码里隐藏的同步点，可以打开 PyTorch 提供的实验开关 `torch.cuda.set_sync_debug_mode("warn")`（或 `"error"`，等价于 1 / 2）[[3]](https://docs.pytorch.org/docs/main/generated/torch.cuda.set_sync_debug_mode.html)——它虽不能捕获 100% 的同步路径，但足以在测试步里把绝大多数误写的 `.item()` 和隐式拷贝揪出来。
 
 ### 发射开销：微核队列里的气泡账
 
@@ -58,7 +58,7 @@ NVIDIA CUDA Graphs 博客在 V100（CUDA 10.1）上实测了一个 2.9 µs 的�
 
 ![2.9 µs 的短核：逐个同步时每个 9.6 µs](assets/15-runtime/fig-03.svg)
 
-## 第 3 章 · 流、事件和拷贝：让搬运和计算重叠
+## 第 3 章 流、事件和拷贝：让搬运和计算重叠
 
 同一个 CUDA 流内的操作严格串行：H2D 拷贝、SM 计算、D2H 拷贝首尾相接，硬件上的复制引擎和计算引擎互相干等。把它们拆到独立流上构成三段流水线，设每批 H2D、计算、D2H 耗时分别为 $`t_{\text{H2D}}`$、$`t_{\text{comp}}`$、$`t_{\text{D2H}}`$，共 $`N`$ 批，则计入流水线填充与排空后的精确总墙钟时间为：
 
@@ -109,7 +109,7 @@ Bottleneck: Balanced (H2D = Compute = D2H = 200 us)
 
 ![多流：拷贝和计算重叠，正确性靠用户维护](assets/15-runtime/fig-04.svg)
 
-## 第 4 章 · CUDA Graphs：录一次，重放多次
+## 第 4 章 CUDA Graphs：录一次，重放多次
 
 第 2 章看到短核序列会被 CPU 发射气泡拖垮。CUDA Graphs 用“流捕获 + 整图重放”一把切掉逐核发射成本：在捕获状态下，发往该流（及其依赖流）的所有 kernel 和参数不会立刻执行，而是记录成一张静态依赖图；之后每次 `replay()` 只需一次 `cudaGraphLaunch`，彻底绕过 Python、PyTorch C++ 分派和 CUDA 驱动逐核提交开销[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。在 MLPerf Training v1.0 强扩展测试里，CUDA Graphs 为 272 卡 Mask R-CNN 带来 1.70× 加速、为 4096 卡 BERT 带来 1.12× 加速[[7]](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/)。
 
@@ -161,7 +161,7 @@ CUDA Graph 的限制分两档[[1]](https://docs.pytorch.org/docs/main/notes/cuda
 
 ![CUDA Graphs：录一次、重放多次，有的违规不会报错](assets/15-runtime/fig-05.svg)
 
-## 第 5 章 · `torch.compile`：从 Python 字节码到 Triton 核
+## 第 5 章 `torch.compile`：从 Python 字节码到 Triton 核
 
 CUDA Graphs 只砍掉了发射间隔，内核数量和每个内核来回读写 HBM 的字节数一个都没少。`torch.compile` 则在编译期把整串算子融合成更少的 Triton 内核，把中间结果留在寄存器和片上 SRAM 里，同时削减 $`W_{\text{host}}`$ 和 $`W_{\text{mem}}`$。
 
@@ -184,7 +184,7 @@ PyTorch 2 论文（ASPLOS 2024）确立了三层分工[[5]](https://pytorch.org/
 
 ![torch.compile 三层：抓图、切前后向、生成 Triton 核](assets/15-runtime/fig-06.svg)
 
-## 第 6 章 · graph break 和重编译：编译收益漏在哪里
+## 第 6 章 graph break 和重编译：编译收益漏在哪里
 
 把 `torch.compile` 当成“加上就能自动加速”的黑盒开关，最常遇到的结果是加了之后纹丝不动甚至更慢。根因几乎都落在两处漏点：**断图**（graph break）和**反复重编译**（recompilation）。
 
@@ -204,7 +204,7 @@ PyTorch 2 论文（ASPLOS 2024）确立了三层分工[[5]](https://pytorch.org/
 
 ![编译收益漏在两处：断图和重编译](assets/15-runtime/fig-07.svg)
 
-## 第 7 章 · 收益来自哪里：融合、内联和 CUDA Graphs
+## 第 7 章 收益来自哪里：融合、内联和 CUDA Graphs
 
 `torch.compile` 把加速叠在一起，到底哪一项功劳最大？PyTorch 2 论文的表 4 在 NVIDIA A100（FP16 HuggingFace 模型集）上给出了精确的消融实验[[5]](https://pytorch.org/assets/pytorch2-2.pdf)：
 
@@ -244,7 +244,7 @@ Time (us):
 
 ![收益来自哪里：融合和内联是主体，CUDA Graphs 排在后面](assets/15-runtime/fig-08.svg)
 
-## 第 8 章 · 测得准：热身、编译时间和同步
+## 第 8 章 测得准：热身、编译时间和同步
 
 运行时优化的收益往往在 10%–50% 区间，基准脚本只要少写一行同步或把首次编译混进循环，测出来的结论就能完全颠倒。对比 eager、`torch.compile` 和 CUDA Graphs 必须严守四条铁律：
 
@@ -277,7 +277,7 @@ def bench(fn, x, warmup=10, iters=50):
 
 ![测得准的四条规则](assets/15-runtime/fig-09.svg)
 
-## 第 9 章 · eager、`torch.compile`、CUDA Graphs 怎么选
+## 第 9 章：eager、`torch.compile`、CUDA Graphs 怎么选
 
 这几种手段并不互斥——`mode="reduce-overhead"` 本身就是在 Inductor 融合外层再套 CUDA Graphs[[9]](https://docs.pytorch.org/docs/main/generated/torch.compile.html)，手写 CUDA Graph 也可以包住编译后的子模块。落地时切忌一口气把多流、CUDA Graph 和 `torch.compile` 全打开（出了速度异常或数值漂移根本无法归因），而是看着 `nsys` 时间线上最大的那块空白，**一次只加一项、每加一项先核对数值再复测时间**：
 
@@ -293,7 +293,7 @@ def bench(fn, x, warmup=10, iters=50):
 
 ![按时间线上的问题选方案，一次只加一项](assets/15-runtime/fig-10.svg)
 
-## 第 10 章 · 上线前核对清单、代码练习与自测
+## 第 10 章：上线前核对清单、代码练习与自测
 
 ### 核对清单
 

@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-11（[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md)）处理了主机和 GPU 之间的数据搬运。本篇处理 $`W_{\text{idle}}`$ 里最常见的一类：任务太小，单独占卡时 SM 在空等。卡内的共享解决之后，下一个问题是同一台机器上的多张卡怎样高速互连，交给 GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **多个进程直接共卡只是轮流用**。不同 CUDA 上下文的工作不能同时在计算引擎上执行，所以小进程直接共卡依然吃不满（第 1 章）[[1]](https://docs.nvidia.com/deploy/mps/architecture.html)。
 - **MIG 是硬件切片**。显存 slice 约 1/8、SM slice 约 1/7，一张卡最多七个 GPU 实例，从 crossbar 端口到显存控制器都独占（第 2 章）[[2]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/concepts.html)[[3]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/introduction.html)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-09（[GPU-09｜系统｜驱动、CUDA 兼容与 Xid](./09-driver.md)）讲驱动、容器里的版本栈和 Xid，MIG 实例里的 Xid 照那里的流程处理。GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）讲进程内的显存分配，本篇讲进程之间怎样分一张卡。GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）讲单机验收。GPU-19（[GPU-19｜集群｜Kubernetes 上的 GPU：设备插件与拓扑感知调度](./19-k8s.md)）讲 Kubernetes 的设备插件和拓扑感知调度。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲推理系统，多模型共卡的取舍会再出现。
 
-## 第 1 章 · 一张卡在等什么：吃不满整卡的任务
+## 第 1 章 一张卡在等什么：吃不满整卡的任务
 
 GPU-11 讲的是数据在主机和 GPU 之间怎么搬。本篇换一个问题：一张卡上只有一个小任务时，大部分 SM 在空等，这部分时间记在时间账的 $`W_{\text{idle}}`$ 上。小模型推理、交互式开发、强扩展下每个进程分到的工作变少，都会出现这种情况。本章先看清为什么多个进程直接共用一张卡也填不满它，再给出三种共享办法的位置。
 
@@ -42,7 +42,7 @@ MPS 文档描述的典型对象正是这种程序：每个进程产生的工作�
 
 ![三种共享一张卡的办法：时间片、MPS、MIG](assets/12-sharing/fig-02.svg)
 
-## 第 2 章 · MIG 的硬件切片：显存按八分之一，SM 按七分之一
+## 第 2 章 MIG 的硬件切片：显存按八分之一，SM 按七分之一
 
 MIG 的隔离来自硬件分区，而不是软件限额。本章讲 MIG 切的是什么、切出来的实例由哪几部分组成，以及它给出了哪些隔离保证。
 
@@ -63,7 +63,7 @@ MIG 下每个 GI 的处理器在整个存储系统里走独立的物理路径：
 
 ![MIG 的两级：GPU 实例拿显存和 SM，计算实例只分 SM](assets/12-sharing/fig-03.svg)
 
-## 第 3 章 · Profile 与放置：能切成什么样，由放置表决定
+## 第 3 章 Profile 与放置：能切成什么样，由放置表决定
 
 GI 不能按任意 slice 数创建，只能从驱动提供的 GPU 实例 profile 里选；同一张卡上可以混用多种 profile，只要剩余的 slice 和合法起始位置满足要求[[2]](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/concepts.html)。本章读 H100 的 profile 表，再看放置规则怎样造成碎片。
 
@@ -114,7 +114,7 @@ python3 ../12-sharing/sim_mig_plan.py order --demand 3g.40gb 4g.40gb
 
 ![放置决定能建什么：两个 1g 放错位置，3g 就建不出来](assets/12-sharing/fig-04.svg)
 
-## 第 4 章 · 打开 MIG、建实例，以及 CUDA 看到什么
+## 第 4 章：打开 MIG、建实例，以及 CUDA 看到什么
 
 规划好布局之后，要在节点上打开 MIG、建出实例，再让程序和容器用上它们。这一步的坑大多不在原理，而在代际差异和运维细节：开 MIG 要不要重置、重启后还在不在、一个进程能枚举几个 MIG 设备。
 
@@ -153,7 +153,7 @@ CUDA 把一个 CI 连同它所属的 GI 暴露为一个逻辑设备。枚举规�
 
 ![MIG 上线流程：Hopper 起重启后要重建](assets/12-sharing/fig-05.svg)
 
-## 第 5 章 · MPS：让多个进程的 kernel 同时跑
+## 第 5 章 MPS：让多个进程的 kernel 同时跑
 
 第 1 章指出，不同上下文的工作只能分时执行。MPS 绕开这一点：多个进程作为客户端共用一个 server 持有的调度资源，让它们的 kernel 同时占用 SM，把 $`W_{\text{idle}}`$ 压下去。代价是隔离显著弱于 MIG。本章讲 MPS 的结构、客户端上限与故障传播边界。
 
@@ -195,7 +195,7 @@ echo quit | nvidia-cuda-mps-control
 
 ![MPS：客户端并发提交，致命错误一起承担](assets/12-sharing/fig-06.svg)
 
-## 第 6 章 · MPS 的资源划分：按比例、按 SM、按显存
+## 第 6 章 MPS 的资源划分：按比例、按 SM、按显存
 
 MPS 默认不设任何配额，一个大客户端随时可以把全卡 SM 和显存吃满。本章讲三种限制手段：活跃线程比例软上限、静态 SM 硬分区，以及显存上限。
 
@@ -243,7 +243,7 @@ SM 划清了，显存仍是共用池。用 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` �
 
 ![MPS 静态 SM 分区按 chunk 切：H100 SXM5 是 16 个 chunk 余 4 个 SM](assets/12-sharing/fig-07.svg)
 
-## 第 7 章 · 容器与 Kubernetes：可见设备不等于隔离
+## 第 7 章 容器与 Kubernetes：可见设备不等于隔离
 
 生产环境里，共享一张卡几乎都经由容器和 Kubernetes 完成，很少在宿主机手敲命令。本章讲容器怎样选卡、MIG 设备怎样进容器，以及 Kubernetes 时间片共享的真实边界。
 
@@ -264,7 +264,7 @@ MIG 于 2020 年加入 Kubernetes 支持[[9]](https://docs.nvidia.com/datacenter
 
 ![容器和 Kubernetes：看得到不等于隔离](assets/12-sharing/fig-08.svg)
 
-## 第 8 章 · 选型：先定隔离要求，再定利用率
+## 第 8 章 选型：先定隔离要求，再定利用率
 
 前七章分别拆解了 MIG、MPS 和时间片。本章把它们放到同一张对照表里，并用 Roofline 模型看清 MPS 什么时候真能提速、什么时候会被共享 HBM 带宽卡死。
 
@@ -325,7 +325,7 @@ MPS 相对时间片加速比           : 1.00x（整卡算力占比 6.8%）
 
 ![选型顺序：先隔离，再规格，再并发，最后才是能共享就行](assets/12-sharing/fig-09.svg)
 
-## 第 9 章 · 上线前核对清单、代码练习与自测
+## 第 9 章：上线前核对清单、代码练习与自测
 
 ### 核对清单
 

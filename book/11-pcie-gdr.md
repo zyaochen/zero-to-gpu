@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）处理了显存的分配和碎片。本篇处理 $`W_{\text{host}}`$ 里链路这一段：GPU 和主机内存、网卡、存储之间搬数据时的等待；跨机通信经主机中转时，这段等待还会叠到 $`W_{\text{comm}}`$ 上。链路理顺后，下一个问题是多个作业怎么共享 GPU，交给 GPU-12（[GPU-12｜系统｜MIG、MPS 与容器](./12-sharing.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **PCIe 的天花板按单向、编码后算**。Gen5 x16 每个方向 63.015 GB/s，H100 的显存带宽约是它的 47.6 倍；再扣 TLP 包头与数据链路层约 8% 到 10% 的流控开销，实际目标应取规格、负载下实际协商的代际宽度和同型号实测三者中最小的（第 1 章）[[1]](https://en.wikipedia.org/wiki/PCI_Express)[[2]](https://www.cl.cam.ac.uk/research/srg/netos/projects/pcie-bench/neugebauer2018understanding.pdf)。
 - **`topo -m` 填的是符号，不是距离**。`NV#`、`PIX`、`PXB`、`PHB`、`NODE`、`SYS` 按路径经过的部件区分；`NCCL_P2P_LEVEL` 用同一套符号定义 P2P 的最大距离，超出就经主机内存中转（第 2 章）[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)[[4]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-03（[GPU-03｜硬件｜CUDA 编程模型：线程层级、stream 与编译链](./03-cuda.md)）讲 pinned 内存和异步拷贝在编程模型里的用法，本篇讲拷贝走的那条物理链路。GPU-10（[GPU-10｜系统｜显存管理](./10-memory-mgmt.md)）讲显存本身的管理。GPU-12（[GPU-12｜系统｜MIG、MPS 与容器](./12-sharing.md)）讲多个作业共享 GPU。GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）讲卡间的 NVLink 和 NVSwitch，GPU-17（[GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md)）讲跨机的 RDMA 网络，两篇都会用到本篇的拓扑读法和 GPUDirect RDMA。
 
-## 第 1 章 · 主机链路的天花板：PCIe 每代带宽怎么读
+## 第 1 章 主机链路的天花板：PCIe 每代带宽怎么读
 
 GPU-10 把显存内部的等待理清了。本章往外走一层：数据从 CPU 内存、网卡、硬盘进到显存，都要过 PCIe。先把这条链路的天花板算清，后面七章讲的拓扑、NUMA、IOMMU、GPUDirect 和 ACS，都在解释实测为什么到不了天花板。
 
@@ -72,7 +72,7 @@ Neugebauer 等人当年的实测来自 PCIe 3.0 平台[[2]](https://www.cl.cam.a
 - **负载下** `nvidia-smi -q` 中 `GPU Link` 的 `Current` 对应的速率与宽度[[3]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)；
 - 同型号健康机器上用 pinned 内存跑 CUDA `bandwidthTest` 测得的 H2D/D2H 实测值[[12]](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)。
 
-## 第 2 章 · 拓扑：topo -m 的六种连接与 NCCL 的 P2P 判定
+## 第 2 章 拓扑：topo -m 的六种连接与 NCCL 的 P2P 判定
 
 第 1 章算的是一条链路的天花板。一台 8 卡机器里，两张卡之间、卡和网卡之间走的路各不相同：有的只过一个 PCIe switch，有的要绕到 CPU，有的还要跨 socket。本章讲怎么读出每一对设备之间走哪条路，以及 NCCL 据此决定要不要用点对点（P2P）传输。
 
@@ -125,7 +125,7 @@ GPU -> 最近 NIC 亲和（NCCL_NET_GDR_LEVEL=PIX）：
 - **`nvidia-smi topo -p2p p`（PCIe）与 `-p2p n`（NVLink）**：核对非对角线状态是否为 `OK`[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)。
 - **`NCCL_TOPO_DUMP_FILE=/tmp/nccl_topo.xml`**：导出 NCCL 自己从 `/sys` 探测到的拓扑 XML 与 `topo -m` 比对[[4]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。容器或虚拟机若没挂好 `/sys` 或暴露的是虚拟拓扑，NCCL 会误判 GPU 与网卡的物理邻近关系并选出次优路径[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)，遇到“裸机快、容器慢”时先对比这两份文件。
 
-## 第 3 章 · NUMA：设备读远端内存时的折损与绑核
+## 第 3 章 NUMA：设备读远端内存时的折损与绑核
 
 第 2 章的 `NODE` 和 `SYS` 两种连接都和 NUMA 有关。双路服务器上，每颗 CPU 带着自己的内存控制器和 PCIe 根复合体。GPU 或网卡挂在哪颗 CPU 下，它访问那颗 CPU 的内存就是本地，访问另一颗的就要过 socket 之间的互连[[2]](https://www.cl.cam.ac.uk/research/srg/netos/projects/pcie-bench/neugebauer2018understanding.pdf)。本章讲这种不对称有多大，以及怎么用绑核把它消掉。
 
@@ -148,7 +148,7 @@ H2D 拷贝是 GPU 拷贝引擎从主机内存做 DMA 读，D2H 则是 DMA 写。
 
 绑核时切忌只用 `taskset` 或 `--cpunodebind` 绑 CPU 而不绑内存——那样 pinned 缓冲区仍按默认策略分配，很容易落到另一颗 CPU 的内存上，导致拷贝带宽纹丝不动。正确做法是在分配 pinned 缓冲区之前，用 `numactl` 同时指定 `--cpunodebind` 和 `--membind`[[13]](https://man7.org/linux/man-pages/man8/numactl.8.html)，确认 DataLoader worker 继承了绑定，再用 `numastat` 复核进程内存落点。
 
-## 第 4 章 · pinned 内存与 IOMMU：DMA 地址这一关
+## 第 4 章 pinned 内存与 IOMMU：DMA 地址这一关
 
 第 3 章解决了内存放在哪个节点。本章看另一件事：设备做 DMA 时用的是什么地址，这个地址要不要翻译。pinned 内存决定主机页能不能被设备直接访问；IOMMU 决定设备发出的地址要不要再查一次表。两者都影响 H2D 的速度，IOMMU 还关系到 P2P 的正确性。
 
@@ -182,7 +182,7 @@ dmesg | grep -i -E "iommu|dmar|default domain"
 
 内核启动参数加入 `iommu=pt`（等价于 `iommu.passthrough=1`）即可让裸机 DMA 默认走直通模式绕过地址翻译[[14]](https://docs.kernel.org/admin-guide/kernel-parameters.html)；改完重启后用上面命令复核输出为 `Passthrough`（或无翻译域），再跑第 7 章的 P2P 校验。
 
-## 第 5 章 · GPUDirect RDMA：网卡直接读写显存
+## 第 5 章 GPUDirect RDMA：网卡直接读写显存
 
 前四章讲的都是 GPU 和主机内存之间的路。跨机通信时，数据要从网卡进显存，或从显存发给网卡。如果中间先落一次主机内存，$`W_{\text{host}}`$ 就会直接叠到 $`W_{\text{comm}}`$ 上。本章讲 GPUDirect RDMA 怎么省掉这一跳，以及它对拓扑和软件的要求。
 
@@ -208,7 +208,7 @@ NCCL 通过 `NCCL_NET_GDR_LEVEL` 决定在多远的距离内启用 GPUDirect RDM
 3. 检查启动脚本中的 `NCCL_IB_HCA` 与 rank 绑核配置，确保每张 GPU 优先使用同一 PCIe switch 下的本地网卡，不出现 0 号卡去抢 7 号卡对应网卡的错位；
 4. 开启 `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET` 抽查初始化日志，确认出现 `GDRDMA` 启用记录而非 `NET/IB` 回退到主机缓冲。
 
-## 第 6 章 · GPUDirect Storage：存储直接写进显存
+## 第 6 章 GPUDirect Storage：存储直接写进显存
 
 第 5 章把网卡和显存之间的中转省掉了。存储是另一条进显存的路：训练数据、checkpoint、推理时换入的权重，都要从 NVMe 或网络文件系统读进来。本章讲 GPUDirect Storage（GDS）省掉的是什么、什么情况下会悄悄退回老路，以及怎么核对。
 
@@ -228,7 +228,7 @@ GDS 提供了兼容模式：一旦底层文件系统（如未启用 O_DIRECT 支
 
 另外，切忌在没有先看 profiler 时间线（GPU-14）的情况下盲目上 GDS：很多训练任务读数据慢，瓶颈并不在磁盘搬运到显存，而在 CPU 侧图像/视频解码、文本 tokenize 或数据增强。如果 CPU 预处理已经堵死了 DataLoader，把存储读写换成 GDS 端到端步时间也不会动；只有在确认纯读取大文件（如几十到上百 GB 的模型权重与 checkpoint 加载）卡在主机内存拷贝带宽或页缓存抖动时，GDS 才能打出立竿见影的收益。
 
-## 第 7 章 · ACS：P2P 被绕到根复合体
+## 第 7 章 ACS：P2P 被绕到根复合体
 
 第 4 章讲了 IOMMU 让裸机 P2P 出错的情况。NCCL 排障文档把 P2P 问题的两大根因归为裸机 IOMMU 与 PCIe 访问控制服务（ACS）[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)。
 
@@ -256,7 +256,7 @@ sudo setpci -s 03:00.0 ECAP_ACS+0x6.w=0000
 ./nvbandwidth -t device_to_device_memcpy_read_ce
 ```
 
-## 第 8 章 · 两类机器：DGX H100 与 GH200 的主机链路
+## 第 8 章 两类机器：DGX H100 与 GH200 的主机链路
 
 前七章的方法对任何机器都适用。本章拿两台公开资料齐全的机器练手：DGX H100 是 8 卡双路 CPU 的经典训练节点，GH200 把 CPU 和 GPU 放进同一块超级芯片。两者的主机链路形态不同，排查 $`W_{\text{host}}`$ 的重心也跟着变。
 
@@ -274,7 +274,7 @@ GH200 把 72 核 Grace CPU 和 Hopper GPU 集成在同一块超级芯片模组�
 
 无论拿到的是 DGX H100、OEM HGX 还是 GH200，绝不要把整机厂商的出厂状态当成“已经调优完毕”：同一型号不同批次的节点，只要 BIOS 版本、内核启动参数或操作系统镜像稍有差别，IOMMU 翻译模式、PCIe MPS 大小或 switch 的 ACS 开关就可能悄悄漂移，而 `nvidia-smi topo -m` 打印出来的矩阵看起来完全一模一样。每台新机上架前都应跑一遍第 9 章巡检并与同型号健康基线比对存档。
 
-## 第 9 章 · 上线前核对清单、代码练习与自测
+## 第 9 章：上线前核对清单、代码练习与自测
 
 把前八章的链路速率、拓扑、NUMA、IOMMU、ACS 和 GPUDirect 检查压成上线巡检清单，再用配套 CPU 模拟器亲手算一遍 PCIe 协议上限和符号拓扑分类。
 

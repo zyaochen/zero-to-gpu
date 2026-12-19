@@ -4,11 +4,11 @@
 
 **使用方式**：第 1 章确立验收的原则与漏斗顺序；第 2 至 6 章按耗时从短到长展开各层检查；第 7 章用 Xid 与行重映射做故障归因；第 8 章划清验收调优与作弊调参的界线；第 9 章讲结构化报告与批次基线；第 10 章提供核对清单、配套代码练习与自测题。
 
-**代码**：配套模拟器位于 [../16-node-burnin/](../16-node-burnin/)，包含 `sim_burnin.py`、`make_samples.py` 与 `test_burnin.py`，仅依赖 Python 3.9+ 标准库。判定引擎读入各层观测 JSON，按跨代比例口径（BF16 90%、HBM 85%、NVLink/busbw 80%、PCIe 80% 及对齐 NVIDIA Xid 目录的零容忍规则）输出 `PASS`（退出码 `0`）、`FAIL`（退出码 `1`）或 `CONDITIONAL`（退出码 `2`）的整机结论。
+**代码**：配套模拟器位于 [../16-node-burnin/](../16-node-burnin/)，包含 `sim_burnin.py`、`make_samples.py` 与 `test_burnin.py`，仅依赖 Python 3.9+ 标准库。判定引擎读入各层观测 JSON，按跨代比例口径（BF16 90%、HBM 85%、NVLink/busbw 80%、PCIe 80% 及对齐 NVIDIA Xid 目录的零容忍规则）输出 `PASS`（退出码 0）、`FAIL`（退出码 1）或 `CONDITIONAL`（退出码 2）的整机结论。
 
 **主线位置**：[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md) 建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。此前各篇分别拆解了账上的每一项，[GPU-15｜单机｜PyTorch 运行时](./15-runtime.md) 处理了运行时开销。本篇在机器上线前把关：一张降频的卡会同时抬高 $`T_{\text{compute}}`$ 和其他卡的等待时间 $`W_{\text{idle}}`$，一条慢链路会抬高 $`W_{\text{comm}}`$。单机验收过关后，多机之间的网络交由 [GPU-17｜集群｜RDMA 网络：InfiniBand、RoCE 与拥塞控制](./17-rdma.md) 处理。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **最慢的卡决定整机**：环形 all-reduce 按最慢的一跳推进，同步训练每一步都等最慢的卡算完，验收必须看逐卡最小值和卡间极差，而不是整机平均值（第 1 章）。[[1]](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md)
 - **先读状态再加负载**：持久模式、ECC 计数、PCIe 代际和宽度、NVLink 在线数、Fabric State 只需几秒就能读清，不该等到数小时压测才暴露低级配置错误（第 2 章）。[[2]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)[[3]](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md) 解释了矩阵乘为何达不到硬件峰值，构成第 4 章单卡合格线的理论背景；[GPU-09｜系统｜驱动、CUDA 兼容与 Xid](./09-driver.md) 讲清了驱动栈与 Xid 机制，本篇聚焦用 Xid 做上线前归因；[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md) 与 [GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md) 分别展开了 PCIe 与 NVLink 架构，本篇将其测量方法落成验收判据；[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md) 介绍了 DCGM 指标与 Nsight 的使用与冲突；集群级长周期故障与容错见 [GPU-20｜集群｜可靠性与可观测：故障、静默错误与 checkpoint](./20-reliability.md)。
 
-## 第 1 章 · 单机验收要回答什么
+## 第 1 章：单机验收要回答什么
 
 前面几篇拆解了单卡计算、显存、机内互联和软件运行时。当一台全新的 8 卡服务器到货，或者一台故障机修完准备重返资源池时，运维和系统工程师面对的是一个最直接的把关问题：这台机器能不能接生产作业。单机验收的目的，就是把这个笼统的问题拆成一组可测量、可自动判决、可跨机器对比的检查。
 
@@ -51,7 +51,7 @@
 
 ![按耗时从短到长排：先排掉便宜的问题](assets/16-node-burnin/fig-02.svg)
 
-## 第 2 章 · 静态体检：几秒钟排掉配置问题
+## 第 2 章 静态体检：几秒钟排掉配置问题
 
 机房里大量看似"性能不达标"的工单，根源其实只是部署配置偏差：驱动与固件版本错配、持久模式没开、PCIe 协商降代、NVLink 少了一条或者 Fabric Manager 注册失败。这些缺陷完全不需要跑任何计算负载，用只读命令几秒钟就能查个底朝天。
 
@@ -85,7 +85,7 @@ DCGM 的一级诊断（`dcgmi diag -r 1`）同样覆盖了软件库版本、待�
 
 ![静态体检：只读状态，几秒钟排掉配置问题](assets/16-node-burnin/fig-03.svg)
 
-## 第 3 章 · DCGM 诊断：四个级别各管什么
+## 第 3 章 DCGM 诊断：四个级别各管什么
 
 静态体检只读寄存器和驱动状态，不会给 GPU 施加真实压力。漏斗的第二层交给 NVIDIA 官方的 DCGM 诊断工具（`dcgmi diag`）：它按四个级别组织了一组插件，从数秒级的软件环境校验一直延伸到两小时以上的显存遍历与功耗脉冲测试。
 
@@ -123,7 +123,7 @@ dcgmi diag -r "pcie,diagnostic"
 
 同样重要的是看清官方文档明确划出的边界：DCGM 诊断**不提供全面的底层硬件诊断，不主动修复问题，不替代厂商的现场诊断工具（Field Diagnostics）**，也不直接走 RMA 返修流程[[4]](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-diagnostics.html)。因此，工程上要把 DCGM 当作筛查器——一旦报出硬件类 FAIL，先按失败插件名与卡号做定向复测，确认不是配置或驱动问题后，再交给厂商现场诊断工具出返修凭据（第 7 章）。
 
-## 第 4 章 · 单卡微基准：和规格比，也和邻居比
+## 第 4 章 单卡微基准：和规格比，也和邻居比
 
 DCGM 通过只说明卡没有明显坏掉，却不代表每张卡都能跑出应有的算力和带宽。单卡微基准用大规模稠密矩阵乘和显存拷贝给每张卡独立打分，再把同机 8 张卡横向对比，专门揪出"不报错但跑得慢"的亚健康卡。
 
@@ -165,9 +165,9 @@ $ python3 sim_burnin.py report samples/fail_gpu5_slow.json; echo "exit=$?"
 exit=1
 ```
 
-健康机的 8 卡极差仅为 `1.1%`，整机返回 `PASS`（退出码 `0`）。而在 `fail_gpu5_slow.json` 中，仅 GPU5 一张卡掉到 `850.0 TFLOPS`，不仅本身低于 `890` TFLOPS 的九成线，还将整机卡间极差拉升到 `7.7%`（超过 `5.0%` 上限），触发两项 `FAIL`、整机拒收（退出码 `1`）。两项同时报警把问题精确收敛到了 GPU5 这一张卡上，接下来只需针对 GPU5 核查时钟、结温和降频原因（第 6 章）。
+健康机的 8 卡极差仅为 1.1%，整机返回 `PASS`（退出码 0）。而在 `fail_gpu5_slow.json` 中，仅 GPU5 一张卡掉到 850.0 TFLOPS，不仅本身低于 890 TFLOPS 的九成线，还将整机卡间极差拉升到 7.7%（超过 5.0% 上限），触发两项 `FAIL`、整机拒收（退出码 1）。两项同时报警把问题精确收敛到了 GPU5 这一张卡上，接下来只需针对 GPU5 核查时钟、结温和降频原因（第 6 章）。
 
-## 第 5 章 · 互联：逐条链路测，再测集合通信
+## 第 5 章 互联：逐条链路测，再测集合通信
 
 8 张卡各自跑分都过关，多卡训练依然可能卡在机内通信上。GPU-13 详细剖析了 NVLink 4、NVSwitch 架构及带宽度量公式，本篇把这些工具落地为两步互联验收：先测 8×8 点对点矩阵把问题定位到具体的卡和路径，再测整机 all-reduce 总线带宽确认集合通信环路没有短板。
 
@@ -195,7 +195,7 @@ $$\text{busbw} = \text{algbw} \times \frac{2(n - 1)}{n}$$
 
 工程上切忌只跑 all-reduce 而不看点对点矩阵：all-reduce 只给出整个环的一个汇总数字，一旦偏低，最慢的那一跳被摊在总时间里，你根本无从判断是哪张卡或哪条链路出了问题。正确顺序是先用点对点矩阵定位，再用 all-reduce 确认整机协同。DCGM 的 `r3`/`r4` 已经内置了 `nvbandwidth` 与 `nccl_tests` 插件[[4]](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-diagnostics.html)，需要看不同消息大小的分段曲线时再单独执行 `nccl-tests`。
 
-配套判定引擎对 NVLink 点对点单向带宽和 all-reduce `busbw` 均设 `PASS` 线为单向标称值的 80%（$`360\text{ GB/s}`$；其中 P2P `337.5–360 GB/s`、busbw `315–360 GB/s` 为 `WARN`，低于下限为 `FAIL`）。观察 `fail_link_xid.json` 的判定输出，可以看到单条慢链路如何把整个环拉下水：
+配套判定引擎对 NVLink 点对点单向带宽和 all-reduce `busbw` 均设 `PASS` 线为单向标称值的 80%（$`360\text{ GB/s}`$；其中 P2P 337.5–360 GB/s、busbw 315–360 GB/s 为 `WARN`，低于下限为 `FAIL`）。观察 `fail_link_xid.json` 的判定输出，可以看到单条慢链路如何把整个环拉下水：
 
 ```bash
 $ python3 sim_burnin.py report samples/fail_link_xid.json; echo "exit=$?"
@@ -207,9 +207,9 @@ $ python3 sim_burnin.py report samples/fail_link_xid.json; echo "exit=$?"
 exit=1
 ```
 
-8 张卡的单卡算力极差只有 `1.1%`（全员正常），但 GPU2 的 NVLink P2P 单向带宽跌到 `320.0 GB/s`，紧接着把整机 all-reduce `busbw` 拖到 `300.0 GB/s`，叠加内核里捕捉到的致命 Xid 79，引擎直接输出 `FAIL`。
+8 张卡的单卡算力极差只有 1.1%（全员正常），但 GPU2 的 NVLink P2P 单向带宽跌到 320.0 GB/s，紧接着把整机 all-reduce `busbw` 拖到 300.0 GB/s，叠加内核里捕捉到的致命 Xid 79，引擎直接输出 `FAIL`。
 
-## 第 6 章 · 压测：在满功耗下跑够时间
+## 第 6 章 压测：在满功耗下跑够时间
 
 单卡微基准与互联测试每项只持续几分钟，机箱连热平衡都还没建立起来。真正折磨生产集群的隐患——风道设计缺陷导致的慢热降频、电源模块扛不住同步前向/反向切换时的电流尖峰、HBM 在持续高温下的位翻转——只有在满功耗、长时间运行后才会浮出水面。
 
@@ -241,7 +241,7 @@ DCGM 的 `r3`/`r4` 把不同类型的物理压力拆到了五个插件里，各�
 
 配套代码对 burn-in 长测的工程约定是：**压测时长不少于 24 小时**（不足 24 小时给 `WARN`），期间掉卡次数、ECC 双位错误数、异常降频事件数与 NCCL 通信失败数必须全为零；结温阈值方面，$`\ge 83^\circ\text{C}`$ 判 `FAIL`，$`78\text{–}83^\circ\text{C}`$ 落入余量区判 `WARN`（具体机型上限应以厂商规格书为准）。一旦压测途中因为修复问题中断，修完后必须重跑完整的 24 小时周期，不能只补跑剩余小时数。
 
-## 第 7 章 · FAIL 之后：按 Xid 和显存错误归因
+## 第 7 章 FAIL 之后：按 Xid 和显存错误归因
 
 漏斗拦下一台 FAIL 的机器只是前半步，后半步是迅速判断究竟该重启重置、排查驱动、换线缆/转接卡，还是直接走厂商返修（RMA）。Linux 内核日志里的 Xid 编号与 `nvidia-smi` 里的显存行重映射记录，提供了最直接的归因线索。
 
@@ -251,16 +251,16 @@ NVIDIA 的 Xid 目录为每个错误编号给出了原因说明与推荐处置�
 
 | Xid | 含义 | Xid 目录建议处置 | 验收分级与动作 |
 |---|---|---|---|
-| `48` | 双位 ECC 错误（不可纠正显存错误） | `WORKFLOW_XID_48` | **致命（FAIL）**：拒收，排查显存与行重映射 |
-| `64` | 显存行重映射失败（备用行耗尽或硬件异常） | `RESET_GPU`、`CONTACT_SUPPORT` | **致命（FAIL）**：拒收，联系厂商走现场诊断 |
-| `74` | 到对端 GPU 或 NVSwitch 的 NVLink 连接出错 | `WORKFLOW_NVLINK_ERR`、`CONTACT_SUPPORT` | **致命（FAIL）**：两端同查，复测互联矩阵 |
-| `79` | GPU 从 PCIe 总线上掉线 | `RESTART_BM`、`CONTACT_SUPPORT` | **致命（FAIL）**：拒收，重点查 PCIe 链路/供电 |
-| `95` | 未被隔离的不可纠正显存错误 | `RESET_GPU` | **致命（FAIL）**：拒收，排查显存并防复发 |
-| `63` | 显存行重映射事件 | `IGNORE` | **告警（WARN）**：记录并核查累计重映射计数 |
-| `94` | 已被隔离的显存错误 | `RESTART_APP` | **告警（WARN）**：记录并观察是否反复出现 |
-| `119`、`120` | GSP RPC 超时 / GSP 固件错误 | `RESET_GPU`、`INVESTIGATE_SW` | **告警（WARN）**：重置后复测，排查驱动与固件版本 |
+| 48 | 双位 ECC 错误（不可纠正显存错误） | `WORKFLOW_XID_48` | **致命（FAIL）**：拒收，排查显存与行重映射 |
+| 64 | 显存行重映射失败（备用行耗尽或硬件异常） | `RESET_GPU`、`CONTACT_SUPPORT` | **致命（FAIL）**：拒收，联系厂商走现场诊断 |
+| 74 | 到对端 GPU 或 NVSwitch 的 NVLink 连接出错 | `WORKFLOW_NVLINK_ERR`、`CONTACT_SUPPORT` | **致命（FAIL）**：两端同查，复测互联矩阵 |
+| 79 | GPU 从 PCIe 总线上掉线 | `RESTART_BM`、`CONTACT_SUPPORT` | **致命（FAIL）**：拒收，重点查 PCIe 链路/供电 |
+| 95 | 未被隔离的不可纠正显存错误 | `RESET_GPU` | **致命（FAIL）**：拒收，排查显存并防复发 |
+| 63 | 显存行重映射事件 | `IGNORE` | **告警（WARN）**：记录并核查累计重映射计数 |
+| 94 | 已被隔离的显存错误 | `RESTART_APP` | **告警（WARN）**：记录并观察是否反复出现 |
+| 119、120 | GSP RPC 超时 / GSP 固件错误 | `RESET_GPU`、`INVESTIGATE_SW` | **告警（WARN）**：重置后复测，排查驱动与固件版本 |
 
-两条现场归因经验格外关键。其一，**Xid 79 不一定坏在 GPU 卡本身**：目录明确指出它常由 PCIe 链路上的硬件故障引发[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)，因此不能一见 79 就盲目换卡，还要同步排查 Riser 转接卡、线缆、主板插槽和供电排线。其二，**Xid 74 必须两端同查**：当一张卡或 NVSwitch 端口出故障时，与它直连的健康对端卡也会同步报出 Xid 74[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)，单看日志里谁报错就换谁很容易换错卡。此外，配套代码将 `48 / 64 / 74 / 79 / 95` 划为零容忍致命项（`FAIL`），将 `13 / 31 / 43 / 45 / 63 / 92 / 94 / 119 / 120` 划为告警项（`WARN`），与 `09-driver/sim_xid.py` 及 NVIDIA 官方目录保持一致：例如 `119/120` 优先重置 GPU 并排查软件，不直接误判返修，而 `74` 作为物理互联错误直接拦截拒收。由于目录建议会随驱动代际微调，最终定级仍应以当前驱动版本对应的官方目录原文为准。
+两条现场归因经验格外关键。其一，**Xid 79 不一定坏在 GPU 卡本身**：目录明确指出它常由 PCIe 链路上的硬件故障引发[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)，因此不能一见 79 就盲目换卡，还要同步排查 Riser 转接卡、线缆、主板插槽和供电排线。其二，**Xid 74 必须两端同查**：当一张卡或 NVSwitch 端口出故障时，与它直连的健康对端卡也会同步报出 Xid 74[[7]](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)，单看日志里谁报错就换谁很容易换错卡。此外，配套代码将 48 / 64 / 74 / 79 / 95 划为零容忍致命项（`FAIL`），将 13 / 31 / 43 / 45 / 63 / 92 / 94 / 119 / 120 划为告警项（`WARN`），与 `09-driver/sim_xid.py` 及 NVIDIA 官方目录保持一致：例如 119/120 优先重置 GPU 并排查软件，不直接误判返修，而 74 作为物理互联错误直接拦截拒收。由于目录建议会随驱动代际微调，最终定级仍应以当前驱动版本对应的官方目录原文为准。
 
 ![FAIL 之后：按 Xid 目录的建议处理分流](assets/16-node-burnin/fig-08.svg)
 
@@ -270,7 +270,7 @@ NVIDIA 的 Xid 目录为每个错误编号给出了原因说明与推荐处置�
 
 至于一张卡究竟有没有达到返修（RMA）门槛，决定权不在 DCGM，而在 NVIDIA 的现场诊断工具（Field Diagnostics）[[8]](https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/rma-policy-thresholds-for-row-remapping.html)[[4]](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-diagnostics.html)。官方显存管理文档明确列出了触发返修评估的行重映射门槛，例如：单个 bank 因不可纠正错误已重映射 8 行后再次重映射失败，或者整张卡因不可纠正错误累计重映射达到 512 次[[8]](https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/rma-policy-thresholds-for-row-remapping.html)。验收发现显存持续出错或触及上述红线时，应立即移交厂商现场诊断工具出据报告并走 RMA。
 
-## 第 8 章 · 调优的边界：让测量可重复，不为过线而调
+## 第 8 章 调优的边界：让测量可重复，不为过线而调
 
 单机验收里的"调优"与业务训练调优有着本质区别。业务调优是想办法压榨硬件让特定模型跑得更快；而验收调优只允许做两件事：**把机器恢复到出厂应有的规范状态**，以及**消除测试环境噪声让测量结果可重复**。任何为了帮某台机器勉强过线而私自改参数的动作，本质上都是在欺骗后面的生产调度器。
 
@@ -288,7 +288,7 @@ NVIDIA 的 Xid 目录为每个错误编号给出了原因说明与推荐处置�
 
 此外还要留意监控工具之间的采集冲突：DCGM 在开启硬件性能分析（Profiling）指标采集时，会与 Nsight Systems、Nsight Compute 等开发者剖析工具争抢硬件计数器而冲突[[12]](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html)。验收排障需要用 Nsight 抓单卡细节时，应先暂停 DCGM 的性能分析采集（参见 GPU-14 第 8 章），查完后再恢复。
 
-## 第 9 章 · 报告与基线：让每台机器可比
+## 第 9 章 报告与基线：让每台机器可比
 
 验收不是跑完命令看一眼屏幕就结束的。单台机器需要留下一份半年后仍能回溯的电子档案；批量交付几百台机器时，所有报告更要能聚合统计，用来识别整批次的系统性劣化。
 
@@ -296,9 +296,9 @@ NVIDIA 的 Xid 目录为每个错误编号给出了原因说明与推荐处置�
 
 配套判定引擎 [../16-node-burnin/sim_burnin.py](../16-node-burnin/sim_burnin.py) 示范了标准化的自动化验收流水线：每一层检查各自产出一份 JSON 观测记录，汇总后交由引擎逐条比对实测值、要求与等级（`PASS` / `WARN` / `FAIL`），再按三条硬规则聚合整机结论：
 
-- 任一项为 `FAIL` → 整机 **`FAIL`**（拒收，进程退出码 **`1`**）。
-- 无 `FAIL` 但存在至少一项 `WARN` → 整机 **`CONDITIONAL`**（附条件/待复核，进程退出码 **`2`**）。
-- 全部项目为 `PASS` → 整机 **`PASS`**（放行，进程退出码 **`0`**）。
+- 任一项为 `FAIL` → 整机 **`FAIL`**（拒收，进程退出码 **1**）。
+- 无 `FAIL` 但存在至少一项 `WARN` → 整机 **`CONDITIONAL`**（附条件/待复核，进程退出码 **2**）。
+- 全部项目为 `PASS` → 整机 **`PASS`**（放行，进程退出码 **0**）。
 
 以 `warn_temp_short_burn.json` 为例，整机没有任何硬性故障，但 GPU0 结温落在了 `78–83°C` 余量区，且 burn-in 只跑了 12 小时：
 
@@ -311,7 +311,7 @@ $ python3 sim_burnin.py report samples/warn_temp_short_burn.json; echo "exit=$?"
 exit=2
 ```
 
-三种退出码（`0` / `1` / `2`）让上游编排系统无需正则解析文本即可分流：退出码 `0` 自动入池，退出码 `1` 自动打标隔离并建维修单，退出码 `2` 进入人工复核或自动触发补跑 24 小时压测与散热巡检。
+三种退出码（0 / 1 / 2）让上游编排系统无需正则解析文本即可分流：退出码 0 自动入池，退出码 1 自动打标隔离并建维修单，退出码 2 进入人工复核或自动触发补跑 24 小时压测与散热巡检。
 
 ![整机结论：任一 FAIL 即 FAIL，有 WARN 是 CONDITIONAL](assets/16-node-burnin/fig-10.svg)
 
@@ -321,7 +321,7 @@ exit=2
 
 完整的验收档案必须同时存下**逐卡/逐链路实测值**与**测量条件元数据**（驱动版本、VBIOS/固件版本、时钟设置、DCGM 及微基准工具版本与参数）。当整批机器陆续上架时，把同批次健康机器的逐卡成绩汇总成分布，得到**批次基线**。比起静态的 90%/85%/80% 比例线，批次基线往往更灵敏：一台机器即便高于比例线，只要显著落在同批次分布的下沿，就值得提前排查；返修回来的机器既和批次基线比，也和自己返修前的历史档案比，才能确认故障是否彻底根除。一旦驱动大版本、固件或测试工具发生变化，旧基线不再直接可比，必须重新采样建档。
 
-## 第 10 章 · 验收核对清单与自测
+## 第 10 章：验收核对清单与自测
 
 前九章按漏斗顺序走完了单机验收的全流程：从逐卡看极差的原则出发，依次经静态体检、DCGM 四级诊断、单卡微基准、机内互联与 24 小时满功耗压测，再用 Xid 与行重映射完成归因、划清调优边界并落盘基线。下面将全篇浓缩为上线核对清单、配套代码实验和自测题。
 
@@ -359,8 +359,8 @@ done
 动手扩展实验（任选 2–3 项在本地验证）：
 
 1. **跨代比例口径验证**：复制一份 `samples/healthy_pass.json`，将机型字段改为 `A100-SXM` 并按 A100 规格调整各卡 BF16（稠密峰值 312 TFLOPS）与 HBM 带宽（2.0 TB/s），观察 `sim_burnin.py` 如何自动按 90%/85% 比例缩放合格线。
-2. **模拟"平均过关但极差超标"**：修改某份样例，让 7 张卡跑到 `960 TFLOPS`、仅 1 张卡跑到 `900 TFLOPS`（全员高于 890 合格线），跑 `sim_burnin.py report` 观察卡间极差如何单独把整机拦成 `FAIL`。
-3. **验证 Xid 分流规则**：分别往观测 JSON 的 `xids` 列表填入 `74`（NVLink 致命错误）与 `119`（GSP 软件排查类错误），对比引擎输出的判定等级与处置提示。
+2. **模拟"平均过关但极差超标"**：修改某份样例，让 7 张卡跑到 960 TFLOPS、仅 1 张卡跑到 900 TFLOPS（全员高于 890 合格线），跑 `sim_burnin.py report` 观察卡间极差如何单独把整机拦成 `FAIL`。
+3. **验证 Xid 分流规则**：分别往观测 JSON 的 `xids` 列表填入 74（NVLink 致命错误）与 119（GSP 软件排查类错误），对比引擎输出的判定等级与处置提示。
 
 ### 自测题
 

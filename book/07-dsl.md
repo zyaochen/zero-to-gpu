@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-04 到 GPU-06 在 CUDA C++ 里处理 kernel 内部的 $`W_{\text{mem}}`$ 和 Tensor Core 喂数问题。本篇不新增等待项，处理的是同一批等待“交给谁来消”：哪些流水、分块和异步留给编译器或库，哪些仍要自己写。抽象层最大的回报是融合，最重要的融合算子注意力交给 GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **Triton 分块的是程序，不是线程**。一个程序实例处理一整块数据，线程分工、共享内存和指令选择交给编译器；块大小、warp 数和流水级数交给 autotune，key 一变就全部重测（第 1、2 章）[[1]](https://triton-lang.org/main/programming-guide/chapter-1/introduction.html)[[2]](https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html)。
 - **块的顺序影响 L2**。官方教程的 9×9 例子里，前 9 个输出块按行优先要读 90 块，分组顺序只读 54 块（唯一加载减少 40.0%），A100 上从 220 TFLOPS 提到 245 TFLOPS（第 3 章）[[2]](https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-05（[GPU-05｜硬件｜GEMM 逐步优化：从朴素循环到 warp 分块](./05-gemm.md)）用 CUDA C++ 逐步优化 GEMM，本篇看同一件事在更高的抽象层怎么写。GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）讲 `wgmma`、TMA、`tcgen05` 和低精度格式的指令细节，本篇只讲它们对写法的影响。GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）讲注意力内核。GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）讲 Nsight Compute 等分析工具，本篇用到时只说看什么。
 
-## 第 1 章 · 三层抽象：流水和分块由谁来排
+## 第 1 章 三层抽象：流水和分块由谁来排
 
 GPU-05 用 CUDA C++ 把矩阵乘从朴素循环一步步改到 warp 分块，GPU-06 换上了 Tensor Core。每一步都要手算分块大小、共享内存布局、同步点和流水深度。本章先看清手写之外的两条路分别替你做了哪些事，又把哪些事留给你，再定下本篇比较的尺子。
 
@@ -46,7 +46,7 @@ CUDA 的编程模型是标量程序加分块的线程：你写一个线程做什
 
 差距出来后，沿着块调度、共享内存预算、软件流水和底层指令四个维度逐层定位：能在当前抽象层靠改配置或改布局解决的就留在本层，这一层表达不了时再往下切一层。
 
-## 第 2 章 · Triton 的块程序：你写块，编译器排线程
+## 第 2 章 Triton 的块程序：你写块，编译器排线程
 
 第 1 章说 Triton 以块为单位。本章看这个模型具体长什么样：一个程序实例拿到什么、读写怎么表达、配置怎么交给自动调优。读懂这一层，后面两章的矩阵乘案例才看得懂改的是什么。
 
@@ -98,7 +98,7 @@ def matmul_kernel(
 
 线上服务千万不要把 autotune 直接留到推理请求到来时现场跑：一旦遇到新形状，首请求要卡住把整套候选配置全编全测一遍，尾延迟立刻炸掉。另外，实测挑出的最优值如果正好顶在候选集合的边界上，说明搜索空间还不够宽；而且这组最优值只对当前卡型和当前 Triton 版本成立。成熟的工程做法是离线对业务常见形状区间调优并把配置表固化下来，换卡或升级 Triton 后再重新离线校准并复测确认不是测量噪声。
 
-## 第 3 章 · Triton 矩阵乘：块的顺序、共享内存预算与持久化网格
+## 第 3 章 Triton 矩阵乘：块的顺序、共享内存预算与持久化网格
 
 第 2 章讲了块程序模型，本章看矩阵乘里直接左右性能的三个决定：程序实例按什么顺序扫过输出块、一组配置能不能放进目标卡的共享内存，以及持久化（persistent）kernel 怎么缩减启动网格。
 
@@ -151,7 +151,7 @@ python3 ../07-dsl/sim_autotune.py persistent-grid --gpu h100-sxm --m 4096 --n 40
   网格缩减倍数               31.03x
 ```
 
-## 第 4 章 · CuTe 布局：把下标公式变成可组合的对象
+## 第 4 章 CuTe 布局：把下标公式变成可组合的对象
 
 Triton 把下标藏进编译器。CUTLASS 走相反的路：把下标公式显式写成一个对象，叫布局（Layout），再给它一套运算，让分块、分线程、重排都用同一套运算表达。本章讲布局是什么、它的几种运算各做什么，以及 swizzle 怎么挂在布局上。
 
@@ -197,7 +197,7 @@ CuTe Swizzle 32-Bank 冲突分析 (32×32, f32)
 
 实际工程里，CUTLASS 已经为常用的 Tensor Core 路径预先配好了 `Swizzle` 参数，改完布局后仍应以 Nsight Compute 的 bank 冲突计数和实测 kernel 时间一起复核。
 
-## 第 5 章 · CUTLASS 3.x 与 CuTe DSL：按层组装一个 GEMM
+## 第 5 章 CUTLASS 3.x 与 CuTe DSL：按层组装一个 GEMM
 
 第 4 章的布局是零件。本章看 CUTLASS 怎么把零件装成一个完整的 GEMM：分几层、每层管什么，以及 CUTLASS 4.x 的 Python 写法改变了什么。
 
@@ -220,7 +220,7 @@ CUTLASS 4.x 起有了 Python 的 kernel 编写栈，在 Python 语法下保留�
 
 对比 Triton，差别在控制粒度。Triton 里线程和共享内存是看不见的；CuTe DSL 里它们仍然显式存在，只是不用再写 C++ 模板和等漫长的 nvcc 编译。选哪个，看你需要控制到哪一层：要改 warp 分工、改 TMA 和 Tensor Core 指令的组织方式，用 CuTe DSL 或 C++；只需要换一种融合或块调度，Triton 往往够用。
 
-## 第 6 章 · Hopper：TMA、warpgroup 和 warp 特化
+## 第 6 章 Hopper：TMA、warpgroup 和 warp 特化
 
 前两章讲的是写法。本章看 Hopper 这一代硬件加了什么，为什么 CUTLASS 和 FlashAttention-3 这类 kernel 要按“生产者、消费者”重新组织，以及这对三层写法分别意味着什么。
 
@@ -244,7 +244,7 @@ Hopper 的 Tensor Core 指令（CUTLASS 文档里叫 GMMA）以 128 个线程、
 
 换到 H100 时别指望把 Ampere 时代写好的 kernel 直接跑上去就能吃满新硬件：TMA、warpgroup 指令和 warp 特化都需要显式选用对应的 `sm_90` CUTLASS 调度或新版 Triton，并用 Nsight Compute 核对实际执行的指令是不是已经从 `HMMA` 切到了 `HGMMA`、搬运是否真正和计算交叠。
 
-## 第 7 章 · 融合的回报：FlashAttention 三代的利用率
+## 第 7 章 融合的回报：FlashAttention 三代的利用率
 
 前几章都以矩阵乘为例。抽象层真正值钱的地方，是把几个算子融成一个 kernel，而厂商库不提供这种组合。注意力是最典型的例子。本章用 FlashAttention 三代论文的公开数字，看融合和硬件特性各贡献了多少；注意力内核本身的细节留给 GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）。
 
@@ -264,7 +264,7 @@ Hopper 的 Tensor Core 指令（CUTLASS 文档里叫 GMMA）以 128 个线程、
 
 三代合起来看，评估和优化一个融合 kernel 的顺序很清晰：先确认没有中间张量不必要地写回 HBM（融合省访存），再修块和 warp 的工作划分（同一代硬件吃满计算单元），最后针对新架构把搬运和计算做异步交叠。前两件事在 Triton 里就能写得很好；第三步里对 TMA 和 warp 特化的细致编排，FlashAttention-3 是落在 CUTLASS 和 CuTe 这一层实现的。
 
-## 第 8 章 · Blackwell：tcgen05 和更低的精度
+## 第 8 章 Blackwell：tcgen05 和更低的精度
 
 Hopper 的写法刚稳定，Blackwell 又换了一套 Tensor Core 指令。本章只讲 CUTLASS 文档里已经写明的变化，以及它对三层写法的影响；`tcgen05` 和 Tensor Memory 的指令细节、低精度格式本身见 GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）第 4、5 章。
 
@@ -282,7 +282,7 @@ CUTLASS 文档提醒，Blackwell SM100 的 kernel 在 warp 特化的结构上和
 
 Triton 这边，持久化矩阵乘教程里已经包含一个 Blackwell 上两个 CTA 协作的 TMA 变体[[16]](https://triton-lang.org/main/getting-started/tutorials/09-persistent-matmul.html)。为 `sm_90` 编译的旧二进制拿到 Blackwell 上虽然能跑，但吞吐只停在 Hopper 水平，不会自动变成 `tcgen05`；迁移时必须按目标架构重新编译或升级 Triton 重新 autotune，并用 Nsight Compute 核对实际执行的指令与块缩放因子的读取是否成为新瓶颈。
 
-## 第 9 章 · 调试、校验和选层
+## 第 9 章：调试、校验和选层
 
 抽象层越高，出错时离现场越远。本章讲三件事：Triton 出错怎么查，CUTLASS 的 kernel 怎么同时校验和测速，以及一个算子最后该停在哪一层。
 
@@ -320,7 +320,7 @@ CUTLASS Profiler 默认先做常规校验，再做性能测试[[20]](https://doc
 - **需要控制 warp 特化、TMA 和 Tensor Core 指令的组织，或吃最新架构特性**：用 CUTLASS 或 CuTe DSL（第 4 到 6 章、第 8 章）。
 - **上面都表达不了**：最后才退回手写 CUDA C++。
 
-## 第 10 章 · 上线前核对清单、代码练习与自测
+## 第 10 章：上线前核对清单、代码练习与自测
 
 把前九章的尺子、块调度、共享内存预算、布局与选层规则收束成一张上线前核对清单，再通过配套 CPU 模拟器亲手验证关键结论。
 
@@ -343,7 +343,7 @@ CUTLASS Profiler 默认先做常规校验，再做性能测试[[20]](https://doc
 
 1. **复现 Triton 官方教程的 90 → 54 块分组**：运行 `python3 sim_dsl.py block-order --m 1152 --n 1152 --k 1152 --group-size-m 3 --block-size-m 128 --block-size-n 128 --block-size-k 128`，再把 `--group-size-m` 改成 1 和 9 对比窗口内的唯一 A/B 加载块数，体会为何 $`\text{GROUP\_SIZE\_M}`$ 过小或过大都会让 L2 复用回落。
 2. **跨卡型扫描真实共享内存预算与持久化网格**：依次运行 `python3 sim_autotune.py autotune-sweep --gpu h100-sxm`、`--gpu a100-sxm`、`--gpu rtx-4090`，观察 54 个候选配置在 227 / 163 / 99 KiB 上限下如何被筛成 46 / 36 / 16 个；再运行 `python3 sim_autotune.py persistent-grid --gpu h100-sxm --m 4096 --n 4096 --k 4096 --block-m 64 --block-n 64`，验证持久化网格如何把 4096 个输出瓦片压到 132 个常驻块。
-3. **验证 CuTe 布局 `coalesce` 与 `Swizzle` 位级冲突消除**：运行 `python3 sim_dsl.py layout-algebra --shape "256:128,128:1" --coalesce` 观察行主序连续合并，再依次用 `--swizzle-bits 0`、`3`、`5` 运行 `python3 sim_dsl.py swizzle --dtype f32`，观察 32-bank 列访问冲突如何按 $`32 \to 4 \to 1`$ 逐级归零。
+3. **验证 CuTe 布局 `coalesce` 与 `Swizzle` 位级冲突消除**：运行 `python3 sim_dsl.py layout-algebra --shape "256:128,128:1" --coalesce` 观察行主序连续合并，再依次用 `--swizzle-bits 0`、3、5 运行 `python3 sim_dsl.py swizzle --dtype f32`，观察 32-bank 列访问冲突如何按 $`32 \to 4 \to 1`$ 逐级归零。
 4. **运行完整单元测试**：执行 `python3 test_dsl.py`，确认 8 个单元测试全部通过（涵盖 90→54 块分组、行列 coalesce、Swizzle 冲突路数与各卡共享内存上限单调性）。如果有 NVIDIA GPU，可进一步阅读 [`gpu_triton_mm.py`](../07-dsl/gpu_triton_mm.py) 与 [`gpu_cute_add.py`](../07-dsl/gpu_cute_add.py)。
 
 ### 自测题

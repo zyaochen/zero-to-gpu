@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-04 到 GPU-06 处理了 kernel 内部的 $`W_{\text{mem}}`$ 和 Tensor Core 喂数，GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）讲了把这些交给 Triton、CUTLASS 和 CuTe 的写法。本篇把前面所有手段用在一个算子上：注意力的 $`W_{\text{mem}}`$ 来自 $`N \times N`$ 中间矩阵的往返，消掉之后，瓶颈依次转到工作划分、异步重叠和指数单元。硬件篇到此结束，下一篇 GPU-09（[GPU-09｜系统｜驱动、CUDA 兼容与 Xid](./09-driver.md)）进入系统层，讲驱动、CUDA 兼容与 Xid。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **标准注意力的时间大多花在搬 $`S`$ 和 $`P`$ 上**。$`N = 8192`$、$`d = 128`$、32 个头时，H100 上计算下限约 1.11 ms，加上 Q/K/V/O 读写后标准三段式总流量 17.45 GB（其中 $`S`$、$`P`$ 读写约 17.2 GB、5.13 ms），搬运是计算的 4.6 倍（第 1 章）[[1]](https://www.nvidia.com/en-us/data-center/h100/)。
 - **在线 softmax 让注意力可以分块**。维护每行的最大值和指数和，最大值变大时乘 $`\exp(m - m')`$ 换基准，不必等整行到齐（第 2 章）[[2]](https://arxiv.org/abs/1805.02867)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-04（[GPU-04｜硬件｜访存与归约：合并访存、共享内存与 warp 归约](./04-memory.md)）讲显存层次和访存优化，GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）讲 Tensor Core、WGMMA 和 `tcgen05` 指令，GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）讲 Triton、CUTLASS 和 CuTe 的写法，本篇把它们用在注意力上。KV cache 的分页管理和推理引擎调度在 GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)），FlexAttention 依赖的 `torch.compile` 在 GPU-15（[GPU-15｜单机｜PyTorch 运行时](./15-runtime.md)）。
 
-## 第 1 章 · 注意力在等什么：分数矩阵的来回搬运
+## 第 1 章 注意力在等什么：分数矩阵的来回搬运
 
 GPU-07 说抽象层最大的回报是融合，注意力是最典型的例子。本章先算一笔账：标准写法的注意力，时间花在哪里。结论是，大部分时间花在把一个随序列长度平方增长的中间矩阵写回显存、再读出来，矩阵乘本身只占一小部分。
 
@@ -67,7 +67,7 @@ python3 ../08-attention/sim_attn.py savings \
 
 FlashAttention 系列的出发点就在这里：让 $`S`$ 和 $`P`$ 不再完整地写回 HBM，只在片上的 SRAM 里分块处理[[3]](https://arxiv.org/abs/2205.14135)。片上空间有限，H100 每个 SM 的共享内存最多 228 KiB[[12]](https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html)，放不下 4.29 GB 的 $`S`$，所以必须分块；分块后访存耗时从 5.21 ms 压到 1.32 ms，逼近 1.11 ms 的计算下限。要让分块成立，先要解决 softmax 需要先知道整行最大值和总和的问题，这是第 2 章在线 softmax 的主题。
 
-## 第 2 章 · 在线 softmax：边读边改，不等整行到齐
+## 第 2 章 在线 softmax：边读边改，不等整行到齐
 
 第 1 章的结论是 $`S`$ 和 $`P`$ 不能整个写回显存，只能分块处理。难点在 softmax：每个元素都要除以整行的指数和，而且为了数值稳定，还要先减去整行最大值。块是一块一块到的，整行要到最后才齐。本章讲在线 softmax 怎么绕过这个限制。
 
@@ -91,7 +91,7 @@ $$m' = \max(m, \max_j S_{ij}), \quad \alpha = e^{m - m'}, \quad l' = \alpha \cdo
 
 前向只需额外存下每行的统计量（$`m`$、$`l`$ 或合并后的 log-sum-exp），供反向在片上重算（第 8 章）。代价是多出来的非矩阵乘运算：每个块都要做 `exp`、乘缩放因子、比较最大值。在 A100 上这类运算比矩阵乘贵很多倍（第 4 章），到 Blackwell 上甚至再度成为主瓶颈（第 7 章），所以后续几代 FlashAttention 都在持续压降重缩放和 `exp` 次数。
 
-## 第 3 章 · FlashAttention-1：分块加融合，HBM 访问量降一个量级
+## 第 3 章 FlashAttention-1：分块加融合，HBM 访问量降一个量级
 
 有了在线 softmax，$`S`$ 和 $`P`$ 就可以分块在片上算完。本章看 FlashAttention-1 的分块方式、论文证明的 IO 复杂度，以及它在训练里带来的实际收益。
 
@@ -111,7 +111,7 @@ FlashAttention 是精确的注意力算法，不做近似；它用分块减少 H
 
 论文报告，在 GPT-2 上，因为不再读写 $`N \times N`$ 的注意力矩阵，注意力计算提速 7.6 倍[[8]](https://arxiv.org/pdf/2205.14135)。端到端训练里，BERT-large（序列长度 512）比 MLPerf 1.1 的训练速度纪录快 15%[[3]](https://arxiv.org/abs/2205.14135)。注意不要把单个注意力算子的提速倍数直接套到整个训练作业上：除注意力外，MLP 矩阵乘、集合通信和数据加载仍占大头，评估端到端收益前要先用 profiler 摸清注意力在单步时间里的真实占比。
 
-## 第 4 章 · FlashAttention-2：换循环顺序、改 warp 分工
+## 第 4 章 FlashAttention-2：换循环顺序、改 warp 分工
 
 FlashAttention-1 消掉了 $`S`$、$`P`$ 的往返，但离矩阵乘的效率还差得远。本章看 FlashAttention-2 找到的原因和三处改动。这一代没有用新硬件，改的全是“块怎么分、谁做什么”。
 
@@ -131,7 +131,7 @@ FlashAttention-2 的论文开头就指出，FlashAttention 远不如优化过的
 
 三处改动合起来，比 FlashAttention 快约 2 倍，在 A100 上达到理论峰值的 50% 到 73%，接近矩阵乘的效率[[4]](https://arxiv.org/abs/2307.08691)。端到端训练 GPT 类模型时，每张 A100 最高 225 TFLOPs/s，模型 FLOPs 利用率 72%[[4]](https://arxiv.org/abs/2307.08691)。
 
-## 第 5 章 · 用 Triton 读一遍 FA2 前向
+## 第 5 章：用 Triton 读一遍 FA2 前向
 
 前两章讲的是算法。本章对照 Triton 官方的融合注意力教程，看第 2 到 4 章的几件事在代码里落在哪：$`Q`$ 块留在片上、$`K`$、$`V`$ 块循环读入、在线 softmax 的修正因子、causal 掩码怎么分段。Triton 的块程序模型见 GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）。
 
@@ -172,7 +172,7 @@ causal 注意力里，$`Q`$ 块只看它前面的 $`K`$。教程把内层循环�
 
 顺带提一个测速口径：causal 注意力跳过了对角线以上的上三角，实际矩阵乘计算量约为完整注意力的**一半**（$`2 N^2 d \times \text{heads}`$）。如果拿完整 $`N^2`$ 的 FLOPs 除以 causal 耗时，算出来的“利用率”会凭空腰斩；对比吞吐时必须按实际执行过的块折算 FLOPs，或把 causal 与非 causal 分开汇报。
 
-## 第 6 章 · FlashAttention-3：在 H100 上把 softmax 藏到矩阵乘后面
+## 第 6 章 FlashAttention-3：在 H100 上把 softmax 藏到矩阵乘后面
 
 FlashAttention-2 在 A100 上接近矩阵乘的效率，搬到 H100 上却只剩 35%。本章看差距从哪来，以及 FlashAttention-3 用 Hopper 的哪些能力补上。TMA、warpgroup 指令和 warp 特化的写法见 GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）和 GPU-07（[GPU-07｜硬件｜Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）。
 
@@ -196,7 +196,7 @@ FlashAttention-3 论文指出，FlashAttention-2 在 H100 上的利用率只有 
 
 这一代的瓶颈和第 4 章不同。FlashAttention-2 处理的是同一代硬件上的工作划分；FlashAttention-3 处理的是新硬件上搬运、矩阵乘和 softmax 三者串行造成的等待。
 
-## 第 7 章 · FlashAttention-4：Blackwell 上 Tensor Core 翻倍，exp 单元没跟上
+## 第 7 章 FlashAttention-4：Blackwell 上 Tensor Core 翻倍，exp 单元没跟上
 
 到了 Blackwell，瓶颈又变了。本章看 FlashAttention-4 论文说的“硬件不对称扩展”：Tensor Core 吞吐翻倍，其他单元没跟上，于是 softmax 里的指数运算重新成了瓶颈。`tcgen05` 和 Tensor Memory 的指令细节见 GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）。
 
@@ -237,7 +237,7 @@ FlashAttention-4 针对这些新瓶颈做了三件事[[6]](https://arxiv.org/abs
 
 B200 上 BF16 最高 1613 TFLOPs/s，利用率 71%；比 cuDNN 9.13 最多快 1.3 倍，比 Triton 快 2.7 倍[[6]](https://arxiv.org/abs/2603.05451)。用论文给的 2.25 PFLOPS 核对：$`1613 / 2250 \approx 71.7\%`$，和 71% 一致。实现上，FlashAttention-4 全部用 Python 里的 CuTe-DSL 写成，编译时间比传统 C++ 模板写法快 20 到 30 倍[[6]](https://arxiv.org/abs/2603.05451)，这正是 GPU-07 第 5 章讲的那条路。
 
-## 第 8 章 · 反向传播：不存 P，按块重算
+## 第 8 章 反向传播：不存 P，按块重算
 
 前向消掉了 $`S`$ 和 $`P`$ 的 HBM 往返，训练还要反向。标准实现会把前向的 $`P`$ 存下来留给反向用，那一份 $`N \times N`$ 的矩阵又把第 1 章的流量带了回来。本章看 FlashAttention 系列怎么处理反向：存什么、重算什么、怎么分工，以及反向特有的确定性问题。
 
@@ -259,7 +259,7 @@ FlashAttention-2 在反向里同样按 warp 划分避开 split-K[[13]](https://a
 
 跨块累加的顺序如果不固定，浮点加法的结果就会有微小差别。PyTorch 的 SDPA 文档写明，在 CUDA 上用 cuDNN 时，这个算子可能为了性能选择非确定性的算法；需要确定性时可以设置 `torch.backends.cudnn.deterministic = True`，可能有性能代价[[10]](https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html)。做 loss 曲线逐位对比、复现训练问题时，先把这个开关定下来，再比较两次运行。
 
-## 第 9 章 · Decode：查询只有一行时，靠切 KV 喂满 GPU
+## 第 9 章 Decode：查询只有一行时，靠切 KV 喂满 GPU
 
 前面几章都是训练和 prefill 的场景，查询和键值一样长。推理生成时，每一步只为一个新 token 算注意力，瓶颈变了。本章先算 decode 注意力的账，再看 Flash-Decoding 怎么把并行度找回来。KV cache 的分页管理和推理引擎的调度见 GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）。
 
@@ -290,7 +290,7 @@ Flash-Decoding 分三步把 SM 喂满[[9]](https://crfm.stanford.edu/2023/10/12/
 
 第三步就是第 2 章在线 softmax 的重缩放，只是从块内搬到了块间：各块的局部最大值和局部和不同，按 log-sum-exp 换算到同一基准再相加。对超长序列，Flash-Decoding 让生成最多快 8 倍[[9]](https://crfm.stanford.edu/2023/10/12/flashdecoding.html)。
 
-## 第 10 章 · 选哪个注意力 kernel：SDPA、FlexAttention 与专用实现
+## 第 10 章 选哪个注意力 kernel：SDPA、FlexAttention 与专用实现
 
 前面七章讲的是 kernel 内部怎么写快。多数团队并不自己写注意力 kernel，而是在现成的里面选一个。本章讲 PyTorch 的两个入口：SDPA 在几个融合后端之间自动挑选，FlexAttention 把注意力变体编译成融合 kernel；最后给一张按场景选型的表。
 
@@ -343,7 +343,7 @@ out_flex = compiled_flex(q, k, v, score_mod=alibi_score_mod, block_mask=block_ma
 | 推理 decode | 支持沿 KV 切分的 decode kernel（第 9 章） | 达到的带宽占 HBM 带宽的比例 |
 | 需要逐位复现 | 打开确定性开关（第 8 章） | 性能代价 |
 
-## 第 11 章 · 上线前核对清单、代码练习与自测
+## 第 11 章：上线前核对清单、代码练习与自测
 
 把前十章的算力/流量账、在线 softmax、硬件代际匹配、反向与 decode 选型收束成一张上线前核对清单，并用配套 CPU 模拟器动手核对每一条关键曲线。
 

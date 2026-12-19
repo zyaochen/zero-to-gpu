@@ -8,7 +8,7 @@
 
 **主线位置**：[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md) 建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md) 拆解了机内通信，[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md) 完成了单机交付把关。本篇专门处理跨机 $`W_{\text{comm}}`$ 中由网络织网与拥塞引入的等待；集合通信库如何在这张网上选算法、选协议以及排查挂死，交由下一篇 [GPU-18｜集群｜NCCL：算法、协议与挂死排查](./18-nccl.md)。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **跨机这一跳窄了一个数量级**：H100 的 NVLink 单向带宽为 450 GB/s，而一块 400 Gb/s 网卡单向仅 50 GB/s，相差 9 倍（第 1 章）。[[1]](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)[[2]](https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html)
 - **RDMA 建立在无丢包假设之上**：InfiniBand 依靠链路层逐跳信用流控，RoCEv2 依靠以太网 PFC 暂停帧；Llama 3 团队在两种网络上都调出了同等训练性能（第 2 章）。[[3]](https://conferences.sigcomm.org/sigcomm/2015/pdf/papers/p523.pdf)[[4]](https://arxiv.org/pdf/2407.21783)
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md) 剖析了 PCIe 拓扑与 GPUDirect RDMA 原理，本篇聚焦 NCCL 的选用条件与配置核对；[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md) 覆盖机内互联与 `nccl-tests` 基础；[GPU-18｜集群｜NCCL：算法、协议与挂死排查](./18-nccl.md) 深入集合通信协议与超时排障；对收敛比最敏感的 MoE all-to-all 建模将在 [GPU-22｜LLM｜MoE 与专家并行：all-to-all 与负载均衡](./22-moe-ep.md) 展开。
 
-## 第 1 章 · 跨机这一跳在等什么
+## 第 1 章：跨机这一跳在等什么
 
 GPU-13 摸清了单机内部的 NVLink，GPU-16 把单机硬件验干净了。一旦训练或大推理任务扩展到多台节点，数据必须离开 GPU 机箱、穿过 RDMA 网卡与多级交换机。这一跳的物理带宽上限骤降，且协议本身的无丢包约束会引发一系列全新的网络排队现象。
 
@@ -42,7 +42,7 @@ GPU-13 摸清了单机内部的 NVLink，GPU-16 把单机硬件验干净了。�
 
 顺着这条物理因果链，跨机 $`W_{\text{comm}}`$ 的额外等待可以干净地拆成五层：网络拓扑与收敛比（第 3 章）、ECMP 哈希碰撞（第 4 章）、PFC 反压扩散（第 5 章）、拥塞控制调参（第 6 章）以及主机侧网卡/GID/GDR 配置（第 8 章）。
 
-## 第 2 章 · InfiniBand 与 RoCEv2：不丢包的两种做法
+## 第 2 章 InfiniBand 与 RoCEv2：不丢包的两种做法
 
 InfiniBand（IB）与 RoCEv2（RDMA over Converged Ethernet v2）是大规模 AI 集群最主流的两种 RDMA 承载网络。选型常常牵扯机房已有设施、交换机供应链与运维团队积累，但在性能工程和排障视角下，两者的核心差异集中在**怎么保证不丢包**与**怎么把流量打散到多条路径**。
 
@@ -65,7 +65,7 @@ InfiniBand 的链路层信用机制非常直接：只有当下游交换机端口
 
 但两者的运维复杂度分布截然不同。如果在两台机器之间跑点对点测速，同速率的 RoCE 与 IB 带宽几乎一模一样；不少团队据此误判"RoCE 上线也没问题"，结果扩到几百台节点后集合通信吞吐大幅抖动。原因在于两机直连既没有多级 ECMP 哈希碰撞，也没有多对一的 incast 反压。微软与 Meta 的公开部署复盘都记录了 RoCE 在大规模下的真实痛点：PFC 死锁、传输层活锁、网卡暂停帧风暴[[7]](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/11/rdma_sigcomm2016.pdf)、ECMP 低熵偏斜[[6]](https://engineering.fb.com/2024/08/05/data-center-engineering/roce-network-distributed-ai-training-at-scale/)，以及升速到 400G 后拥塞控制参数的全面重调[[6]](https://engineering.fb.com/2024/08/05/data-center-engineering/roce-network-distributed-ai-training-at-scale/)。评估网络能力必须在目标规模与真实集合通信模式下实测，绝不能停留在两机点对点。
 
-## 第 3 章 · 拓扑与收敛比：哪些流量离开 leaf
+## 第 3 章 拓扑与收敛比：哪些流量离开 leaf
 
 网卡决定了单口上限，但成百上千台机器连成一张织网后，交换机拓扑决定了每张卡到底能拿走多少有效带宽。现代 AI 训练集群几乎清一色采用**轨道优化（Rail-Optimized）的 leaf-spine 架构**，并视预算与规模在上层引入不同程度的收敛比。
 
@@ -73,7 +73,7 @@ InfiniBand 的链路层信用机制非常直接：只有当下游交换机端口
 
 在传统通用数据中心里，一台服务器的所有网卡通常接在同一个机架顶交换机（ToR / leaf）上。但在 8 卡 GPU 训练集群中，阿里巴巴 HPN 论文清晰总结了**轨道优化**的连线原则：一台主机的 8 块后端计算网卡分属 8 条独立轨道，第 $`i`$ 号网卡统一连到第 $`i`$ 条轨道的 ToR 交换机，不同轨道的网卡连向不同的 ToR[[5]](https://ennanzhai.github.io/pub/sigcomm24-hpn.pdf)。HPN 进一步采用双 ToR 接入（单台主机在后端网络对接 16 台 ToR），专门用来化解单个 ToR 故障导致整片训练停摆的最大单点风险[[5]](https://ennanzhai.github.io/pub/sigcomm24-hpn.pdf)。此外，Meta 等大规模集群还会把前端网络（拉样本、写 checkpoint、管理）与后端训练网络物理隔离，彻底杜绝存储流量冲撞集合通信[[6]](https://engineering.fb.com/2024/08/05/data-center-engineering/roce-network-distributed-ai-training-at-scale/)。
 
-这样布线的妙处在于契合了集合通信的几何规律：当多台机器上的第 $`i`$ 号卡之间做数据并行 AllReduce 时，所有数据包全部停留在第 $`i`$ 条轨道的 leaf 交换机内部，一跳直达，根本不需要翻越 spine 交换机。在 NCCL 中，环境变量 `NCCL_CROSS_NIC` 负责控制同一 ring 或 tree 是否允许跨网卡，轨道优化网络中将其设为 `0` 可以强制通道严守轨道对齐[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
+这样布线的妙处在于契合了集合通信的几何规律：当多台机器上的第 $`i`$ 号卡之间做数据并行 AllReduce 时，所有数据包全部停留在第 $`i`$ 条轨道的 leaf 交换机内部，一跳直达，根本不需要翻越 spine 交换机。在 NCCL 中，环境变量 `NCCL_CROSS_NIC` 负责控制同一 ring 或 tree 是否允许跨网卡，轨道优化网络中将其设为 0 可以强制通道严守轨道对齐[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
 
 ![128 台机器：收敛比只影响离开 leaf 的流量](assets/17-rdma/fig-04.svg)
 
@@ -104,7 +104,7 @@ $ python3 sim_fabric.py sweep --nodes 128 --no-pxn
 
 因此，拿 AllReduce 压测成绩去验收跑 MoE 专家并行的网络会给出严重误导——AllReduce 跑满线速，但 MoE 的 all-to-all 已经堵在 spine 上行口了（详见 GPU-22）。真实超大规模集群正是在成本与收敛比之间做分层权衡：Llama 3 的 24K 卡 RoCE 集群将每 192 个机架（3,072 张卡）编成一个 pod，**pod 内做到 1:1 无收敛全二分带宽**，8 个 pod 之间的聚合层则采用 **1:7 收敛比**，同时通过拓扑感知调度与并行切分把高通信量死死留在 pod 内部[[4]](https://arxiv.org/pdf/2407.21783)；阿里巴巴 HPN 则靠两层双平面结构在单个 pod 内把无收敛规模推到了 15K 张卡[[5]](https://ennanzhai.github.io/pub/sigcomm24-hpn.pdf)。
 
-## 第 4 章 · ECMP 哈希：少量大流挤在同一条链路上
+## 第 4 章 ECMP 哈希：少量大流挤在同一条链路上
 
 即便网络建成了 1:1 无收敛拓扑，leaf 到 spine 之间往往有多条等价上行路径。通用以太网交换机通过 ECMP（等价多路径路由）对数据包头部五元组（源/目的 IP、源/目的 UDP 端口、协议号）做哈希，决定每条流走哪根上行线[[6]](https://engineering.fb.com/2024/08/05/data-center-engineering/roce-network-distributed-ai-training-at-scale/)。在互联网业务里，成千上万条短小 TCP 流经由哈希自然能按大数定律摊平；但在 AI 训练网络里，这个前提彻底崩塌。
 
@@ -159,7 +159,7 @@ ECMP Efficiency vs Adaptive Routing: 47.8%
 
 正如 Meta 在复盘中指出的，即便多 QP 大幅摊平了方差，只要还是静态哈希，概率性碰撞就永远无法归零[[6]](https://engineering.fb.com/2024/08/05/data-center-engineering/roce-network-distributed-ai-training-at-scale/)——彻底根治还要靠实时拥塞控制与自适应路由兜底（第 6、7 章）。
 
-## 第 5 章 · PFC：不丢包的代价是暂停会扩散
+## 第 5 章 PFC：不丢包的代价是暂停会扩散
 
 RoCEv2 满足 RDMA 无丢包假设的基石是 **PFC（Priority-based Flow Control，IEEE 802.1Qbb）**[[9]](https://en.wikipedia.org/wiki/Ethernet_flow_control)。当交换机某个入口缓冲区占用越过 $`X_{\text{off}}`$ 水位线时，它立刻向对端上游发送一个 PAUSE 帧，勒令上游暂停发送对应优先级的数据，直到队列消化回落至 $`X_{\text{on}}`$ 水位以下。这个机制看似干净利落，但它的粒度太粗，埋下了大规模 RoCE 网络最棘手的三大隐患。
 
@@ -194,7 +194,7 @@ $ python3 sim_pfc.py incast
 
 更可怕的是暂停的反压扩散：上游交换机被暂停后，它自己的入口队列也会迅速堆积，继而向再上一跳发 PAUSE 帧，像多米诺骨牌一样传遍整个织网。微软在大规模部署 RoCEv2 时，完整踩过三大灾难——路由环路与缓冲循环等待导致的 **PFC 死锁**、网卡重传与流控耦合导致的 **RDMA 传输层活锁**，以及故障网卡疯狂发送 PAUSE 帧把整台交换机拖死的 **暂停风暴（PFC Pause Storm）**[[7]](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/11/rdma_sigcomm2016.pdf)。最终工程标配是在**网卡和 ToR 交换机两处同时部署 PFC 看门狗（Watchdog）**[[7]](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/11/rdma_sigcomm2016.pdf)——一旦某端口持续暂停超过阈值，宁可强制切断保护、触发局部丢包，也绝不让整网瘫痪。因此运维监控千万不能看到"零丢包、零重传"就觉得网络健康，必须把每端口的 PFC 暂停帧计数与暂停时长列为一级告警指标。
 
-## 第 6 章 · 拥塞控制：DCQCN、ECN 与接收端准入
+## 第 6 章 拥塞控制：DCQCN、ECN 与接收端准入
 
 既然 PFC 一触发就会误伤受害流甚至引发反压扩散，它就只能当**最后一道安全垫**，绝不该在日常流量里频繁启动。端到端拥塞控制的使命，就是在交换机队列冲到 PFC 的 $`X_{\text{off}}`$ 红线之前，精准通知造成拥塞的那几条发送端自己把速率降下来。
 
@@ -216,7 +216,7 @@ Meta 最终给出了一个颇具启发性的替代架构：他们在 400G 生产
 
 这条一线教训非常明确：拥塞控制不存在"一套最优参数打天下"。每次升级链路速率、升级网卡固件或切换交换机芯片，都必须重新跑 incast 基准测试，同时盯紧交换机 ECN 标记数、网卡 CNP 计数与 PFC 暂停计数三组指标。
 
-## 第 7 章 · 多路径与 PXN：把流量分散，并留在轨道内
+## 第 7 章 多路径与 PXN：把流量分散，并留在轨道内
 
 前几章已经摸清，跨机流量变慢无非两件事：一是多条大流在 spine 上行口撞车，二是跨轨道流量被迫翻越有收敛比的 spine 层。现代网络和 NCCL 分别准备了两件利器来对症下药：**自适应路由（Adaptive Routing）** 与 **PXN（PCIe × NVLink）**。
 
@@ -236,7 +236,7 @@ ECMP 无论拆多少个 QP，本质上都是对包头做静态算术，对每条
 
 日常排障时，工程师有时会临时设 `NCCL_PXN_DISABLE=1` 来隔离 NVLink 与网卡问题。务必把环境变量收进作业模板统一管控并在排障结束后核对 NCCL 启动日志——忘了撤掉这条禁用开关，会让 MoE 作业的 all-to-all 带宽悄无声息地掉一大截。
 
-## 第 8 章 · 网卡与主机配置：让每张卡用上自己的网卡
+## 第 8 章 网卡与主机配置：让每张卡用上自己的网卡
 
 网络织网和交换机都调到最佳状态，如果主机侧 NCCL 环境变量配岔了——比如把训练流量错发到存储网卡、RoCE 选错了 GID 索引、或者 GPUDirect RDMA 没打通导致数据绕行主机内存——跨机带宽依然会断崖式缩水。
 
@@ -255,12 +255,12 @@ ECMP 无论拆多少个 QP，本质上都是对包头做静态算术，对每条
 | `NCCL_IB_HCA` | 指定允许 NCCL 使用的 RDMA 网卡名单 | 显式只列 8 块后端计算网卡，剔除存储与管理网卡 |
 | `NCCL_IB_GID_INDEX` | RoCE 模式下选用的 GID 索引 | 与 `show_gids.sh` 中对应 VLAN/IPv4 的 RoCEv2 项完全一致 |
 | `NCCL_NET_GDR_LEVEL` | GPU 与网卡相距多远内仍启用 GPUDirect RDMA | 确认同 PCIe Switch 下（`PIX`）日志显示已启用 GDR[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html) |
-| `NCCL_CROSS_NIC` | 是否允许同一个 ring/tree 跨网卡 | 轨道优化网络设为 `0` 或保持对齐默认 |
+| `NCCL_CROSS_NIC` | 是否允许同一个 ring/tree 跨网卡 | 轨道优化网络设为 0 或保持对齐默认 |
 | `NCCL_IB_QPS_PER_CONNECTION` | 每个逻辑连接建立的 QP 数量 | 多级 RoCE 网络按需调大（如 4–16）以提升 ECMP 熵值[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html) |
 
 工程里最常见的低级失误，就是不设 `NCCL_IB_HCA` 放任 NCCL 自动探测——由于前端存储网卡同样支持 RDMA，NCCL 往往会把它也拉进通信组，导致部分 rank 的梯度跑去挤占存储网，不仅带宽腰斩，还可能跨到没有配置无损流控的前端交换机引发疯狂丢包。RoCE 环境下若同一网卡端口并存多 VLAN 与 IPv4/IPv6，也要用配套的 `show_gids.sh` 查清精确的 RoCEv2 GID 索引，不能盲信自动选择[[8]](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)。
 
-## 第 9 章 · 诊断：从一对网卡测到全集群
+## 第 9 章 诊断：从一对网卡测到全集群
 
 直接拿全规模训练任务去判断网络好不好，等于把链路硬件、主机配置、NCCL 策略、交换机收敛比和拥塞控制混成一锅粥，出问题根本无从下手。科学的跨机网络诊断必须**由底向上、由小到大分层排除**，第一层不达标的环节就是根因所在：
 
@@ -290,7 +290,7 @@ CUDA_DEV=0 ./gpu_perftest_bw.sh client 192.168.1.100 1048576 10
 - **两机点对点跑满，但两机 `nccl-tests` 偏低** → 问题在主机侧 NCCL 配置：回第 8 章查 `NCCL_IB_HCA`、GID 索引、GDR 级别与 `NCCL_DEBUG=INFO` 日志。
 - **两机 `nccl-tests` 跑满，扩到多机/跨 leaf 后掉速或剧烈波动** → 问题在网络织网：按第 3–6 章依次排查收敛比（对比同 leaf 与跨 leaf）、ECMP 碰撞（多次建链观察方差与交换机上行口均衡度）以及 incast 触发的 PFC 暂停和 ECN/CNP 计数。
 
-## 第 10 章 · 上线前核对清单与自测
+## 第 10 章：上线前核对清单与自测
 
 前九章把跨机通信的 $`W_{\text{comm}}`$ 从网卡单口上限一路拆解到全集群遥测。上线前，用下面的核对清单逐项消账，再通过配套模拟器与单元测试把数量级刻进直觉。
 
@@ -333,9 +333,9 @@ python3 sim_pfc.py quanta
 
 建议动手完成三个对照实验：
 
-1. **多 QP 拆分的边际收益**：在 `sim_ecmp.py --flows 16 --uplinks 8` 上把 `--qps-per-flow` 依次设为 `1`、`4`、`8`、`16`，记录 ECMP 效率相对理想自适应路由的提升曲线，验证 Llama 3 选择每对卡 16 条流的直觉来源。
+1. **多 QP 拆分的边际收益**：在 `sim_ecmp.py --flows 16 --uplinks 8` 上把 `--qps-per-flow` 依次设为 1、4、8、16，记录 ECMP 效率相对理想自适应路由的提升曲线，验证 Llama 3 选择每对卡 16 条流的直觉来源。
 2. **哈希极化的破坏力**：固定 16 流、8 条物理上行，对比 `--active-uplinks 8` 与 `--active-uplinks 4`（模拟两级交换机哈希种子相关导致仅半数上行承压），观察最挤链路的并发流数与单流有效带宽变化。
-3. **跨规模对比无收敛边界**：用 `sim_fabric.py fabric --nodes N` 把节点数从 `32` 提到 `64` 再到 `128`，观察单轨道 leaf 数量何时突破 1 台、收敛比从哪一规模开始真正惩罚 all-to-all。
+3. **跨规模对比无收敛边界**：用 `sim_fabric.py fabric --nodes N` 把节点数从 32 提到 64 再到 128，观察单轨道 leaf 数量何时突破 1 台、收敛比从哪一规模开始真正惩罚 all-to-all。
 
 ### 自测题
 

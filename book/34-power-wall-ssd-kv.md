@@ -10,7 +10,7 @@
 
 **🧭 主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）确立了「把等待一层层消掉」的主线。上一章 GPU-33（[GPU-33｜LLM｜Tensor Core 三代跃迁：Volta→Turing→Ampere→Hopper，为什么每代都要重写 kernel](./33-tensor-core-generations.md)）回答了乘加变快后为什么每代都要重写 kernel；本章往前再走一步——当低精度算子已经把 Tensor Core 推到硬件 TDP 上限、同时 1M 上下文顶穿 HBM 容量时，时间账该怎么重算。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **时间账必须加入 TDP 频率项与存储页对齐项**。在持续 prefill 负载下，动态功耗满足 $`P_{\text{dyn}} \propto f^{\kappa}`$（$`\kappa > 2`$），单次操作能耗满足 $`E_{\text{op}} \propto f^{\kappa - 1}`$；高功耗上游算子触发的降频会经共享频率状态拖慢下游 MSA2 与 MoE 约 10%，而强行限频或串行化反而造成 60%–150% 的端到端退化（第 4 章）[[1]](https://arxiv.org/abs/2612.11484)。
 - **能耗导向调优的关键是少搬片外字节，而不是压低算力**。以减少片外 HBM 流量为目标的能耗调优，让多层 prefill 延迟下降约 6%，其中超过一半的加速来自下游算子的频率恢复；为了剔除线性热漂移，必须采用 ABBA 交替端到端基准协议（第 4 章）[[1]](https://arxiv.org/abs/2612.11484)。
@@ -19,7 +19,7 @@
 - **AFD 解码下 EP16 落在权重带宽与 INT8 combine 墙的交点**。384 路由专家在 EP8 下每卡 48 专家、权重读取量是 EP16 的 2 倍；在 EP32 下每卡 12 专家、还没到 FP4 算力屋顶就先撞 combine 通信墙；配合独立索引器（延迟 -10%、吞吐损失 <2%）与算子融合（延迟 -8%），昇腾 950DT 在 100 tps/user 下达 1,589 tps/chip（第 3 章）[[1]](https://arxiv.org/abs/2612.11484)。
 - **Fast MegaEngine 把 68 层解码压到 136 个常驻核，用 16 B epoch arena 去掉 NCCL 与 host 同步**。TP8 下每层仅 2 个常驻核（Rank0 额外算前瞻索引共 137 核），卡间直接写对端映射显存的 16 字节带 epoch 记录，把 $`W_{\text{host}}`$ 与集合同步账从 4.62 ms 压至 0.14 ms（`sim_ssd_kv.py` 示意，第 5 章）[[1]](https://arxiv.org/abs/2612.11484)。
 
-## 第 1 章 · 五项时间账的 2026 升级：当算力不再是第一道墙
+## 第 1 章 五项时间账的 2026 升级：当算力不再是第一道墙
 
 在 GPU-02 里，我们习惯用一条静态 Roofline 判生死：算术强度低于脊点就是 $`W_{\text{mem}}`$（显存带宽受限），高于脊点就是 $`T_{\text{compute}}`$（算力受限）。这条双段折线在 BF16 时代足够好用，但到了 2026 年末的万亿多模态 MoE 与 1M 上下文长程 Agent 推理，静态 Roofline 漏掉了两项直接改写时间账的物理现实：
 
@@ -38,7 +38,7 @@ $$
 
 图 1 把 MiniMax-M4 技术报告 §3 中披露的四项核心硬件协同机制逐一锚定回本系列的五项时间账：TDP 能耗调优改写 $`T_{\text{compute}}`$ 的有效频率分母，MSA2 + MFlashKV 重构 $`W_{\text{mem}}`$ 的介质层级与块粒度，AFD EP16 与 peer-mapped arena 治理 $`W_{\text{comm}}`$，Fast MegaEngine 与双层前瞻分别压掉 $`W_{\text{host}}`$ 与 $`W_{\text{idle}}`$。接下来四章逐一打开这四笔账的推导与边界条件。
 
-## 第 2 章 · MSA2 与 MFlashKV：4 KiB 页对齐、双层前瞻与零 CPU 驱动
+## 第 2 章 MSA2 与 MFlashKV：4 KiB 页对齐、双层前瞻与零 CPU 驱动
 
 把 KV cache 卸载到 SSD 并不是新想法，但过去大多数卸载系统都卡在两道硬损耗上：一是注意力 KV 块字节数与 NVMe SSD 4 KiB 物理页失配造成的随机读放大（read amplification），二是经过 host CPU、文件系统页缓存和中断调度引入的尾延迟抖动。MiniMax-M4 把这两道墙拆成了模型几何层（MSA2）与存储驱动层（MFlashKV）的咬合设计[[1]](https://arxiv.org/abs/2612.11484)[[2]](https://github.com/MiniMax-AI/MFlashKV)[[3]](https://github.com/MiniMax-AI/MSA)。
 
@@ -74,7 +74,7 @@ $$
 这张表说明 `block_tokens = 16` 并非拍脑袋选的经验值，而是三重约束下的唯一交点：
 
 1. **精确 1:1 页对齐**：$`16 \times 256 \times 1\text{ B} = 4{,}096\text{ B}`$，既无半页浪费（$`\text{RA} = 1.00\times`$），也不会跨两页触发两次闪存页读取。若退回到未对齐的 10-token 块（2,560 B），SSD 仍得读满整个 4 KiB 页，平白多搬 60% 废字节（$`\text{RA} = 1.60\times`$）。
-2. **16-bit 块号 + 16-bit 分数拼装 32-bit TopK 键**：1M（$`2^{20}`$）上下文除以 16 恰好是 $`65{,}536 = 2^{16}`$ 个块，块号刚好填满 `uint16`（`0..65535`）。把保序编码后的 16-bit 块相关性分数放在高 16 位、16-bit 块号放在低 16 位，拼成一个 32-bit 无符号键 `(score_u16 << 16) | block_id_u16`，稀疏索引器的 TopK 排序就能在寄存器和共享内存里用单条 32-bit 比较/基数排序指令完成，不用维护单独的 `(score, index)` 结构体数组。一旦把块长缩到 8 token，块数变成 131,072 溢出 `uint16`，TopK 键被迫扩到 64-bit，寄存器与共享内存带宽开销直接翻倍。
+2. **16-bit 块号 + 16-bit 分数拼装 32-bit TopK 键**：1M（$`2^{20}`$）上下文除以 16 恰好是 $`65{,}536 = 2^{16}`$ 个块，块号刚好填满 `uint16`（0..65535）。把保序编码后的 16-bit 块相关性分数放在高 16 位、16-bit 块号放在低 16 位，拼成一个 32-bit 无符号键 `(score_u16 << 16) | block_id_u16`，稀疏索引器的 TopK 排序就能在寄存器和共享内存里用单条 32-bit 比较/基数排序指令完成，不用维护单独的 `(score, index)` 结构体数组。一旦把块长缩到 8 token，块数变成 131,072 溢出 `uint16`，TopK 键被迫扩到 64-bit，寄存器与共享内存带宽开销直接翻倍。
 3. **可控的稀疏读取带宽**：每次稀疏选择固定取 $`k = 128`$ 个块（$`128 \times 16 = 2{,}048`$ token），单层读取 $`128 \times 4\text{ KiB} = 512\text{ KiB}`$，全模型 68 层每步仅需搬运 $`68 \times 512\text{ KiB} = 34.0\text{ MiB/step}`$。
 
 ### 2.2 Q-outer 反向核与 57.1% 原子流量压缩
@@ -141,7 +141,7 @@ SSD wave 0.45 ms -> window 0.36 ms, exposed 0.09 ms, hidden=False
 
 只要单次 SSD 波次延迟（例如图 2 中第 $`n - 2`$ 层花 0.06 ms 选块后发起的 0.30 ms 读取，跨 0 到 0.54 ms 三层时间轴）落在 2 层计算窗口内，暴露的 $`W_{\text{idle}}`$ 就是 0.00 ms。顺着这笔账再算一下吞吐容量：每条活跃请求每步全模型读取 $`34.0\text{ MiB}`$（$`68 \times 128 = 8{,}704`$ 次 4 KiB 裸块读）。如果解码一步耗时 20 ms（50 tok/s 单用户速度），单条请求对 SSD 的稳态读带宽需求约 $`34.0\text{ MiB} / 0.02\text{ s} \approx 1.70\text{ GiB/s}`$（约 435k 4 KiB IOPS）；一台配 8 块企业级 PCIe Gen5 NVMe SSD 的服务器（聚合随机读轻松过 40–60 GiB/s）即可在不拖慢单请求 TPOT 的前提下，把百万上下文的并发请求数从全 HBM 下的寥寥数条推升一个数量级。同时因为只有前瞻窗口内的 $`m = 2`$ 层在飞块需要驻留 HBM 中转缓冲区，每条请求在 HBM 中的临时中转占用仅 $`2 \times 512\text{ KiB} = 1\text{ MiB}`$，几乎不吃显存。论文报告 MFlashKV 在维持与全 HBM 同等单请求 TPOT 的前提下，靠更高并发拉升集群吞吐，每 GB KV 存储成本较全 HBM 降低约 **99.4%**[[1]](https://arxiv.org/abs/2612.11484)。
 
-## 第 3 章 · AFD 屋顶线与 EP16 拐点：异构超节点怎么算 MoE 账
+## 第 3 章 AFD 屋顶线与 EP16 拐点：异构超节点怎么算 MoE 账
 
 把 KV 卸出 HBM 解开了显存容量枷锁，并发得以大幅抬升；但并发一上来，384 个路由专家的权重读取与跨卡 combine 通信立刻取代 KV 成为解码新瓶颈。这一章把 MiniMax-M4 §3.3.3 的 **AFD（Attention-FFN Disaggregation）** FP4 SwiGLU 屋顶线从第一性原理推一遍，算清 EP8 / EP16 / EP32 的倒 U 型拐点，再解释为什么国产昇腾 950DT 在 FP4 算力仅 0.13× GB300 的条件下仍能跑出高吞吐。
 
@@ -223,7 +223,7 @@ n_e = 1024 -> I_FFN = 2469.9 FLOP/B
 
 叠加 MSA2 + MFlashKV 后，昇腾 950DT 在 **100 tps/user** 的严格延迟约束下跑出了 **1,589 tps/chip**（作者自报服务配置口径）[[1]](https://arxiv.org/abs/2612.11484)。
 
-## 第 4 章 · 功耗墙编程：跨算子频率溢出、能耗调优与 ABBA 纪律
+## 第 4 章 功耗墙编程：跨算子频率溢出、能耗调优与 ABBA 纪律
 
 在 GPU-06 与 GPU-33 中，算子优化的目标很单纯：盯着 Nsight Compute 里的单算子微基准，把 Tensor Core 推到标称峰值的八九成。MiniMax-M4 报告 §3.3.4 在持续 prefill 稳态上给出了一条反直觉的结论：**单算子微基准跑得最快的实现，放进多层端到端流水线里可能反而是最慢的**[[1]](https://arxiv.org/abs/2612.11484)。罪魁祸首是第三道屋顶——TDP 功耗墙。
 
@@ -283,7 +283,7 @@ ABBA drift-cancelled gain  : 0.600 ms (5.90%)
 
 在模拟器最后一组 ABBA 样例中（`A1=[10.00, 10.05]`, `B1=[9.50, 9.55]`, `B2=[9.60, 9.65]`, `A2=[10.30, 10.35]`），每轮热漂移让基线从 10.025 ms 爬升到 10.325 ms（+0.300 ms），若只比 `A1` 与 `B2` 会低估收益为 0.400 ms，而 ABBA 对称均值精确还原出 **0.600 ms（5.90%）** 净加速。工程落地时还要补齐三条操作纪律：第一，先跑连续预热窗口直到 `nvidia-smi dmon` 里的芯片功耗、结温与 SM 时钟曲线拉平，再启动第一段 `A1`；第二，每次切换版本 `A` 与 `B` 时保持相同的输入序列长度与批次排布，避免因序列变长引入新的算术强度偏移；第三，把每个算子的平均时钟频率和瞬时功率和耗时一起落盘——如果在相同总耗时下某版算子把下游层的平均 SM 频率抬高了几个百分点，就说明它确实腾出了可兑现的 TDP 裕度。2026 年做满载内核优化必须记住一条新铁律：**功耗墙下，省掉的每一字节片外 HBM 流量不只省 $`W_{\text{mem}}`$，还在给下游算子买回频率裕度；所有改动必须过热稳态 ABBA 复测。**
 
-## 第 5 章 · Fast MegaEngine：136 个常驻核与 16 字节 peer-mapped arena
+## 第 5 章 Fast MegaEngine：136 个常驻核与 16 字节 peer-mapped arena
 
 解决完 SSD 带宽、AFD 专家通信和 TDP 功耗三道大墙后，在低延迟小批次解码以及强化学习（RL）长尾采样通道里，隐藏在框架底层的 $`W_{\text{host}}`$ 与集合通信栅栏开销开始主导步长。这一章拆解 MiniMax-M4 §3.3.5 的 **Fast MegaEngine** 如何把 68 层 TP8 解码压到极限[[1]](https://arxiv.org/abs/2612.11484)。
 
@@ -305,7 +305,7 @@ Fast MegaEngine 对 TP8 低延迟解码做了三刀彻底重构：
 
 - **写端释放语义（Producer Release）**：发送卡先通过 NVLink peer-mapped 地址把本层小批次激活载荷写入对端 GPU 的接收槽位，随后执行系统级内存栅栏（如 PTX `fence.acq_rel.sys` / `st.release.sys`），再向对端 arena 原子写入一条 **16 字节（128-bit 对齐）** 记录，其中包含单调递增的 `epoch` 版本号与状态元信息。系统级 release 语义保证了「所有先前的载荷写入在 NVLink 域内全局可见」严格先于「16 字节 epoch 记录可见」。
 - **读端获取自旋（Consumer Acquire）**：接收卡对应的 CTA/warp 不经 host CPU、不调 NCCL proxy，而是直接对本地 arena 槽位执行系统级 acquire 轮询（`ld.acquire.sys`），一旦读到的版本号匹配当前层期望的 `epoch`，即可安全消费接收槽位里的载荷并立即推进后续融合计算。
-- **为什么必须带 `epoch` 而不是二值 flag**：在 68 层连续流水线里，如果只用 `0/1` 标志位，每层用完还必须额外发一轮确认包把标志清零，否则下一层提前到达的写入会触发经典的 ABA 误判（消费端把上一层的 `1` 当成这一层已就绪）。带单调递增 `epoch`（例如 `(step_id << 8) | layer_id`）后，同一块环形槽位可以直接覆写新版本号，无需清零握手、无需全局 grid barrier，把两次单向同步压成一次单向写入。
+- **为什么必须带 `epoch` 而不是二值 flag**：在 68 层连续流水线里，如果只用 0/1 标志位，每层用完还必须额外发一轮确认包把标志清零，否则下一层提前到达的写入会触发经典的 ABA 误判（消费端把上一层的 1 当成这一层已就绪）。带单调递增 `epoch`（例如 `(step_id << 8) | layer_id`）后，同一块环形槽位可以直接覆写新版本号，无需清零握手、无需全局 grid barrier，把两次单向同步压成一次单向写入。
 
 回到 `sim_ssd_kv.py` 的第三段输出（68 层 TP8 示意参数：常规每层 14 核、4 µs 发射开销、12 µs NCCL 同步 vs MegaEngine 每层 2 核、1 µs 提前依赖发射开销）：
 
@@ -317,7 +317,7 @@ Mega     : 136 kernels (Rank0=137), W_host = 0.14 ms, saved = 4.49 ms/step
 
 单步省下的约 **4.49 ms** 在大批量离线推理中也许只占几个百分点，但在低延迟交互解码与强化学习长尾生成通道里是决定性的：在 MiniMax-M4 的 **Forge V2.0** RL 长尾通道中，正是 Fast MegaEngine 将策略过期度（policy staleness）的 **P90 压低 37%**、**P99 压低 68%**[[1]](https://arxiv.org/abs/2612.11484)。
 
-## 第 6 章 · 训练与 RL 侧的硬件协同延伸
+## 第 6 章：训练与 RL 侧的硬件协同延伸
 
 虽然本章聚焦推理时间账，MiniMax-M4 在 2.74T 模型的预训练/中训（§3.2）和万亿 RL 底座（§6.4）同样贯彻了「少等、少搬、口径对齐」的硬件协同思路[[1]](https://arxiv.org/abs/2612.11484)：
 
@@ -331,7 +331,7 @@ Mega     : 136 kernels (Rank0=137), W_host = 0.14 ms, saved = 4.49 ms/step
 
 尤其值得留意第四行的「1D 块 FP4 QAT 无 Hadamard」与第五行的「Delta 专家热切换」：前者避免了线上 FP4 推理再做在线旋转矩阵变换的额外 $`T_{\text{compute}}`$ 与 $`W_{\text{mem}}`$，后者利用强化学习相邻步权重仅增量变动 1–10% 的事实，把全量参数广播变成稀疏增量同步，直接把 RL 集群的 $`W_{\text{idle}}`$ 从分钟级砍到十秒以内。
 
-## 第 7 章 · 排查核对表、诚实边界、练习与自测
+## 第 7 章：排查核对表、诚实边界、练习与自测
 
 ### 7.1 上线前核对与故障排查表
 
@@ -348,7 +348,7 @@ Mega     : 136 kernels (Rank0=137), W_host = 0.14 ms, saved = 4.49 ms/step
 
 ### 7.2 诚实清单与来源边界
 
-- **论文实测数字 vs 模拟器示意参数**：本文引用的 17.0 KiB/tok、4 KiB 块对齐、57.1% 反向原子流量、136/137 核、1,589 tps/chip（100 tps/user）、3.98×/1.54×/4.48×/8.00× 内核加速、约 6% 功耗调优收益、60%–150% 限频退化、99.4% 存储成本降幅、RL P90 -37% / P99 -68% 全部核自 `arXiv:2612.11484` 与 `MiniMax-AI/MSA`、`MiniMax-AI/MFlashKV` 官方文档（作者实测口径）；而 `sim_ssd_kv.py`、`sim_afd_ep.py`、`sim_power_wall.py` 中的硬件延迟/带宽/功耗系数（如 `layer_compute=0.18 ms`、`kappa=2.5`、`256 token/GPU`、`interconnect_bw_gbs=120.0`）是用于复现物理拐点的示意参数，不代表特定机型的绝对实测成绩。
+- **论文实测数字 vs 模拟器示意参数**：本文引用的 17.0 KiB/tok、4 KiB 块对齐、57.1% 反向原子流量、136/137 核、1,589 tps/chip（100 tps/user）、3.98×/1.54×/4.48×/8.00× 内核加速、约 6% 功耗调优收益、60%–150% 限频退化、99.4% 存储成本降幅、RL P90 -37% / P99 -68% 全部核自 `arXiv:2612.11484` 与 `MiniMax-AI/MSA`、`MiniMax-AI/MFlashKV` 官方文档（作者实测口径）；而 `sim_ssd_kv.py`、`sim_afd_ep.py`、`sim_power_wall.py` 中的硬件延迟/带宽/功耗系数（如 `layer_compute=0.18 ms`、`kappa=2.5`、256 token/GPU、`interconnect_bw_gbs=120.0`）是用于复现物理拐点的示意参数，不代表特定机型的绝对实测成绩。
 - **开源现状边界（截至 2026-12）**：`MiniMax-AI/MFlashKV`（MIT）与 `MiniMax-AI/MSA`（MIT）源码已公开，但 MiniMax-M4 模型权重尚未发布，Fast MegaEngine 与 Forge V2.0 未开源，上游 vLLM/SGLang/llama.cpp 尚无合并的 MiniMax-M4 实现。
 
 ### 7.3 动手练习
@@ -363,9 +363,9 @@ python3 sim_afd_ep.py
 python3 sim_power_wall.py
 ```
 
-1. **块长与 16-bit 键上限实验**：在 `sim_ssd_kv.py` 中把 `MSA2Config.block_tokens` 分别改为 `8`、`12` 和 `32`，运行并记录 NVMe 读放大 `read_amplification`、1M 上下文块数是否仍满足 `fits 16-bit ID: True` 以及单层读取量如何变化。
+1. **块长与 16-bit 键上限实验**：在 `sim_ssd_kv.py` 中把 `MSA2Config.block_tokens` 分别改为 8、12 和 32，运行并记录 NVMe 读放大 `read_amplification`、1M 上下文块数是否仍满足 `fits 16-bit ID: True` 以及单层读取量如何变化。
 2. **自定义集群 AFD EP 拐点求解**：在 `sim_afd_ep.py` 中把 `hbm_bw_gbs`、`fp4_tflops` 和 `interconnect_bw_gbs` 替换为你手上集群的真实规格（例如 8×H100、GB200 NVL72 或国产加速卡），扫一遍 `ep in (4, 8, 16, 32, 64)`，找出该硬件下 `weight_bw` 与 `combine` 的精确交点。
-3. **功耗指数 $`\kappa`$ 与频率惯性敏感度**：在 `sim_power_wall.py` 中把 `kappa` 从 `2.2` 扫到 `3.0`，并把 `freq_carryover` 从 `0.3` 调到 `0.8`，观察相同功率超标比例下，下游算子频率恢复占总延迟收益的比重如何变化；再往 `drift_a1..a2` 加入二次非线性温升项，验证何时需要把 ABBA 升级为多轮交替 `ABBAABBA`。
+3. **功耗指数 $`\kappa`$ 与频率惯性敏感度**：在 `sim_power_wall.py` 中把 `kappa` 从 2.2 扫到 3.0，并把 `freq_carryover` 从 0.3 调到 0.8，观察相同功率超标比例下，下游算子频率恢复占总延迟收益的比重如何变化；再往 `drift_a1..a2` 加入二次非线性温升项，验证何时需要把 ABBA 升级为多轮交替 `ABBAABBA`。
 
 ### 7.4 自测题（带参考答案）
 

@@ -8,7 +8,7 @@
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-13（[GPU-13｜单机｜NVLink 与 NVSwitch](./13-nvlink.md)）讲完了单机内卡与卡之间的互连。本篇给出测量这本账的工具：时间线上的空隙记在 $`W_{\text{host}}`$ 和 $`W_{\text{idle}}`$，单个核的瓶颈归到 $`T_{\text{compute}}`$ 或 $`W_{\text{mem}}`$。工具有了，下一个问题是 PyTorch 运行时本身怎样产生这些空隙和热点，交给 GPU-15（[GPU-15｜单机｜PyTorch 运行时](./15-runtime.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **GPU 利用率只说明有没有 kernel 在跑**。它统计采样周期内至少有一个 kernel 执行的时间占比，不看用了多少 SM（第 1 章）[[1]](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。
 - **时间线只抓稳态的一段**。用 `--capture-range` 或 NVTX 限定范围，`nsys stats` 生成 kernel、API 和逐条时间线三类表，算空隙必须用带起始时间戳的逐条记录做区间并集（第 2 章）[[2]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）讲 Roofline 和三类瓶颈的原理，本篇讲怎样用工具测出来。GPU-04（[GPU-04｜硬件｜访存与归约：合并访存、共享内存与 warp 归约](./04-memory.md)）和 GPU-05（[GPU-05｜硬件｜GEMM 逐步优化：从朴素循环到 warp 分块](./05-gemm.md)）讲访存和 GEMM 的具体优化，`ncu` 报告指出的问题在那里改。GPU-15（[GPU-15｜单机｜PyTorch 运行时](./15-runtime.md)）讲 PyTorch 运行时，GPU-16（[GPU-16｜单机｜单机验收与调优](./16-node-burnin.md)）讲单机验收，GPU-20（[GPU-20｜集群｜可靠性与可观测：故障、静默错误与 checkpoint](./20-reliability.md)）讲集群可观测性。
 
-## 第 1 章 · 先问时间去哪了：四种工具各看一层
+## 第 1 章 先问时间去哪了：四种工具各看一层
 
 前面几篇已经理清了单卡算力、显存、主机链路和多卡互连的天花板。实际调优时，第一步是量清一次训练或推理的时间到底花在哪里。这一步有四种互补工具，分别对应从宏观到微观的四个层次，顺序必须由粗到细。
 
@@ -41,7 +41,7 @@
 
 ![四种工具各看一层：利用率只说明有没有 kernel 在跑](assets/14-profiling/fig-02.svg)
 
-## 第 2 章 · Nsight Systems：抓一段干净的时间线
+## 第 2 章 Nsight Systems：抓一段干净的时间线
 
 时间线是整个性能分析的起点。抓得太长，报告动辄几 GB、打开缓慢，初始化和编译阶段的热身开销也会把统计表彻底污染；抓得太短，又看不到稳态周期。
 
@@ -88,7 +88,7 @@ python3 ../14-profiling/sim_prof_parse.py nsys --csv ../14-profiling/sample_nsys
 
 ![nsys：只抓稳态一段，空隙要用逐条记录算](assets/14-profiling/fig-03.svg)
 
-## 第 3 章 · 读时间线：同步、发射和 CPU 三种空隙
+## 第 3 章 读时间线：同步、发射和 CPU 三种空隙
 
 时间线上 GPU 轨出现空白时，千万不要急着去优化单个 kernel——核越快、空白占比反而越大，整步耗时纹丝不动。先把 CPU 线程轨和 GPU 轨上下对齐，按 CPU 轨正在做的事把空隙分成三类：
 
@@ -106,7 +106,7 @@ NVIDIA 的 CUDA Graphs 博客给出了一组经典实测（V100、CUDA 10.1）[[
 
 ![2.9 µs 的短核：逐个同步时每个 9.6 µs，CUDA Graph 降到 3.4 µs](assets/14-profiling/fig-04.svg)
 
-## 第 4 章 · Nsight Compute：重放、开销和权限
+## 第 4 章 Nsight Compute：重放、开销和权限
 
 时间线空隙处理干净后，从 `cuda_gpu_kern_sum` 挑出耗时最靠前的几个热点核，交给 Nsight Compute（`ncu`）深挖内部硬件计数器。理解 `ncu` 的重放机制，就能避开“怎么跑这么慢”和“为什么和 `nsys` 时长对不上”两个高频困惑。
 
@@ -152,7 +152,7 @@ dcgmi profile --resume
 
 ![ncu 的重放：显存能恢复，缓存不能](assets/14-profiling/fig-05.svg)
 
-## 第 5 章 · 读 `ncu` 报告：SOL、占用率和 stall 原因
+## 第 5 章 读 `ncu` 报告：SOL、占用率和 stall 原因
 
 `ncu --set full` 的报告包含十余个大节，直接按固定三步读下来就能迅速定性，不会迷失在几百个计数器里[[4]](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)。
 
@@ -187,7 +187,7 @@ Warp State Statistics 给出 warp 每周期停顿在哪些具体原因上[[4]](h
 
 ![读 ncu 报告：SOL、占用率、stall 原因](assets/14-profiling/fig-06.svg)
 
-## 第 6 章 · Roofline：先算清这个核的上限
+## 第 6 章 Roofline：先算清这个核的上限
 
 `ncu` 给出的百分比都是相对本单元峰值的比例，但一个核**理论上应该撞算力屋顶还是带宽斜坡**，取决于它的算术强度（Arithmetic Intensity，AI）与所选精度对应的 Roofline 脊点。
 
@@ -230,7 +230,7 @@ python3 ../14-profiling/sim_prof_parse.py ncu --csv ../14-profiling/sample_ncu_m
 
 ![H100 SXM 的两个脊点：BF16 约 295，FP32 是 20 FLOP/byte](assets/14-profiling/fig-07.svg)
 
-## 第 7 章 · PyTorch profiler 和 NVTX：把 kernel 对回代码
+## 第 7 章 PyTorch profiler 和 NVTX：把 kernel 对回代码
 
 `nsys` 和 `ncu` 呈现的是经过 C++ 模板展开后的底层 kernel 名，很难一眼看出是模型里哪一层调用的。PyTorch profiler 负责把 CUDA 核按算子聚合，NVTX 负责在系统时间线上直接挂出代码阶段名，两者合在一起完成“从硬件时间到源码行”的映射。
 
@@ -269,7 +269,7 @@ NVTX 是跨平台的源码标注库，**不挂分析工具时默认是空操作*
 
 ![PyTorch profiler 的 schedule：只记录稳态的几步](assets/14-profiling/fig-08.svg)
 
-## 第 8 章 · 常驻监控：GPU 利用率、SM Activity 和 DCGM
+## 第 8 章 常驻监控：GPU 利用率、SM Activity 和 DCGM
 
 Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长期观察“卡有没有真干活”，要靠低开销的 DCGM 硬件级 profiling 计数器，而不能拿 `nvidia-smi` 利用率当效率 KPI。
 
@@ -294,7 +294,7 @@ Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长�
 
 ![常驻监控：利用率之外，再看 SM、Tensor、DRAM Activity](assets/14-profiling/fig-09.svg)
 
-## 第 9 章 · 一次分析的顺序：从时间账到一个核
+## 第 9 章 一次分析的顺序：从时间账到一个核
 
 把前八章的工具串成标准五步接力，每一步的输出严格决定下一步的动作：
 
@@ -310,7 +310,7 @@ Nsight 属于按需抓拍工具，无法在全集群常年开启。集群侧长�
 
 ![一次完整分析：先填空隙，再按时间线上的总时间挑核](assets/14-profiling/fig-10.svg)
 
-## 第 10 章 · 上线前核对清单、代码练习与自测
+## 第 10 章：上线前核对清单、代码练习与自测
 
 ### 核对清单
 

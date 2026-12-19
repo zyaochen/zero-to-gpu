@@ -4,11 +4,11 @@
 
 **使用方式**：第 1 章分清三个显存数字。第 2 到 5 章讲分配器：分块、碎片与重试、`PYTORCH_ALLOC_CONF`、`expandable_segments`。第 6 章讲 snapshot。第 7、8 章算训练显存并用重算降激活，第 9 章讲推理服务，第 10 章给核对清单、代码练习和自测。
 
-**代码**：配套目录 [`../10-memory-mgmt/`](../10-memory-mgmt/) 包含 [`sim_alloc.py`](../10-memory-mgmt/sim_alloc.py)（512 B 对齐、严格 `< 1 MiB` / `>= 1 MiB` 两池分界、2M/20M/2M 倍数段申请、切分合并与 `inactive_split` 追踪）、[`sim_oom_retry.py`](../10-memory-mgmt/sim_oom_retry.py)（ZeRO $`16\Psi`$ 模型状态 + Korthikanti 激活预算、OOM 同步回收重试链与报错解析）和 [`test_memory_mgmt.py`](../10-memory-mgmt/test_memory_mgmt.py)（13 条单元测试），纯 Python 标准库可跑。
+**代码**：配套目录 [`../10-memory-mgmt/`](../10-memory-mgmt/) 包含 [`sim_alloc.py`](../10-memory-mgmt/sim_alloc.py)（512 B 对齐、严格 < 1 MiB / `>= 1 MiB` 两池分界、2M/20M/2M 倍数段申请、切分合并与 `inactive_split` 追踪）、[`sim_oom_retry.py`](../10-memory-mgmt/sim_oom_retry.py)（ZeRO $`16\Psi`$ 模型状态 + Korthikanti 激活预算、OOM 同步回收重试链与报错解析）和 [`test_memory_mgmt.py`](../10-memory-mgmt/test_memory_mgmt.py)（13 条单元测试），纯 Python 标准库可跑。
 
 **主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-09（[GPU-09｜系统｜驱动、CUDA 兼容与 Xid](./09-driver.md)）处理了作业起不来、中途掉卡。本篇处理作业内部的显存：分配器频繁向 CUDA 要显存、同步回收缓存时 GPU 在等，记在 $`W_{\text{mem}}`$；OOM 让作业中断，记在 $`W_{\text{idle}}`$。显存够用之后，下一个问题是数据怎样在主机和 GPU 之间搬运，交给 GPU-11（[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md)）。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **三个数字各管一层**。`allocated` 是张量占用，`reserved` 是分配器手里的缓存，`nvidia-smi` 还算上缓存的空闲块和其他库的分配；`empty_cache()` 只还未用的缓存（第 1 章）[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。
 - **分配器的目标是稳态下不再调 `cudaMalloc`**。请求按 512 字节取整，严格小于 1 MiB 进 `small` 池，向 CUDA 一次要 2 MiB 或 20 MiB，再切分、合并、按流缓存（第 2 章）[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。
@@ -22,7 +22,7 @@
 
 **与系列其他文档的分工**：GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）讲 FlashAttention：它在反向时于片上重算注意力，不保存完整的注意力矩阵，作用上接近对第 7 章激活里的 $`5as/h`$ 一项做选择性重算。GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）讲 profiling，显存时间线之外的 kernel 间隙在那里看。GPU-15（[GPU-15｜单机｜PyTorch 运行时](./15-runtime.md)）讲 PyTorch 运行时。GPU-21（[GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)）讲 ZeRO、FSDP 和张量并行的通信代价。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV cache 和 PagedAttention 的分块细节。
 
-## 第 1 章 · 显存在等什么：三个数字说的不是一回事
+## 第 1 章 显存在等什么：三个数字说的不是一回事
 
 GPU-09 讲的是作业起不来、中途掉卡。作业跑起来之后，最常见的中断是显存不够：OOM 直接让作业退出，而接近 OOM 时分配器的回收动作又会让 GPU 停下来等。本章先分清三个常被混用的显存数字，再看分配器为什么会让 GPU 等。
 
@@ -44,7 +44,7 @@ PyTorch 用缓存分配器管理显存，好处是释放显存时不需要设备
 
 进入稳态后，显存分配几乎零等待；偏离稳态则有两种代价——反复调 `cudaMalloc` 开新段，或在显存吃紧时把缓存 `cudaFree` 还给 CUDA 再重试、强行同步整张卡（第 3 章）。两者都记在时间账的 $`W_{\text{mem}}`$ 上；真正 OOM 导致作业中断，则记在 $`W_{\text{idle}}`$ 上。
 
-## 第 2 章 · 分配器怎么分块：取整、两个池、切分与合并
+## 第 2 章 分配器怎么分块：取整、两个池、切分与合并
 
 要读懂碎片和 OOM 报错，先要知道分配器手里的显存是怎么组织的。本章按 PyTorch 核心开发者写的分配器指南，讲一次分配从请求到拿到块的过程。指南描述的是 2022 年 8 月时的核心机制[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)，细微策略以实际使用的 PyTorch 版本为准。
 
@@ -84,7 +84,7 @@ python3 ../10-memory-mgmt/sim_alloc.py allocate --request-bytes 1048576
 
 ![一次分配的路径：512 字节取整，按大小分池，向 CUDA 按块要](assets/10-memory-mgmt/fig-03.svg)
 
-## 第 3 章 · 碎片与 OOM 重试：空闲显存够，也会分配失败
+## 第 3 章 碎片与 OOM 重试：空闲显存够，也会分配失败
 
 OOM 不一定是显存真不够。ZeRO 论文观察到，训练中不同张量的生命周期交错，显存会逐步碎片化；缺少足够大的连续块就会触发分配失败，即便总空闲显存远大于本次请求[[3]](https://arxiv.org/pdf/1910.02054)。本章讲 PyTorch 分配器遇到这种情况的内部重试链，以及怎样从统计指标把容量不足和碎片区分开。
 
@@ -116,7 +116,7 @@ python3 ../10-memory-mgmt/sim_oom_retry.py retry \
 结论：经历 1 次同步回收重试后成功（注意监控 cudaMalloc retries）
 ```
 
-如果把上面命令里的 `--request-gb` 改成 `18`（此时总空闲明明还有 20 GB），由于 4 GB 的 `inactive_split` 被活跃块钉死无法归还，回收后设备可用仅 16 GB，就会立刻触发典型的碎片型 OOM。
+如果把上面命令里的 `--request-gb` 改成 18（此时总空闲明明还有 20 GB），由于 4 GB 的 `inactive_split` 被活跃块钉死无法归还，回收后设备可用仅 16 GB，就会立刻触发典型的碎片型 OOM。
 
 ![OOM 之前的重试：先同步回收所有空闲缓存，再试一次](assets/10-memory-mgmt/fig-04.svg)
 
@@ -130,7 +130,7 @@ python3 ../10-memory-mgmt/sim_oom_retry.py retry \
 
 OOM 多发生在前向接近尾声、反向尚未开始之际，此时为反向保存的临时张量最多[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。若要写临时兜底，清空缓存必须在 `except` 块之外进行——因为异常对象和栈帧在离开 `except` 块前一直持有局部张量引用，在处理器内部调 `empty_cache()` 根本释放不了它们[[2]](https://zdevito.github.io/2022/08/04/cuda-caching-allocator.html)。
 
-## 第 4 章 · PYTORCH_ALLOC_CONF：几个开关各管一种浪费
+## 第 4 章 PYTORCH_ALLOC_CONF：几个开关各管一种浪费
 
 分配器的行为由环境变量 `PYTORCH_ALLOC_CONF` 控制，旧名 `PYTORCH_CUDA_ALLOC_CONF` 只为兼容保留[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)，格式是逗号分隔的 `选项:值`。切忌把网上流传的一长串参数整包抄进环境变量——每个开关只针对特定类型的浪费，盲目叠在一起不仅省不了显存，还会拖慢每步耗时，甚至切到 `cudaMallocAsync` 后部分参数会被静默忽略。正确做法是先按第 3 章统计定性，每次只改一个开关，同时对照 `reserved` 峰值、`retries` 和每步耗时。
 
@@ -152,7 +152,7 @@ OOM 多发生在前向接近尾声、反向尚未开始之际，此时为反向�
 
 另有两项排查和后端开关：`backend` 默认 `native`，也可切换为依赖 CUDA 11.4+ 的 `cudaMallocAsync`，切换后 `max_split_size_mb` 等几个原生分配器参数会被忽略[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)；使用 `compute-sanitizer` / `cuda-memcheck` 查越界时，可设 `PYTORCH_NO_CUDA_MEMORY_CACHING=1` 关闭缓存以尽早暴露精确的非法地址[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。
 
-## 第 5 章 · expandable_segments：让段能长大，而不是再开一段
+## 第 5 章 expandable_segments：让段能长大，而不是再开一段
 
 第 4 章的开关都在“块怎么切、怎么取整”上做文章。`expandable_segments` 换了一个思路：让分配器向 CUDA 要的段本身可以增长。它目前仍是实验性选项，默认关闭[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。本章讲它解决的是哪种碎片，以及背后的 CUDA 虚拟内存接口。
 
@@ -170,7 +170,7 @@ OOM 多发生在前向接近尾声、反向尚未开始之际，此时为反向�
 
 ![expandable_segments：段尾空隙从每层一条，变成一个流一个段往后接](assets/10-memory-mgmt/fig-06.svg)
 
-## 第 6 章 · snapshot：看清每一块显存是谁分配的
+## 第 6 章 snapshot：看清每一块显存是谁分配的
 
 统计数字能告诉你“有多少”，告诉不了你“是谁”。PyTorch 的显存 snapshot 记录每一次分配和释放，并附带分配时的 Python 调用栈[[7]](https://docs.pytorch.org/docs/main/torch_cuda_memory.html)。
 
@@ -206,7 +206,7 @@ print(f"allocator reserved={reserved/1e9:.2f} GB, outside_pytorch={(raw_used - r
 
 注意 snapshot 的盲区：它默认只看得到经过 PyTorch 缓存分配器的显存，直接调用 `cudaMalloc` / `cuMemCreate` 或第三方绑定分配的显存（如 NCCL 通信缓冲、cuBLAS 工作区）不在其中[[7]](https://docs.pytorch.org/docs/main/torch_cuda_memory.html)。用上面代码里的 `torch.cuda.device_memory_used() - torch.cuda.memory_reserved()` 即可量出这部分“分配器之外”的真实开销。
 
-## 第 7 章 · 训练显存账：模型状态和激活各占多少
+## 第 7 章 训练显存账：模型状态和激活各占多少
 
 前六章讲分配器怎样管显存。本章换个角度：一个训练任务到底需要多少显存。选卡和排 OOM 时最常犯的低级错误，就是只算参数——按“7B 模型 BF16 权重只占 14 GB”直接拿单卡开跑，结果立刻 OOM。只有把**模型状态**和**激活**两笔账都算清，才能判断 OOM 是需求超标还是分配器没管好。
 
@@ -259,7 +259,7 @@ python3 ../10-memory-mgmt/sim_oom_retry.py membudget --params-billion 7 --layers
 对照 H100 SXM（80 GB HBM）：超出单卡容量（需 ZeRO/FSDP、张量并行或激活重算）
 ```
 
-## 第 8 章 · 激活重算：拿计算换显存
+## 第 8 章 激活重算：拿计算换显存
 
 第 7 章算出 7B 模型哪怕单条样本也要 30.60 GB 激活。少存激活的直接办法是重算（activation checkpointing）：前向时丢弃部分中间结果，反向用到时再算一次。一遇到 OOM 就盲目给所有层开全量重算，往往会把线性层这些最贵的矩阵乘也重跑一遍、让每步耗时暴涨三成以上；合理的做法是按性价比分档选重算策略。
 
@@ -281,7 +281,7 @@ Korthikanti 等人指出，$`5as/h`$ 那一项（注意力分数、softmax、dro
 - **选择性激活检查点（SAC）**：在 `checkpoint` 之上按算子类型决定保留还是重算，典型策略是保留 `matmul` 这类高算力算子输出、重算逐元素与注意力轻量算子[[10]](https://pytorch.org/blog/activation-checkpointing-techniques/)。
 - **编译器显存预算**：在 `torch.compile` 下通过 `torch._dynamo.config.activation_memory_budget = 0.5` 指定预算比例，由编译器自动挑选重算哪些算子[[10]](https://pytorch.org/blog/activation-checkpointing-techniques/)。
 
-## 第 9 章 · 推理服务：一个请求 OOM，不该拖垮整个进程
+## 第 9 章 推理服务：一个请求 OOM，不该拖垮整个进程
 
 训练作业 OOM 了可以从 checkpoint 重启。推理服务不一样：一个超长请求触发 OOM 如果拖垮整个进程，同卡所有在途请求都会一起失败。服务端的要求是把进程显存上限管死，单个请求超限就干净拒掉它，其余请求不受波及。
 
@@ -296,7 +296,7 @@ Korthikanti 等人指出，$`5as/h`$ 那一项（注意力分数、softmax、dro
 
 ### 提前回收，避开同步的全量回收
 
-`garbage_collection_threshold` 让分配器在显存使用超过阈值（例如 `0.8` 即 80%）时主动回收旧的未用缓存块，避免触顶时被迫执行代价高昂的同步全量回收（`release_cached_blocks`）[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。默认值是 `1.0`（不提前回收）[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。
+`garbage_collection_threshold` 让分配器在显存使用超过阈值（例如 0.8 即 80%）时主动回收旧的未用缓存块，避免触顶时被迫执行代价高昂的同步全量回收（`release_cached_blocks`）[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。默认值是 1.0（不提前回收）[[1]](https://docs.pytorch.org/docs/main/notes/cuda.html)。
 
 ![推理服务：超限的请求直接抛异常、被拒，其余请求照常](assets/10-memory-mgmt/fig-10.svg)
 
@@ -304,7 +304,7 @@ Korthikanti 等人指出，$`5as/h`$ 那一项（注意力分数、softmax、dro
 
 大模型推理真正的显存大头是 KV cache。每个请求的 KV cache 体积庞大且随生成步数动态增长[[6]](https://arxiv.org/abs/2309.06180)；若按最大上下文长度提前连续预留，内部碎片和重复存储会吃掉大量显存并锁死并发批大小。PagedAttention 把 KV cache 切成固定大小的物理块按需分配，让 vLLM 做到 KV cache 几乎零浪费、吞吐提升 2 到 4 倍[[6]](https://arxiv.org/abs/2309.06180)。分页块表与前缀共享的完整细节留给 GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）。
 
-## 第 10 章 · 上线前核对清单、代码练习与自测
+## 第 10 章：上线前核对清单、代码练习与自测
 
 把前九章的显存三口径、分配器统计、参数开关、snapshot 和训练/推理预算收束成一张核对清单，并用配套模拟器亲手验证。
 

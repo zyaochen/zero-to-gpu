@@ -10,7 +10,7 @@
 
 **🧭 主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）用 Roofline 区分算力和带宽限制，GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)）讲 Blackwell 的 NVL72 机柜，GPU-31（[GPU-31｜LLM｜Agent Workload Serving：会话原语与约束解码](./31-agent-serving.md)）讲 Agent 会话怎样留住 KV。本篇把这些放到新一代硬件上重算：换代压小了哪几项，剩下的等待转到了 kernel 和调度层。GPU-33（[GPU-33｜LLM｜Tensor Core 三代跃迁：Volta→Turing→Ampere→Hopper，为什么每代都要重写 kernel](./33-tensor-core-generations.md)）接着回到 Tensor Core 本身，看为什么每代都要重写 kernel。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **先对齐口径**。Rubin 单卡 NVFP4 推理 50 PFLOPS 是稀疏口径，稠密看 35；HBM4 是 288 GB、19.2 TB/s（第 1 章）。[[1]](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/)[[2]](https://www.nvidia.com/en-us/data-center/gb300-nvl72/)
 - **脊点几乎没动**。同数据类型的脊点在三代间只差一两倍，Rubin 的 BF16 脊点约 208，解码在新卡上仍然等内存（第 2 章）。[[1]](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/)[[3]](https://www.nvidia.com/en-us/data-center/h100/)
@@ -24,7 +24,7 @@
 
 **📎 与系列其他文档的分工**：GPU-06（[GPU-06｜硬件｜Tensor Core 与低精度：从 mma 到 FP8 和 FP4](./06-tensor-core.md)）讲 Tensor Core 与 FP8、FP4 指令。GPU-08（[GPU-08｜硬件｜注意力内核](./08-attention.md)）讲注意力 kernel。GPU-22（[GPU-22｜LLM｜MoE 与专家并行：all-to-all 与负载均衡](./22-moe-ep.md)）讲 MoE 和专家并行的通信。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 PD 分离。GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)）讲 NVL72 的拓扑。GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）讲 SGLang 和 vLLM。本篇只讲换代以后时间账怎样变、剩下的等待由谁来消。
 
-## 第 1 章 · 先对齐口径：每卡、稠密、单向，再比三代硬件
+## 第 1 章 先对齐口径：每卡、稠密、单向，再比三代硬件
 
 换代时最容易算错的地方在口径。厂商规格页上的数字有的是整柜、有的是超级芯片、有的是单卡；算力有稀疏和稠密两种写法；互连带宽通常是双向合计。把这些混在一起比，会得出“算力涨了几十倍、带宽只涨几倍”这类夸大的结论。本章先把 H100、GB300 和 Vera Rubin 三代统一换算到每卡、稠密，再看哪些量真的变了。
 
@@ -44,7 +44,7 @@ NVLink 的数字也要注意方向。GB200 的规格页上，一个超级芯片�
 
 放进时间账：$`T_{\text{compute}}`$ 的上限看稠密算力，$`W_{\text{mem}}`$ 的下限看 HBM 带宽，$`W_{\text{comm}}`$ 看单向互连带宽。做采购或容量规划时绝不能拿新卡的稀疏 FP4 去直接除老卡的稠密 BF16——数据类型、稀疏与否和整柜卡数全部换了口径，算出来的几十倍纯属错觉；统一换算到同数据类型、稠密、单卡之后，后面几章的对比才站得住脚。
 
-## 第 2 章 · 脊点几乎没动：解码在新卡上仍然等内存
+## 第 2 章 脊点几乎没动：解码在新卡上仍然等内存
 
 GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）讲过 Roofline：算力除以带宽得到脊点，一个 kernel 每读一个字节做的计算少于脊点，就受带宽限制。换代以后脊点往哪边移，决定了旧的瓶颈是被消掉了还是原样搬到了新卡上。本章用第 1 章换算好的数字算三代的脊点，再看解码落在哪一边。
 
@@ -80,7 +80,7 @@ FlashAttention-4 的论文从 kernel 内部给了一个相近的观察：在 Bla
 
 放进时间账：解码的 $`T`$ 约等于每步要读的字节除以 HBM 带宽，$`W_{\text{mem}}`$ 占大头；换代把分母变大，量化把分子变小，$`T_{\text{compute}}`$ 只占一小部分。
 
-## 第 3 章 · NVFP4：每个值 4.5 位，解码按字节省
+## 第 3 章 NVFP4：每个值 4.5 位，解码按字节省
 
 第 2 章说，解码的时间约等于每步读的字节数除以带宽。把权重从 FP8 换成 4 位，分子就变小。难点在精度：4 位浮点能表示的数很少，一个张量里大小相差悬殊的值共用一个缩放因子，小值会被量化成零。NVFP4 用两级缩放来解决这个问题。本章看它的格式、实际占多少位、精度损失多大，以及它在时间账里省的是哪一项。
 
@@ -113,7 +113,7 @@ NVFP4 也有算力上的好处：Rubin 单卡 NVFP4 稠密 35 PFLOPS，是 FP8 �
 
 放进时间账：NVFP4 把权重的字节数降到 FP8 的约 56%，解码中读权重的 $`W_{\text{mem}}`$ 同比例下降；prefill 的 $`T_{\text{compute}}`$ 按 NVFP4 的算力算。精度损失属于质量账，要和速度一起在自家评测集上验收。
 
-## 第 4 章 · Rubin CPX：把 prefill 拆到另一种卡上
+## 第 4 章 Rubin CPX：把 prefill 拆到另一种卡上
 
 第 2 章说，解码受带宽限制，prefill 的计算密度高、能吃到算力。两段负载要的硬件不一样，GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲的 PD 分离已经在软件上把它们拆开。Rubin CPX 往前走了一步，在硬件上也拆开：一种专门做长上下文 prefill 的卡，用便宜的显存，换更多的算力。本章看它公开了哪些规格，以及这种拆法在时间账里的意义。
 
@@ -133,7 +133,7 @@ NVIDIA 在 2025 年 9 月 9 日发布 Rubin CPX，定位是处理百万 token �
 
 放进时间账：CPX 让 prefill 的 $`T_{\text{compute}}`$ 落在算力更便宜的卡上，解码卡的 HBM 不再被长 prefill 占用，两边的 $`W_{\text{idle}}`$ 都变小，代价是两类卡之间传 KV 引入的 $`W_{\text{comm}}`$。注意不要把新闻稿里的整柜 7.5 倍直接当作业务收益——它加速的是百万级长上下文 prefill 和注意力，短输入为主的业务仍卡在解码带宽上，是否拆池必须先按输入长度分布算出 prefill 在总时间中的占比。
 
-## 第 5 章 · kernel 跟着模型和硬件一起重写
+## 第 5 章：kernel 跟着模型和硬件一起重写
 
 前几章看的是硬件的上限。真正把上限用起来的是 kernel，而 kernel 每一代都要重写：新硬件的瓶颈换了位置，新模型的形状也换了。本章看两类例子：FlashAttention-4 针对 Blackwell 上新的片上瓶颈，DeepSeek 开源的 FlashMLA、DeepGEMM 和 DeepEP 针对自家模型的结构。它们说明，换代以后 W_mem 和 W_comm 能省多少，很大程度上取决于有没有为这一代硬件和这一类模型写的 kernel。
 
@@ -151,7 +151,7 @@ DeepGEMM 是矩阵乘库，覆盖 FP8、FP4、BF16 的 GEMM 和通信重叠的�
 
 放进时间账：FA4 把 attention 里矩阵乘以外的等待（指数单元、共享内存）压小；FlashMLA 的稀疏注意力和低精度 KV 压小解码读 KV 的 $`W_{\text{mem}}`$；DeepEP 压小 MoE 的 $`W_{\text{comm}}`$，但要占 SM。升级引擎版本并不意味着自动切到新卡的最佳 kernel——默认后端往往仍走通用实现或与模型版本不匹配，上线前必须用 profiler 逐一核对 attention、GEMM 和通信实际运行的 kernel 名称和版本。
 
-## 第 6 章 · Dynamo：硬件压小的等待，转到了调度层
+## 第 6 章 Dynamo：硬件压小的等待，转到了调度层
 
 单卡变快以后，一个请求在集群里的时间，越来越多花在单卡以外：请求该派给哪台机器，prefill 和解码各开多少卡，KV 在卡与卡之间怎样传。NVIDIA Dynamo 是在推理引擎之上做这些事的编排层。本章看它的组件、它解决的是时间账里的哪几项，以及它公开的性能数字各有什么前提。
 
@@ -169,7 +169,7 @@ Dynamo 公开的几组数字，前提各不相同，不能放在一起比。发�
 
 放进时间账：分离式部署消掉 prefill 和解码互相抢资源造成的 $`W_{\text{idle}}`$；KV 感知路由消掉重复 prefill 的 $`T_{\text{compute}}`$；Planner 按负载调整池的大小，减少整池闲置的 $`W_{\text{idle}}`$；NIXL 压小 KV 传输的 $`W_{\text{comm}}`$。这些等待都不在单卡上，硬件再快也消不掉；但评估 Dynamo 自身收益时，必须在相同硬件和模型上只切换编排层做对照，而不能把包含换卡与大规模 EP 的「30 倍」「7 倍」直接当成软件净收益。
 
-## 第 7 章 · KV 往机柜外放：存储层成了推理系统的一部分
+## 第 7 章 KV 往机柜外放：存储层成了推理系统的一部分
 
 GPU-31（[GPU-31｜LLM｜Agent Workload Serving：会话原语与约束解码](./31-agent-serving.md)）算过，Agent 会话的 KV 动辄几十 GB，会话又有大半时间在等。整柜 HBM 再大也有上限，Vera Rubin NVL72 是 20.7 TB[[1]](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/)。放不下的 KV 要么丢掉重算，要么往下放。这一代的变化是，往下放这件事从各个引擎自己做，变成了编排层和专用硬件一起做。本章看 Dynamo 的存储层卸载和 NVIDIA 为 KV 设计的存储机柜。
 
@@ -187,7 +187,7 @@ Dynamo 发布时就把内存管理器列为四个组件之一，负责把推理�
 
 放进时间账：KV 降到存储层后，显存里被等待会话占住的 $`W_{\text{idle}}`$ 变小，恢复时多出取回的 $`W_{\text{comm}}`$ 和 $`W_{\text{mem}}`$。把 KV 写进对象存储或专用机柜后绝不能放任不管——若路由层看不到全局 KV 事件，请求打偏照样重算；而且第 5 章看到 FlashMLA 会随版本更改 FP8/FP4 KV 布局[[7]](https://raw.githubusercontent.com/deepseek-ai/FlashMLA/main/README.md)，模型或 kernel 升级时必须同步失效不兼容的旧存档。
 
-## 第 8 章 · 五步案例：DeepSeek-V3 解码从 GB300 换到 Rubin
+## 第 8 章 五步案例：DeepSeek-V3 解码从 GB300 换到 Rubin
 
 前七章分别讲了硬件、数据格式、kernel 和调度。本章把它们放进一个算例：DeepSeek-V3 在一个 72 卡机柜上做解码，从 GB300 NVL72 换到 Vera Rubin NVL72，每一步的时间怎样变，等待转到了哪一项。全部是主编按公开规格和模型配置做的估算，假设写在每一步里，计算见代码。
 
@@ -234,7 +234,7 @@ Rubin  NVFP4-W + FP8-KV      5.24    9.21     0.75     0.43     0.14      57%
 
 这个算例忽略了 MoE 路由不均、本地专家免远端通信、注意力计算开销与实际带宽折损，用来定数量级和排查顺序：先盯占比最大的 KV，再压缩权重，字节压下去之后紧盯通信重叠。放进时间账：换代与双量化把解码的 $`W_{\text{mem}}`$ 从 3.47 ms 压到 0.75 ms，剩下的 0.43 ms $`W_{\text{comm}}`$ 能否藏住，就是下一阶段优化的主战场。
 
-## 第 9 章 · 换代时怎样重算时间账：每项变化对应哪个等待
+## 第 9 章 换代时怎样重算时间账：每项变化对应哪个等待
 
 前八章各讲了一样变化。本章把它们放回 GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）的时间账 T = T_compute + W_mem + W_host + W_comm + W_idle，逐项说明这一代压小了什么、没压小什么，以及每个数字要怎样复核。目的是让读者拿到下一代硬件的规格时，能按同样的方法自己算一遍。
 
@@ -258,7 +258,7 @@ W_host：本篇没有展开。Vera CPU 机柜面向 Agent 和强化学习里大�
 
 放进时间账：这一代的主要收益落在解码的 $`W_{\text{mem}}`$（带宽 2.40×、NVFP4 权重与低精度 KV 再省近半）和单卡以外的 $`W_{\text{idle}}`$（分离部署、KV 感知路由与 Planner）；$`T_{\text{compute}}`$ 的涨幅主要惠及 prefill；$`W_{\text{comm}}`$ 在字节变少后变得相对突出。下一代硬件发布时，不要只比峰值算力做升级决策，而应先把业务时间账拆成这五项，逐项核对口径、基线和时效，重算一遍每一项缩了多少。
 
-## 第 10 章 · 上线前核对清单与自测
+## 第 10 章：上线前核对清单与自测
 
 前九章沿着“这一代硬件压小了哪些等待、剩下的等待转到了哪里”展开：第 1 章对齐规格口径，第 2 章算脊点，第 3 章讲 NVFP4，第 4 章讲 Rubin CPX，第 5 章讲 kernel，第 6 章讲 Dynamo，第 7 章讲 KV 存储层，第 8 章用 DeepSeek-V3 做了一轮五步案例，第 9 章把变化放回时间账。本章把这些压成一张核对清单，再给出练习和自测题。
 

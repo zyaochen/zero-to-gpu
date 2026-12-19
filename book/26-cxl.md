@@ -10,7 +10,7 @@
 
 **🧭 主线位置**：GPU-00（[GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习](./README.md)）建立了时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$。GPU-23 算出 KV 决定了能开多大的批，GPU-25（[GPU-25｜LLM｜投机解码：αK 与 MTP / EAGLE 谱系](./25-speculative.md)）用投机解码压缩解码的 $`W_{\text{mem}}`$。本篇处理 KV 放不下的情况：把暂时不用的 KV 停放到主机一侧，用一次回载的 $`W_{\text{host}}`$ 代替一次重算的 $`T_{\text{compute}}`$。GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)）接着讲 NVL72 怎样扩大 GPU 之间的高带宽域。
 
-## 导读 · 先给结论
+## 导读：先给结论
 
 - **先算容量账**。Llama 3 70B 每 token 的 KV 是 327,680 字节，8 张 H100 只够约 88.96 个 16K 请求（第 1 章）。[[1]](https://arxiv.org/pdf/2407.21783)[[2]](https://www.nvidia.com/en-us/data-center/h100/)
 - **CXL 在 PCIe 物理层上加了一致性和内存语义**。CXL.mem 让 CPU 一致地访问设备内存（第 2 章）。[[3]](https://computeexpresslink.org/wp-content/uploads/2023/12/CXL_3.0_white-paper_FINAL.pdf)[[4]](https://docs.kernel.org/driver-api/cxl/devices/device-types.html)
@@ -24,7 +24,7 @@
 
 **📎 与系列其他文档的分工**：GPU-11（[GPU-11｜系统｜PCIe、NUMA 与 GPUDirect](./11-pcie-gdr.md)）讲 PCIe 拓扑和 NUMA 亲和。GPU-23（[GPU-23｜LLM｜推理系统：KV cache、PagedAttention 与 PD 分离](./23-inference.md)）讲 KV 的容量账、PagedAttention 和 PD 分离。GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)）讲 NVL72 和 Grace-Blackwell 的高带宽域。GPU-29（[GPU-29｜LLM｜推理引擎实战：SGLang vs vLLM 选型](./29-engine-choice.md)）比较推理引擎的实现。本篇只讲 CXL 内存作为 KV 停放层的部分，不展开 NVLink 和 RDMA。
 
-## 第 1 章 · 显存装不下以后：先把 KV 的容量账算清
+## 第 1 章 显存装不下以后：先把 KV 的容量账算清
 
 GPU-23 算过一笔账：Llama 3 70B 切到 8 张 H100 上，权重占掉一部分显存，剩下的才能放 KV cache，16K 上下文时只够约 88.96 个请求同时在跑。会话一多、上下文一长，KV 就装不下了。这时只有三条路：把 KV 丢掉以后重算，把 KV 挪到外部内存存着，或者买更多卡。本篇聚焦第二条路里的 CXL 内存，先把三层容量账算清。
 
@@ -63,7 +63,7 @@ Host DRAM 50% (1000 GB)   : 186.26 requests
 
 放进时间账：KV 放不下时，如果靠缩小并发硬撑，每个 token 分摊的读权重时间变多，$`W_{\text{mem}}`$ 上升；如果直接丢弃 KV，下次重算会多出一段 $`T_{\text{compute}}`$；如果把暂时不用的 KV 停放到主机或 CXL 内存，回载时只多出一段 $`W_{\text{host}}`$。需要明确的是，外部内存不能直接提高正在解码的并发数——活跃解码请求的 KV 必须留在 HBM 里，外部内存只能承接空闲会话和冷前缀的停放，用回载代替重算。
 
-## 第 2 章 · CXL 是什么：PCIe 物理层上跑三个协议
+## 第 2 章 CXL 是什么：PCIe 物理层上跑三个协议
 
 CXL 联盟把 CXL 定义为一种面向处理器、内存扩展和加速器的缓存一致性互连，让 CPU 的内存空间与设备内存保持一致[[13]](https://computeexpresslink.org/about-cxl/)。CXL 3.0 白皮书指出：它在 PCI Express 的 I/O 语义之上增加了一致性与内存语义[[3]](https://computeexpresslink.org/wp-content/uploads/2023/12/CXL_3.0_white-paper_FINAL.pdf)——物理层沿用 PCIe，协议栈扩展为三条通道。
 
@@ -92,7 +92,7 @@ CXL 1.0 于 2019 年 3 月发布；CXL 2.0 于 2020 年 11 月发布，新增单
 
 ![同一条 PCIe 物理层上跑三个协议，方向各不相同](assets/26-cxl/fig-03.svg)
 
-## 第 3 章 · 三类设备：谁缓存谁的内存
+## 第 3 章 三类设备：谁缓存谁的内存
 
 CXL 设备按支持的协议组合分为三类，决定了它是否具备主机管理的设备内存（HDM）以及能否充当 KV 停放层。
 
@@ -118,7 +118,7 @@ H100 产品规格页列出的互连是 NVLink（900 GB/s 双向）和 PCIe Gen5�
 
 ![今天 KV 落在 CPU 一侧的 Type 3 内存，GPU 经 PCIe 到达](assets/26-cxl/fig-04.svg)
 
-## 第 4 章 · 延迟账：CXL 内存比本地 DRAM 慢多少
+## 第 4 章 延迟账：CXL 内存比本地 DRAM 慢多少
 
 CXL 内存挂在 CPU 的 PCIe 端口上，比直插 DIMM 槽的 DRAM 多经过链路与控制器，延迟必然更高。
 
@@ -144,7 +144,7 @@ Demystifying CXL Memory 在第四代 Xeon 上实测三家厂商的真实 CXL 内
 
 延迟升高对两类负载的影响天差地别。对 CPU 上以 64 字节缓存行为单位做随机指针追踪、要求微秒级响应的键值库或索引服务，Demystifying 测得把页放到 CXL 内存上会让尾延迟飙升 10% 到 82%[[6]](https://arxiv.org/pdf/2303.15375)。但对 GPU 回载 KV 而言，搬运粒度是整块连续张量：按每块 16 个 token 算，Llama 3 70B 每张卡一块 KV 的有效载荷是 $`16 \times 40{,}960 = 655{,}360`$ 字节（640 KiB），经 PCIe Gen5 x16（64 GB/s）连续拷贝耗时 10.24 µs，Pond 估的额外 90 ns 延迟仅占 **0.88%**（换到 Llama 3 405B，单卡 16-token 块为 1,008 KiB、拷贝 16.13 µs，90 ns 更只占 **0.56%**）。只要保持大块连续搬运并把延迟敏感的元数据、调度表和哈希索引留在本地 DRAM，CXL 的额外延迟几乎不会拖慢 KV 回载——真正决定速度的，是下一章的带宽链条。
 
-## 第 5 章 · 带宽账：链路、控制器、交织，取最小的那个
+## 第 5 章 带宽账：链路、控制器、交织，取最小的那个
 
 Access Coordinates 对带宽的规则同样干脆：整条路径的有效带宽取各段带宽的最小值[[7]](https://docs.kernel.org/driver-api/cxl/linux/access-coordinates.html)：
 
@@ -172,7 +172,7 @@ Real CXL-A   : 17.66 GB/s (46% of 38.4 GB/s DDR5-4800) -> 29 cards (29.0) needed
 
 ![带宽取最小的一段：一张真实 CXL 卡约 17.66 GB/s](assets/26-cxl/fig-06.svg)
 
-## 第 6 章 · 一致性与池化：从按偏置到 back-invalidate
+## 第 6 章 一致性与池化：从按偏置到 back-invalidate
 
 CXL 2.0 与 3.0 把视野扩展到多主机共用内存池甚至同时共享同一段地址。
 
@@ -193,7 +193,7 @@ CXL 2.0 与 3.0 把视野扩展到多主机共用内存池甚至同时共享同�
 
 Pond 基于 Azure 生产数据给出量化结论：DRAM 最高可占服务器成本的 50%，随着 CPU 核耗尽最多有 25% 的 DRAM 被搁浅，且约半数虚拟机用不满租用内存的一半[[5]](https://arxiv.org/pdf/2203.00241)。把池规模控制在 **8 到 16 个插槽**就能吃到池化的大部分红利——把 DRAM 成本压低 **7%**（折合服务器总成本约 3.5%），同时性能相对同 NUMA 本地分配仅差 1% 到 5%[[5]](https://arxiv.org/pdf/2203.00241)。放到推理集群上，不同机器的空闲会话波峰错开，小规模池化可以避免每台机器都按峰值配 DRAM，同时把额外延迟压在 70–90 ns 以内。
 
-## 第 7 章 · Linux 里的 CXL 内存：region、DAX 和 NUMA 节点
+## 第 7 章 Linux 里的 CXL 内存：region、DAX 和 NUMA 节点
 
 Linux 内核把 CXL 子系统类比为 RAID 驱动：把底层 PCIe 与 ACPI 对象组装成可解码地址的逻辑内存拓扑[[15]](https://docs.kernel.org/driver-api/cxl/theory-of-operation.html)。
 
@@ -220,7 +220,7 @@ Linux 内核把 CXL 子系统类比为 RAID 驱动：把底层 PCIe 与 ACPI 对
 
 切忌把 CXL 内存上线后就撒手不管、指望内核自动管好 KV。一方面默认策略会让本地 DRAM 先被推理引擎的 KV 缓冲挤满、CXL 节点却几乎空着，反而把系统守护进程和元数据推去回收；另一方面内核自动冷热页迁移的抖动对推理服务很不友好。Meta 的 TPP 方案在 CXL 1.1 生产机上通过主动降级冷页比当时默认 Linux 提升 18%（比 NUMA Balancing 高 5%–17%）[[21]](https://arxiv.org/abs/2206.02878)，但 Demystifying 实测 TPP 持续在本地 DRAM 与 CXL 之间搬页，让延迟敏感应用的 p99 延迟比静态固定放 25% 页到 CXL 高出 **174%**（其提出的按带宽比例分配策略对带宽密集应用最高提升 24%）[[6]](https://arxiv.org/pdf/2303.15375)。KV 缓冲由推理引擎自己申请、块大小固定且冷热状态引擎自己最清楚，最稳妥的做法是启动时用 `numactl` 或 `mbind` 显式把停放层缓冲绑到 CXL NUMA 节点（或直接 `mmap` DAX 设备），把本地 DRAM 留给引擎调度元数据、路由表与最热的 L2 缓冲。
 
-## 第 8 章 · KV offload 落在哪：停放和回载，不能逐步读取
+## 第 8 章 KV offload 落在哪：停放和回载，不能逐步读取
 
 回到推理时间账，CXL 内存到底该怎么用，取决于 KV 是「每解码一步都要读」还是「会话恢复时整块回载一次」。
 
@@ -280,7 +280,7 @@ FlexGen 的实测从容量层角度给出印证：当仅 8% KV 留在 GPU 时，
 
 这条重叠条件可以直接用本章数字验证。Llama 3 70B 共 80 层，16K 请求在 8 卡 TP 下每卡每层的 KV 大小为 $`0.6711\text{ GB} / 80 \approx 8.39\text{ MB}`$。若走 8 路 PCIe 从本地 DRAM 并行预取，单层回载耗时仅 $`8.39\text{ MB} / 64\text{ GB/s} \approx 0.131\text{ ms}`$；只要该请求后续还携带一段新增输入（例如多轮对话或 Agent 新追加的 1,024 token 工具返回，单层预填充计算耗时约 0.46 ms），单层回载就能被完全盖住，TTFT 几乎与全热命中一致。但若全部 8 张 GPU 同时从同一张 17.66 GB/s 的单通道 CXL 卡争抢回载，单层总数据 67.11 MB 的回载时间拉长到 $`67.11\text{ MB} / 17.66\text{ GB/s} \approx 3.80\text{ ms}`$，远超单层计算时间，流水线就会立刻暴露等待——这正是多卡交织与把最热 L2 缓冲留在本地 DRAM 的直接物理依据。
 
-## 第 9 章 · 引擎接口：把 CXL 内存接成 KV 的第二层
+## 第 9 章 引擎接口：把 CXL 内存接成 KV 的第二层
 
 主流推理引擎均已提供将 KV 卸载到主机内存的接口；转成 `system-ram` 后的 CXL 内存本身就是主机内存的一层。
 
@@ -309,7 +309,7 @@ FlexGen 的实测从容量层角度给出印证：当仅 8% KV 留在 GPU 时，
    `write_through` 每有新 KV 生成就立刻往 CXL 下写，直接以 21.47 GB/s 打穿单张 CXL-A，还会和正在发生的 KV 回载争抢同一条 CXL 通道；改用 `write_through_selective`（8.59 GB/s，仅下写命中次数过阈值的共享前缀）或 `write_back`（1.34 GB/s，仅在 L1 HBM 触发逐出时才下写）才能稳住带宽预算，把宝贵的 CXL 带宽留给关键路径上的回载。
 3. **按空闲会话规模定卡数**：单张 128 GB 卡约停放 23.84 个 70B 16K 请求（405B 仅 15.14 个），需按会话到达率与平均停顿时间核定卡数（例如平均同时有 120 个暂停中的 70B 16K 会话，仅停放层就需要约 644 GB 容量，对应至少 6 张 128 GB 卡并做成多路交织 region）。更前沿的方向是 CXL 近存计算加速器，在内存侧直接做稀疏 token 页筛选避免搬回 GPU，已有研究报告吞吐最高提升 21.9 倍[[22]](https://arxiv.org/abs/2511.00321)，目前仍依赖专用硬件。
 
-## 第 10 章 · 上线前核对清单、模拟器练习与自测
+## 第 10 章：上线前核对清单、模拟器练习与自测
 
 ### 📌 核对清单
 
@@ -339,8 +339,8 @@ python3 sim_cxl_kv.py --model llama3-405b --ctx 16384 --mfu 0.5
 ```
 
 1. **跨模型容量与停放对比**：分别用 `--model llama3-8b`、`llama3-70b` 和 `llama3-405b` 跑 `sim_cxl_kv.py`，对比单张 128 GB CXL 卡能停放的 16K 请求数以及 16-token 块经 PCIe 与 400 Gb/s NIC 的耗时。
-2. **回载 vs 重算对 MFU 的敏感度**：固定 `--model llama3-70b --ctx 16384`，把 `--mfu` 分别改为 `0.3`、`0.5` 和 `0.8`，观察单张 CXL-A 卡回载（303.9 ms）在什么 MFU 下会反过来慢于重算。
-3. **写回策略带宽压测**：对照 `sim_cxl_kv.py` 的写回流量函数，计算当请求到达率升至 `4 req/s` 时，要撑住 `write_through_selective` 需要几路交织的 CXL-A 卡。
+2. **回载 vs 重算对 MFU 的敏感度**：固定 `--model llama3-70b --ctx 16384`，把 `--mfu` 分别改为 0.3、0.5 和 0.8，观察单张 CXL-A 卡回载（303.9 ms）在什么 MFU 下会反过来慢于重算。
+3. **写回策略带宽压测**：对照 `sim_cxl_kv.py` 的写回流量函数，计算当请求到达率升至 4 req/s 时，要撑住 `write_through_selective` 需要几路交织的 CXL-A 卡。
 4. **Linux NUMA 拓扑巡检**：在手边带有 CXL 内存或双路 NUMA 的 Linux 机器上运行 `numactl --hardware` 与 `cxl list`，核对无 CPU 节点的内存距离表。
 
 ### 自测题
