@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 449" width="1200" height="449">
+<rect x="0" y="0" width="1200" height="449" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="26" fill="#1F2329" font-weight="bold" data-role="title">显式 BlockedLayout 把标量 666 GB/s 访存一路拉升到 6.6 TB/s 带宽上限</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">在 GB200 上对比默认标量拷贝、不匹配转置布局与显式对齐块布局的实测带宽差异</text>
+<rect x="40" y="128" width="357.3" height="257" rx="12" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<circle cx="71" cy="157" r="11" fill="#FFFFFF" stroke="#BBBFC4" stroke-width="2" data-role="card-id"/>
+<text x="71" y="162" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">①</text>
+<text x="90" y="168.5" font-size="20" fill="#646A73" font-weight="bold" data-role="card-title">✗ 无 Layout 标量拷贝</text>
+<rect x="90" y="181" width="97.5" height="24" rx="12" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1" data-role="pill"/>
+<text x="138.7" y="197.2" font-size="12" fill="#646A73" text-anchor="middle" data-role="pill">仅 8.3% 峰值</text>
+<text x="90" y="223.6" font-size="13" fill="#646A73">每 CTA 串行标量访存</text>
+<line x1="60" y1="245" x2="377.3" y2="245" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="279" font-size="14" fill="#646A73">实测带宽</text>
+<rect x="269.1" y="264" width="108.2" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="369.3" y="279" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">0.67 TB/s</text>
+<line x1="60" y1="293" x2="377.3" y2="293" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="317" font-size="14" fill="#646A73">访存形态</text>
+<text x="377.3" y="317" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">非合并串行事务</text>
+<line x1="60" y1="331" x2="377.3" y2="331" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="355" font-size="14" fill="#646A73">根因</text>
+<text x="377.3" y="355" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">缺元素到 lane 映射</text>
+<rect x="421.3" y="128" width="357.3" height="257" rx="12" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<circle cx="452.3" cy="157" r="11" fill="#FFFFFF" stroke="#BBBFC4" stroke-width="2" data-role="card-id"/>
+<text x="452.3" y="162" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">②</text>
+<text x="471.3" y="168.5" font-size="20" fill="#646A73" font-weight="bold" data-role="card-title">✗ 转置不匹配 Layout</text>
+<rect x="471.3" y="181" width="85.6" height="24" rx="12" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1" data-role="pill"/>
+<text x="514.1" y="197.2" font-size="12" fill="#646A73" text-anchor="middle" data-role="pill">缓存行撕裂</text>
+<text x="471.3" y="223.6" font-size="13" fill="#646A73">沿非连续维合并</text>
+<line x1="441.3" y1="245" x2="758.7" y2="245" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="279" font-size="14" fill="#646A73">实测带宽</text>
+<rect x="650.5" y="264" width="108.2" height="24" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1" data-role="value-chip"/>
+<text x="750.7" y="279" font-size="14" fill="#D83931" font-weight="bold" text-anchor="end">0.77 TB/s</text>
+<line x1="441.3" y1="293" x2="758.7" y2="293" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="317" font-size="14" fill="#646A73">访存形态</text>
+<text x="758.7" y="317" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">跨步读撕裂 128B 行</text>
+<line x1="441.3" y1="331" x2="758.7" y2="331" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="355" font-size="14" fill="#646A73">对策</text>
+<text x="758.7" y="355" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">调换 order 与主合并轴</text>
+<rect x="802.7" y="128" width="357.3" height="257" rx="12" fill="#F0FBEF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="814.7" y="127" width="333.3" height="3" rx="1.5" fill="#34C724" data-role="colorline"/>
+<circle cx="833.7" cy="157" r="11" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="card-id"/>
+<text x="833.7" y="162" font-size="13" fill="#2EA121" font-weight="bold" text-anchor="middle">③</text>
+<text x="852.7" y="168.5" font-size="20" fill="#2EA121" font-weight="bold" data-role="card-title">✓ 对齐 BlockedLayout</text>
+<rect x="852.7" y="181" width="134.1" height="24" rx="12" fill="#E4FAE1" stroke="#8EE085" stroke-width="1" data-role="pill"/>
+<text x="919.7" y="197.2" font-size="12" fill="#2EA121" text-anchor="middle" data-role="pill">逼近 8 TB/s 物理墙</text>
+<text x="852.7" y="223.6" font-size="13" fill="#646A73">单 Warp 恰好吃满 128B 行</text>
+<line x1="822.7" y1="245" x2="1140" y2="245" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="279" font-size="14" fill="#646A73">实测带宽</text>
+<rect x="1031.8" y="264" width="108.2" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="279" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">6.59 TB/s</text>
+<line x1="822.7" y1="293" x2="1140" y2="293" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="317" font-size="14" fill="#646A73">大张量模式</text>
+<text x="1140" y="317" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">平铺需盯寄存器上限</text>
+<line x1="822.7" y1="331" x2="1140" y2="331" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="355" font-size="14" fill="#646A73">小张量模式</text>
+<text x="1140" y="355" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">广播复制免跨线程通信</text>
+<text x="40" y="425" font-size="12" fill="#646A73" data-role="source">来源：本文第 3 章 Gluon Layout 访存分析与 sim_layout_gemm_scan.py</text>
+</svg>

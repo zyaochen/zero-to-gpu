@@ -1,0 +1,42 @@
+{
+  "type": "flow",
+  "title": "三级并行前缀扫描把不规则变长输出变成完全均衡的并发写入",
+  "subtitle": "Warp Shuffle、Block 共享内存与 Grid 递归三层扫描支撑 RLE 压缩，解压用输出中心二分查找消除长短 run 倾斜",
+  "source": "来源：本文第 5 章及 sim_layout_gemm_scan.py 实测输出",
+  "numbered": true,
+  "steps": [
+    {
+      "title": "边界标记",
+      "lines": [
+        "比较相邻元素",
+        "产出 0/1 边界 flags"
+      ],
+      "tone": "base"
+    },
+    {
+      "title": "三级并行扫描",
+      "lines": [
+        "Warp 5 步 + Block 共享",
+        "+ Grid 递归修补前缀"
+      ],
+      "tone": "main",
+      "emph": true
+    },
+    {
+      "title": "无冲突散射",
+      "lines": [
+        "凭 scanned[i]-1 槽位",
+        "零原子竞争写起始偏移"
+      ],
+      "tone": "good"
+    },
+    {
+      "title": "输出中心解压",
+      "lines": [
+        "1 线程负责 1 输出元素",
+        "upper_bound 彻底均衡"
+      ],
+      "tone": "contrast"
+    }
+  ]
+}

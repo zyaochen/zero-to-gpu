@@ -1,0 +1,33 @@
+{
+  "type": "table",
+  "title": "Grouped、Persistent 与 Block-Scaled 三类进阶算子各自消除不同等待",
+  "subtitle": "从多小矩阵发射墙、尾波排空到低精度微缩放打包，对照三类生产级 Triton 进阶内核机制",
+  "source": "来源：本文第 4 章及 sim_layout_gemm_scan.py 仿真数据",
+  "columns": [
+    "进阶算子",
+    "核心机制",
+    "消掉时间账哪一项",
+    "关键边界与约束"
+  ],
+  "highlight_row": 2,
+  "rows": [
+    [
+      "Grouped GEMM",
+      "固定 NUM_SM 静态步进领全局 tile 队列",
+      "W_host（合并多次小 GEMM 发射）",
+      "无动态窃取，尺寸悬殊时倾斜达 1.2× 以上"
+    ],
+    [
+      "Persistent Matmul",
+      "1D 网格压到 SM 数，按组序连续扫 tile",
+      "W_idle 与 L2 失效（稳态复用）",
+      "高负载才占优，常需 epilogue subtile 省 SMEM"
+    ],
+    [
+      "Block-Scaled GEMM",
+      "dot_scaled 按 VEC=16/32 块内反缩放累加",
+      "W_mem（FP4 字节减半、5D 打包）",
+      "K 偏移按物理字节推进，FP4 RHS 须列主序"
+    ]
+  ]
+}

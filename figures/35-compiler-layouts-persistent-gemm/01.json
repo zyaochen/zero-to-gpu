@@ -1,0 +1,69 @@
+{
+  "type": "layers",
+  "title": "现代内核编译器用作用域、布局与派发三个正交轴描述张量操作",
+  "subtitle": "把仿射分片与副本、具名硬件坐标以及非线性 XOR Swizzle 拆开建模，避免硬件指令失真",
+  "source": "来源：本文第 1 章编译器 IR 布局抽象整理",
+  "arrows": true,
+  "layers": [
+    {
+      "name": "Scope 作用域",
+      "note": "谁来发起执行",
+      "tone": "good",
+      "items": [
+        {
+          "label": "单线程 elect_sync",
+          "sub": "统一发 TMA 与异步 MMA"
+        },
+        {
+          "label": "Warpgroup 与 CTA Cluster",
+          "sub": "多 Warp 协同写回与跨 CTA 共享"
+        }
+      ]
+    },
+    {
+      "name": "Layout 坐标布局",
+      "note": "元素落到哪",
+      "tone": "main",
+      "items": [
+        {
+          "label": "TileLayout (S + R)",
+          "sub": "一等公民物理副本取代 stride-0"
+        },
+        {
+          "label": "具名硬件轴",
+          "sub": "直接映到 laneid、TLane 与 TCol"
+        }
+      ]
+    },
+    {
+      "name": "Swizzle 复合",
+      "note": "消除 Bank 冲突",
+      "tone": "contrast",
+      "items": [
+        {
+          "label": "独立 XOR SwizzleLayout",
+          "sub": "非线性置换不硬塞仿射公式"
+        },
+        {
+          "label": "ComposeLayout 组合",
+          "sub": "32 路冲突压降到 1 路零冲突"
+        }
+      ]
+    },
+    {
+      "name": "Dispatch 硬件派发",
+      "note": "走哪条微架构路径",
+      "tone": "extra",
+      "items": [
+        {
+          "label": "TMA 异步拷贝引擎",
+          "sub": "GMEM 到 SMEM 单指令整块搬运"
+        },
+        {
+          "label": "tcgen05 张量核路径",
+          "sub": "直连片上 TMEM 累加与释放"
+        }
+      ]
+    }
+  ]
+}

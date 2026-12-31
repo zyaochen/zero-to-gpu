@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">Ring Reduce-Scatter 把 4 节点总流量压到下限 3S 且只走邻接单跳</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">对比四种 Reduce-Scatter 算法在 N=4、全张量体积 S 下的全网总发送量</text>
+<text x="301.7" y="165.3" font-size="14" fill="#1F2329" text-anchor="end">全张量广播（丢弃冗余切片）</text>
+<rect x="315.7" y="146.4" width="844.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="315.7" y="146.4" width="725.7" height="28" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="1049.4" y="164.9" font-size="13" fill="#D83931" font-weight="bold">12 S</text>
+<text x="301.7" y="207.3" font-size="14" fill="#1F2329" text-anchor="end">中心 Root 规约（单点汇聚瓶颈）</text>
+<rect x="315.7" y="188.4" width="844.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="315.7" y="188.4" width="226.8" height="28" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="550.5" y="206.9" font-size="13" fill="#D46B08" font-weight="bold">3.75 S</text>
+<text x="301.7" y="249.3" font-size="14" fill="#1F2329" text-anchor="end">直发 Owner（Torus 多跳争用）</text>
+<rect x="315.7" y="230.4" width="844.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="315.7" y="230.4" width="181.4" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="505.1" y="248.9" font-size="13" fill="#245BDB" font-weight="bold">3 S</text>
+<text x="301.7" y="291.3" font-size="14" fill="#1F2329" text-anchor="end">Ring Reduce-Scatter（单跳可流水）</text>
+<rect x="315.7" y="272.4" width="844.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="315.7" y="272.4" width="181.4" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="505.1" y="290.9" font-size="13" fill="#2EA121" font-weight="bold">3 S</text>
+<text x="537.2" y="290.9" font-size="13" fill="#646A73">· 最优</text>
+<line x1="497.1" y1="140.4" x2="497.1" y2="306.4" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="497.1" y="324.4" font-size="12" fill="#646A73" text-anchor="middle">理论流量下限 (N-1)S</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：本篇 sim_tpu_collective_matmul.py 传输量对比输出</text>
+</svg>
