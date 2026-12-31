@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="25" fill="#1F2329" font-weight="bold" data-role="title">TPU RDMA 必须双 Semaphore 分守收发缓冲，且先全 Start 再 Wait 防死锁</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">对称 SPMD 地址空间支持零握手直写对端 VMEM，但发送可覆写与接收可读是两条独立同步事件</text>
+<text x="180" y="144.6" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">1 全局入队</text>
+<text x="600" y="144.6" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">2 双 Semaphore 守卫</text>
+<text x="1020" y="144.6" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">3 规约与推进</text>
+<polyline points="294,203.1 476,203.1" fill="none" stroke="#3370FF" stroke-width="3.5"/>
+<polygon points="476,197.1 486,203.1 476,209.1" fill="#3370FF"/>
+<polyline points="294,310.1 476,310.1" fill="none" stroke="#34C724" stroke-width="3.5"/>
+<polygon points="476,304.1 486,310.1 476,316.1" fill="#34C724"/>
+<polyline points="714,203.1 807,203.1 807,256.6 896,256.6" fill="none" stroke="#FF8800" stroke-width="2"/>
+<polygon points="896,250.6 906,256.6 896,262.6" fill="#FF8800"/>
+<polyline points="714,310.1 807,310.1 807,256.6 896,256.6" fill="none" stroke="#34C724" stroke-width="3.5"/>
+<polygon points="896,250.6 906,256.6 896,262.6" fill="#34C724"/>
+<rect x="70" y="159.6" width="220" height="87" rx="8" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="node"/>
+<text x="180" y="198.5" font-size="14" fill="#245BDB" font-weight="bold" text-anchor="middle">设备 d 调 start()</text>
+<text x="180" y="218.3" font-size="12" fill="#646A73" text-anchor="middle">异步 RDMA 写 next.recv_buf</text>
+<rect x="70" y="266.6" width="220" height="87" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="node"/>
+<text x="180" y="305.5" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">对端同步调 start()</text>
+<text x="180" y="325.3" font-size="12" fill="#646A73" text-anchor="middle">环形全部节点先入队防互等</text>
+<rect x="490" y="159.6" width="220" height="87" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="node"/>
+<text x="600" y="187.5" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">wait_send</text>
+<text x="600" y="209.5" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">(send_sem)</text>
+<text x="600" y="229.3" font-size="12" fill="#646A73" text-anchor="middle">确认本地 src 已读走可覆写</text>
+<rect x="490" y="266.6" width="220" height="87" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="node"/>
+<text x="600" y="294.5" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">wait_recv</text>
+<text x="600" y="316.5" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">(recv_sem)</text>
+<text x="600" y="336.3" font-size="12" fill="#646A73" text-anchor="middle">确认对端字节已落本地可读</text>
+<rect x="910" y="213.1" width="220" height="87" rx="8" fill="#F2ECFF" stroke="#7F3BF5" stroke-width="2" data-role="node"/>
+<text x="1020" y="252" font-size="14" fill="#6425D0" font-weight="bold" text-anchor="middle">双槽规约 carry + recv</text>
+<text x="1020" y="271.8" font-size="12" fill="#646A73" text-anchor="middle">隔离收发防原地别名踩踏</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：本文第 2 章 TPU Pallas RDMA 同步语义整理</text>
+</svg>

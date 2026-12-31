@@ -1,0 +1,37 @@
+{
+  "type": "table",
+  "title": "统一带宽口径后，TPU ICI 与 NVLink 的根本分野落在拓扑与片上 SRAM",
+  "subtitle": "单向链路、每芯片双向聚合与片上显式控制机制对照，避免拿单向与双向混比",
+  "source": "来源：本篇 sim_tpu_collective_matmul.py 硬件规格表",
+  "columns": [
+    "平台互联",
+    "单链路单向",
+    "每芯片双向聚合",
+    "扩展域规模",
+    "片上 SRAM / 核模型"
+  ],
+  "highlight_row": 0,
+  "rows": [
+    [
+      "TPU v5p ICI",
+      "92 GB/s",
+      "1,200 GB/s（6 链）",
+      "8,960 芯（3D Torus）",
+      "128 MiB VMEM / 显式 DMA"
+    ],
+    [
+      "H100 NVLink 4",
+      "25 GB/s",
+      "900 GB/s（18 链）",
+      "8 卡（NVSwitch 全互联）",
+      "约 30 MiB SMEM / 硬件缓存"
+    ],
+    [
+      "Blackwell NVLink 5",
+      "50 GB/s",
+      "1,800 GB/s（18 链）",
+      "72 卡（NVL72 全互联）",
+      "约 34 MiB SMEM / TMEM"
+    ]
+  ]
+}

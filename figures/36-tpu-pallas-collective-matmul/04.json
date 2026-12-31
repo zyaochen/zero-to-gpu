@@ -1,0 +1,42 @@
+{
+  "type": "flow",
+  "title": "Chunk-Major 重排把跨步列切变成连续 (8, 128) 对齐的单次 DMA 块",
+  "subtitle": "直接切列导致每次 RDMA 面临大跨步碎片，提前转置为 [N, B, H/N] 后才能喂饱 ICI 与 MXU",
+  "source": "来源：本文第 4 章 Collective Matmul 分块布局整理",
+  "numbered": true,
+  "steps": [
+    {
+      "title": "原始激活张量",
+      "lines": [
+        "[256, 1024] 行主序",
+        "列切步长 1024 不连续"
+      ],
+      "tone": "risk"
+    },
+    {
+      "title": "三维拆分",
+      "lines": [
+        "reshape(256, 4, 256)",
+        "按设备数 N=4 划块"
+      ],
+      "tone": "main"
+    },
+    {
+      "title": "Chunk-Major 转置",
+      "lines": [
+        "transpose(1, 0, 2)",
+        "得连续 [4, 256, 256]"
+      ],
+      "tone": "good",
+      "emph": true
+    },
+    {
+      "title": "单次对齐 DMA",
+      "lines": [
+        "每块 128 KiB 满足",
+        "(8, 128) 向量寄存器对齐"
+      ],
+      "tone": "extra"
+    }
+  ]
+}

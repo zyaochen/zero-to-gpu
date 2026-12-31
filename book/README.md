@@ -1,8 +1,8 @@
 # GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习
 
-> 本目录是「从 0 开始 GPU 优化」系列的 Markdown 版，共 35 篇（本篇索引加 GPU-01 到 GPU-34），配图导出为 SVG 放在 `assets/`。全部 34 章（`01-arch/` 到 `34-power-wall-ssd-kv/`）都配有纯 Python 标准库 CPU 模拟器与单元测试，并在 [`colab/`](../colab/) 下提供对应的一键可运行 Colab notebook。
+> 本目录是「从 0 开始 GPU 优化」系列的 Markdown 版，共 37 篇（本篇索引加 GPU-01 到 GPU-36），配图导出为 SVG 放在 `assets/`。全部 36 章（`01-arch/` 到 `36-tpu-pallas-collective-matmul/`）都配有纯 Python 标准库 CPU 模拟器与单元测试，并在 [`colab/`](../colab/) 下提供对应的一键可运行 Colab notebook。
 
-> 🎯 **这篇文档解决什么问题**：全系列只讲一件事，让昂贵的计算单元少等、多干活。GPU-01 到 GPU-34 共三十四篇，按等待发生的位置从芯片内一直排到集群，再推到新硬件和新负载。本页给出贯穿全系列的时间账与五步方法、六级路线、三十四篇清单、五条读法，以及起步准备、学习节奏和验收题。读完本页，你应该能说出自己手上的问题落在时间账的哪一项，以及先读哪一篇。
+> 🎯 **这篇文档解决什么问题**：全系列只讲一件事，让昂贵的计算单元少等、多干活。GPU-01 到 GPU-36 共三十六篇，按等待发生的位置从芯片内一直排到集群，再推到新硬件和新负载。本页给出贯穿全系列的时间账与五步方法、六级路线、三十六篇清单、五条读法，以及起步准备、学习节奏和验收题。读完本页，你应该能说出自己手上的问题落在时间账的哪一项，以及先读哪一篇。
 
 **使用方式**：先读第 1 章的时间账和五步方法，再看第 2 章的六级路线；第 3 章的六张表当目录查；第 4 章按手上的问题选一条读法；第 5 章讲为什么硬件每代都要重算；第 6、7 章是起步准备、学习节奏和验收。
 
@@ -115,7 +115,9 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 - GPU-31（[Agent Workload Serving](./31-agent-serving.md)）延伸 GPU-23（[推理系统](./23-inference.md)）与 GPU-29（[推理引擎选型](./29-engine-choice.md)）；
 - GPU-32（[Rubin 时代与 Dynamo](./32-rubin-dynamo.md)）延伸 GPU-27（[NVL72](./27-nvl72.md)）与 GPU-06（[Tensor Core 与低精度](./06-tensor-core.md)）；
 - GPU-33（[Tensor Core 三代跃迁](./33-tensor-core-generations.md)）延伸 GPU-06（[Tensor Core 与低精度](./06-tensor-core.md)）；
-- GPU-34（[功耗墙、AFD 与 SSD 直连 KV](./34-power-wall-ssd-kv.md)）延伸 GPU-02（[性能账本](./02-ledger.md)）、GPU-22（[MoE 与专家并行](./22-moe-ep.md)）与 GPU-23（[推理系统](./23-inference.md)）。
+- GPU-34（[功耗墙、AFD 与 SSD 直连 KV](./34-power-wall-ssd-kv.md)）延伸 GPU-02（[性能账本](./02-ledger.md)）、GPU-22（[MoE 与专家并行](./22-moe-ep.md)）与 GPU-23（[推理系统](./23-inference.md)）；
+- GPU-35（[编译器 Layout 建模与九步高性能 GEMM](./35-compiler-layouts-persistent-gemm.md)）延伸 GPU-05（[GEMM 逐步优化](./05-gemm.md)）、GPU-07（[Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）与 GPU-33（[Tensor Core 三代跃迁](./33-tensor-core-generations.md)）；
+- GPU-36（[TPU 底层编程与 Collective Matmul](./36-tpu-pallas-collective-matmul.md)）延伸 GPU-13（[NVLink 与 NVSwitch](./13-nvlink.md)）、GPU-18（[NCCL](./18-nccl.md)）与 GPU-21（[训练并行](./21-train-parallel.md)）。
 
 ### 每篇共用的结构
 
@@ -188,7 +190,7 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 
 ### L6 进阶专题：把同一本账推到新硬件和新负载
 
-十篇各自延伸前面对应的基础篇，全部配备独立 CPU 模拟器、单元测试与 Colab notebook，用来判断一项新硬件或新系统消掉了时间账的哪一项、代价是什么。
+十二篇各自延伸前面对应的基础篇，全部配备独立 CPU 模拟器、单元测试与 Colab notebook，用来判断一项新硬件或新系统消掉了时间账的哪一项、代价是什么。
 
 | 篇 | 处理的等待 | 范围与配套目录 |
 |---|---|---|
@@ -202,12 +204,14 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 | GPU-32（[GPU-32｜LLM｜Rubin 时代与 Dynamo 推理：Blackwell 之后的时间账（2026）](./32-rubin-dynamo.md)） | 下一代硬件与分布式推理框架下的时间账 | H100/GB300/Rubin 同口径脊点、NVFP4 4.5 bit 有效位宽、DeepSeek-V3 五步解码拆解与 NVIDIA Dynamo；配套 [`32-rubin-dynamo/`](../32-rubin-dynamo/) |
 | GPU-33（[GPU-33｜LLM｜Tensor Core 三代跃迁：Volta→Turing→Ampere→Hopper，为什么每代都要重写 kernel](./33-tensor-core-generations.md)） | 矩阵单元换代后旧 kernel 等搬运 | Volta 至 Hopper 四代峰值恒等式、MMA 发射节奏、SMEM 读取压力与 FlashAttention-3 消融；配套 [`33-tensor-core-generations/`](../33-tensor-core-generations/) |
 | GPU-34（[GPU-34｜LLM｜功耗墙、AFD 与 SSD 直连 KV：MiniMax-M4 时代的硬件协同账本](./34-power-wall-ssd-kv.md)） | TDP 功耗降频、1M KV 超出 HBM 容量与 AFD 通信拐点 | MSA2 4 KiB NVMe 页对齐与双层前瞻、AFD FP4 SwiGLU 屋顶线与 EP16 拐点、TDP 跨算子频率溢出与 ABBA 纪律、Fast MegaEngine 136 常驻核；配套 [`34-power-wall-ssd-kv/`](../34-power-wall-ssd-kv/) |
+| GPU-35（[GPU-35｜硬件｜编译器 Layout 建模与九步高性能 GEMM：从 Swizzle、Persistent Kernel 到动态扫描](./35-compiler-layouts-persistent-gemm.md)） | 异步搬运、片上布局冲突、小矩阵发射与变长负载倾斜 | 编译器作用域、布局与派发建模、Blackwell 九步 744 倍 GEMM、Gluon 显式布局、Grouped、Persistent 与 `dot_scaled`、三级并行前缀扫描；配套 [`35-compiler-layouts-persistent-gemm/`](../35-compiler-layouts-persistent-gemm/) |
+| GPU-36（[GPU-36｜集群｜TPU 底层编程与 Collective Matmul：Pallas、RDMA 与计算通信流水线重叠](./36-tpu-pallas-collective-matmul.md)） | 跨芯片 TP 集合通信暴露与 3D Torus 多跳争用 | TPU v5p ICI 与 NVLink 统一口径、Pallas 双 Semaphore RDMA、Ring Reduce-Scatter、Chunk-Major 与多层级联 Collective Matmul；配套 [`36-tpu-pallas-collective-matmul/`](../36-tpu-pallas-collective-matmul/) |
 
 汇总到时间账：L1 主要消 $`W_{\text{mem}}`$ 并把 $`T_{\text{compute}}`$ 推近峰值，L2 消 $`W_{\text{host}}`$ 和一部分 $`W_{\text{idle}}`$，L3 消机内的 $`W_{\text{comm}}`$ 和发射空隙，L4 消跨机的 $`W_{\text{comm}}`$ 和停机造成的 $`W_{\text{idle}}`$，L5 把这些合到模型级方案里，L6 判断新硬件、新引擎与功耗墙改变了哪一项。
 
 ## 第 4 章 五条读法：按手上的问题挑一条线
 
-三十四篇不必从头读到尾。按手上的问题挑一条线读下去：每条线对应时间账里的一两项等待，顺序是先定天花板、再沿着等待由近及远。不确定的，先从 GPU-02（[性能账本](./02-ledger.md)）和 GPU-14（[Profiling](./14-profiling.md)）开始，算清天花板并拿到时间线后再挑路线。
+三十六篇不必从头读到尾。按手上的问题挑一条线读下去：每条线对应时间账里的一两项等待，顺序是先定天花板、再沿着等待由近及远。不确定的，先从 GPU-02（[性能账本](./02-ledger.md)）和 GPU-14（[Profiling](./14-profiling.md)）开始，算清天花板并拿到时间线后再挑路线。
 
 ### 第一条：写算子和 kernel，消 $`W_{\text{mem}}`$
 

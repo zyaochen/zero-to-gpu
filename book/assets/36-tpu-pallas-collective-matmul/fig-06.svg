@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">层间保持 Shard 级联消掉独立 All-Gather，32 层效率直逼 99.3%</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">B=256、L=32 层 TP MLP 总耗时对比：串行 871.1 μs → 暴露层间 AG 734.3 μs → 分片级联 601.8 μs</text>
+<text x="305.1" y="176.5" font-size="14" fill="#1F2329" text-anchor="end">全串行基线（通信全暴露）</text>
+<rect x="319.1" y="157.6" width="840.9" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="319.1" y="157.6" width="633.3" height="28" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="960.3" y="176.1" font-size="13" fill="#D83931" font-weight="bold">871.1 μs</text>
+<text x="305.1" y="218.5" font-size="14" fill="#1F2329" text-anchor="end">仅重叠 RS、层间仍做独立 AG</text>
+<rect x="319.1" y="199.6" width="840.9" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="319.1" y="199.6" width="533.8" height="28" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="860.9" y="218.1" font-size="13" fill="#D46B08" font-weight="bold">734.3 μs</text>
+<text x="305.1" y="260.5" font-size="14" fill="#1F2329" text-anchor="end">分片级联（AG-GEMM + GEMM-RS）</text>
+<rect x="319.1" y="241.6" width="840.9" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="319.1" y="241.6" width="437.5" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="764.6" y="260.1" font-size="13" fill="#2EA121" font-weight="bold">601.8 μs</text>
+<text x="838.9" y="260.1" font-size="13" fill="#646A73">· 99.3% 算力下限</text>
+<text x="305.1" y="302.5" font-size="14" fill="#1F2329" text-anchor="end">纯计算理论下限（零通信）</text>
+<rect x="319.1" y="283.6" width="840.9" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="319.1" y="283.6" width="434.4" height="28" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="761.5" y="302.1" font-size="13" fill="#646A73">597.6 μs</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：本篇 sim_tpu_collective_matmul.py 多层级联输出</text>
+</svg>

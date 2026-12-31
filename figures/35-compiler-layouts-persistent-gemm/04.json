@@ -1,0 +1,82 @@
+{
+  "type": "compare",
+  "title": "显式 BlockedLayout 把标量 666 GB/s 访存一路拉升到 6.6 TB/s 带宽上限",
+  "subtitle": "在 GB200 上对比默认标量拷贝、不匹配转置布局与显式对齐块布局的实测带宽差异",
+  "source": "来源：本文第 3 章 Gluon Layout 访存分析与 sim_layout_gemm_scan.py",
+  "cards": [
+    {
+      "title": "无 Layout 标量拷贝",
+      "subtitle": "每 CTA 串行标量访存",
+      "id": "①",
+      "icon": "✗",
+      "verdict": "仅 8.3% 峰值",
+      "rows": [
+        [
+          "实测带宽",
+          {
+            "v": "0.67 TB/s",
+            "tone": "risk"
+          }
+        ],
+        [
+          "访存形态",
+          "非合并串行事务"
+        ],
+        [
+          "根因",
+          "缺元素到 lane 映射"
+        ]
+      ]
+    },
+    {
+      "title": "转置不匹配 Layout",
+      "subtitle": "沿非连续维合并",
+      "id": "②",
+      "icon": "✗",
+      "verdict": "缓存行撕裂",
+      "rows": [
+        [
+          "实测带宽",
+          {
+            "v": "0.77 TB/s",
+            "tone": "risk"
+          }
+        ],
+        [
+          "访存形态",
+          "跨步读撕裂 128B 行"
+        ],
+        [
+          "对策",
+          "调换 order 与主合并轴"
+        ]
+      ]
+    },
+    {
+      "title": "对齐 BlockedLayout",
+      "subtitle": "单 Warp 恰好吃满 128B 行",
+      "id": "③",
+      "icon": "✓",
+      "primary": true,
+      "tone": "good",
+      "verdict": "逼近 8 TB/s 物理墙",
+      "rows": [
+        [
+          "实测带宽",
+          {
+            "v": "6.59 TB/s",
+            "tone": "good"
+          }
+        ],
+        [
+          "大张量模式",
+          "平铺需盯寄存器上限"
+        ],
+        [
+          "小张量模式",
+          "广播复制免跨线程通信"
+        ]
+      ]
+    }
+  ]
+}

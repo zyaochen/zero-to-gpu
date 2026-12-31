@@ -2,7 +2,7 @@
 
 “从 0 开始 GPU 优化”飞书系列的配套代码。每章一个目录，目录名和文档章节号一一对应，索引页是 GPU-00。
 
-系列文档的 Markdown 版放在 [`book/`](book/README.md)，共 35 篇（索引 GPU-00 加 GPU-01 到 GPU-34），从索引页读起；各章末尾有 Colab 入口与上一章、下一章链接。配套代码与 Colab notebook 已覆盖全部 34 章（`01-arch/` 到 `34-power-wall-ssd-kv/`）。
+系列文档的 Markdown 版放在 [`book/`](book/README.md)，共 37 篇（索引 GPU-00 加 GPU-01 到 GPU-36），从索引页读起；各章末尾有 Colab 入口与上一章、下一章链接。配套代码与 Colab notebook 已覆盖全部 36 章（`01-arch/` 到 `36-tpu-pallas-collective-matmul/`）。
 
 在线阅读：<https://zyaochen.github.io/zero-to-gpu/>，带侧边目录和全文搜索。它由 `mkdocs.yml` 从 `book/` 生成，推送到 main 后自动发布；本地预览：`pip install -r docs-site/requirements.txt && mkdocs serve`。
 
@@ -68,8 +68,10 @@
 | `32-rubin-dynamo/` | GPU-32 Rubin 时代与 Dynamo | H100/GB300/Rubin 同口径脊点、NVFP4 4.5 bit 与 DeepSeek-V3 五步解码（CPU） |
 | `33-tensor-core-generations/` | GPU-33 Tensor Core 三代跃迁 | V100 到 H100 峰值验证、MMA 发射间隔、SMEM 带宽压力与 FA3 消融（CPU） |
 | `34-power-wall-ssd-kv/` | GPU-34 功耗墙、AFD 与 SSD 直连 KV | MSA2 4 KiB 块对齐与前瞻、AFD EP8/16/32 拐点、TDP 功耗频率溢出与 ABBA 模拟器（CPU） |
+| `35-compiler-layouts-persistent-gemm/` | GPU-35 编译器 Layout 与九步 GEMM | Blackwell 九步 GEMM、mbarrier 相位奇偶、XOR Swizzle、Gluon 布局、`dot_scaled`、Grouped 调度与三级 Scan/RLE（CPU） |
+| `36-tpu-pallas-collective-matmul/` | GPU-36 TPU Pallas 与 Collective Matmul | TPU v5p ICI 与 NVLink 统一口径、4 种 Reduce-Scatter 流量、Ring 精确仿真、TP MLP 重叠与多层级联（CPU） |
 
-34 个章节目录全部配备纯 Python 标准库 `sim_*.py` 模拟器和 `test_*.py` 单元测试，在只有 CPU 的机器上即可全部跑通；需要真卡的脚本以 `gpu_` 开头或是 `.cu`、`.sh` 文件，文件头写明依赖版本。每个目录的 README 给出运行命令和实测输出，CI 自动校验全部单元测试与文档规范。
+36 个章节目录全部配备纯 Python 标准库 `sim_*.py` 模拟器和 `test_*.py` 单元测试，在只有 CPU 的机器上即可全部跑通；需要真卡的脚本以 `gpu_` 开头或是 `.cu`、`.sh` 文件，文件头写明依赖版本。每个目录的 README 给出运行命令和实测输出，CI 自动校验全部单元测试与文档规范。
 
 全系列共用一条主线：GPU 优化就是把等待一层层消掉。每篇处理时间账 T = T_compute + W_mem + W_host + W_comm + W_idle 里的一项，配套代码负责把这一项的天花板、实际值和消除前后的差算出来。
 

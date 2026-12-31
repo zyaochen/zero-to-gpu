@@ -1,0 +1,80 @@
+{
+  "type": "graph",
+  "title": "TPU RDMA 必须双 Semaphore 分守收发缓冲，且先全 Start 再 Wait 防死锁",
+  "subtitle": "对称 SPMD 地址空间支持零握手直写对端 VMEM，但发送可覆写与接收可读是两条独立同步事件",
+  "source": "来源：本文第 2 章 TPU Pallas RDMA 同步语义整理",
+  "stages": [
+    {
+      "name": "1 全局入队",
+      "nodes": [
+        {
+          "id": "s0",
+          "title": "设备 d 调 start()",
+          "sub": "异步 RDMA 写 next.recv_buf",
+          "tone": "main",
+          "emph": true
+        },
+        {
+          "id": "s1",
+          "title": "对端同步调 start()",
+          "sub": "环形全部节点先入队防互等",
+          "tone": "main"
+        }
+      ]
+    },
+    {
+      "name": "2 双 Semaphore 守卫",
+      "nodes": [
+        {
+          "id": "wsend",
+          "title": "wait_send (send_sem)",
+          "sub": "确认本地 src 已读走可覆写",
+          "tone": "contrast"
+        },
+        {
+          "id": "wrecv",
+          "title": "wait_recv (recv_sem)",
+          "sub": "确认对端字节已落本地可读",
+          "tone": "good"
+        }
+      ]
+    },
+    {
+      "name": "3 规约与推进",
+      "nodes": [
+        {
+          "id": "red",
+          "title": "双槽规约 carry + recv",
+          "sub": "隔离收发防原地别名踩踏",
+          "tone": "extra",
+          "emph": true
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "s0",
+      "to": "wsend",
+      "weight": "heavy",
+      "tone": "main"
+    },
+    {
+      "from": "s1",
+      "to": "wrecv",
+      "weight": "heavy",
+      "tone": "good"
+    },
+    {
+      "from": "wsend",
+      "to": "red",
+      "tone": "contrast"
+    },
+    {
+      "from": "wrecv",
+      "to": "red",
+      "weight": "heavy",
+      "tone": "good"
+    }
+  ]
+}

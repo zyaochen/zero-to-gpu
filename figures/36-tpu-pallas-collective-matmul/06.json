@@ -1,0 +1,30 @@
+{
+  "type": "bars",
+  "title": "层间保持 Shard 级联消掉独立 All-Gather，32 层效率直逼 99.3%",
+  "subtitle": "B=256、L=32 层 TP MLP 总耗时对比：串行 871.1 μs → 暴露层间 AG 734.3 μs → 分片级联 601.8 μs",
+  "source": "来源：本篇 sim_tpu_collective_matmul.py 多层级联输出",
+  "unit": " μs",
+  "rows": [
+    {
+      "label": "全串行基线（通信全暴露）",
+      "value": 871.1,
+      "tone": "risk"
+    },
+    {
+      "label": "仅重叠 RS、层间仍做独立 AG",
+      "value": 734.3,
+      "tone": "contrast"
+    },
+    {
+      "label": "分片级联（AG-GEMM + GEMM-RS）",
+      "value": 601.8,
+      "tone": "good",
+      "note": "99.3% 算力下限"
+    },
+    {
+      "label": "纯计算理论下限（零通信）",
+      "value": 597.6,
+      "tone": "base"
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 422" width="1200" height="422">
+<rect x="0" y="0" width="1200" height="422" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="27" fill="#1F2329" font-weight="bold" data-role="title">Grouped、Persistent 与 Block-Scaled 三类进阶算子各自消除不同等待</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">从多小矩阵发射墙、尾波排空到低精度微缩放打包，对照三类生产级 Triton 进阶内核机制</text>
+<rect x="40" y="128" width="1120" height="230" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1" data-role="table"/>
+<rect x="41" y="129" width="1118" height="43" rx="11" fill="#F5F6F7"/>
+<rect x="41" y="160" width="1118" height="12" fill="#F5F6F7"/>
+<rect x="41" y="296" width="1118" height="61" rx="11" fill="#F0FBEF"/>
+<rect x="41" y="296" width="11" height="11" fill="#F0FBEF"/>
+<rect x="1148" y="296" width="11" height="11" fill="#F0FBEF"/>
+<line x1="40" y1="172" x2="1160" y2="172" stroke="#DEE0E3" stroke-width="1"/>
+<line x1="41" y1="234" x2="1159" y2="234" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="296" x2="1159" y2="296" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="296" x2="1159" y2="296" stroke="#8EE085" stroke-width="1"/>
+<rect x="40" y="128" width="1120" height="230" rx="12" fill="none" stroke="#DEE0E3" stroke-width="1"/>
+<text x="58" y="155" font-size="14" fill="#1F2329" font-weight="bold">进阶算子</text>
+<text x="239.6" y="155" font-size="14" fill="#1F2329" font-weight="bold">核心机制</text>
+<text x="558.2" y="155" font-size="14" fill="#1F2329" font-weight="bold">消掉时间账哪一项</text>
+<text x="832.1" y="155" font-size="14" fill="#1F2329" font-weight="bold">关键边界与约束</text>
+<text x="58" y="207.9" font-size="14" fill="#1F2329">Grouped GEMM</text>
+<text x="239.6" y="196.9" font-size="14" fill="#1F2329">固定 NUM_SM 静态步进领全局</text>
+<text x="239.6" y="218.9" font-size="14" fill="#1F2329">tile 队列</text>
+<text x="558.2" y="196.9" font-size="14" fill="#1F2329">W_host（合并多次小</text>
+<text x="558.2" y="218.9" font-size="14" fill="#1F2329">GEMM 发射）</text>
+<text x="832.1" y="196.9" font-size="14" fill="#1F2329">无动态窃取，尺寸悬殊时倾斜达 1.2×</text>
+<text x="832.1" y="218.9" font-size="14" fill="#1F2329">以上</text>
+<text x="58" y="258.9" font-size="14" fill="#1F2329">Persistent</text>
+<text x="58" y="280.9" font-size="14" fill="#1F2329">Matmul</text>
+<text x="239.6" y="258.9" font-size="14" fill="#1F2329">1D 网格压到 SM 数，按组序连续扫</text>
+<text x="239.6" y="280.9" font-size="14" fill="#1F2329">tile</text>
+<text x="558.2" y="258.9" font-size="14" fill="#1F2329">W_idle 与 L2 失效（稳态复</text>
+<text x="558.2" y="280.9" font-size="14" fill="#1F2329">用）</text>
+<text x="832.1" y="258.9" font-size="14" fill="#1F2329">高负载才占优，常需 epilogue subtile</text>
+<text x="832.1" y="280.9" font-size="14" fill="#1F2329">省 SMEM</text>
+<text x="58" y="320.9" font-size="14" fill="#2EA121" font-weight="bold">Block-Scaled</text>
+<text x="58" y="342.9" font-size="14" fill="#2EA121" font-weight="bold">GEMM</text>
+<text x="239.6" y="320.9" font-size="14" fill="#2EA121" font-weight="bold">dot_scaled 按 VEC=16/32 块内</text>
+<text x="239.6" y="342.9" font-size="14" fill="#2EA121" font-weight="bold">反缩放累加</text>
+<text x="558.2" y="320.9" font-size="14" fill="#2EA121" font-weight="bold">W_mem（FP4 字节减半、</text>
+<text x="558.2" y="342.9" font-size="14" fill="#2EA121" font-weight="bold">5D 打包）</text>
+<text x="832.1" y="320.9" font-size="14" fill="#2EA121" font-weight="bold">K 偏移按物理字节推进，FP4 RHS 须列</text>
+<text x="832.1" y="342.9" font-size="14" fill="#2EA121" font-weight="bold">主序</text>
+<text x="40" y="398" font-size="12" fill="#646A73" data-role="source">来源：本文第 4 章及 sim_layout_gemm_scan.py 仿真数据</text>
+</svg>

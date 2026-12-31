@@ -1,0 +1,34 @@
+{
+  "type": "bars",
+  "title": "Ring Reduce-Scatter 把 4 节点总流量压到下限 3S 且只走邻接单跳",
+  "subtitle": "对比四种 Reduce-Scatter 算法在 N=4、全张量体积 S 下的全网总发送量",
+  "source": "来源：本篇 sim_tpu_collective_matmul.py 传输量对比输出",
+  "unit": " S",
+  "rows": [
+    {
+      "label": "全张量广播（丢弃冗余切片）",
+      "value": 12.0,
+      "tone": "risk"
+    },
+    {
+      "label": "中心 Root 规约（单点汇聚瓶颈）",
+      "value": 3.75,
+      "tone": "contrast"
+    },
+    {
+      "label": "直发 Owner（Torus 多跳争用）",
+      "value": 3.0,
+      "tone": "main"
+    },
+    {
+      "label": "Ring Reduce-Scatter（单跳可流水）",
+      "value": 3.0,
+      "tone": "good",
+      "note": "最优"
+    }
+  ],
+  "ref": {
+    "value": 3.0,
+    "label": "理论流量下限 (N-1)S"
+  }
+}

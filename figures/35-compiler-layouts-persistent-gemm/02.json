@@ -1,0 +1,40 @@
+{
+  "type": "bars",
+  "title": "九步演进把 Blackwell FP16 GEMM 推进 744 倍，逼近 cuBLAS 峰值",
+  "subtitle": "M=N=K=4096、锁频 B200（148 SM），TMA 实现 142× 跃迁，随后每一步靠解耦与扩大复用半径再翻倍",
+  "source": "来源：本篇 sim_layout_gemm_scan.py 九步演进账本",
+  "unit": " TFLOPS",
+  "rows": [
+    {
+      "label": "Step 1–3 单 Tile 到 2D Grid",
+      "value": 2.6,
+      "tone": "risk"
+    },
+    {
+      "label": "Step 4 TMA 异步搬运（142× 跃迁）",
+      "value": 280.5,
+      "tone": "contrast"
+    },
+    {
+      "label": "Step 5–6 多 Stage 流水 + Persistent",
+      "value": 443.4,
+      "tone": "main"
+    },
+    {
+      "label": "Step 7 Warp Specialization（2 WG）",
+      "value": 597.6,
+      "tone": "main"
+    },
+    {
+      "label": "Step 8 2-CTA Cluster（256×256）",
+      "value": 1321.5,
+      "tone": "good"
+    },
+    {
+      "label": "Step 9 双 MMA Consumer（512×256）",
+      "value": 1462.1,
+      "tone": "good",
+      "note": "744.7×"
+    }
+  ]
+}

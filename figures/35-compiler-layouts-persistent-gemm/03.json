@@ -1,0 +1,87 @@
+{
+  "type": "graph",
+  "title": "Warp Specialization 与 2-CTA Cluster 用四组屏障解耦搬运、计算与写回",
+  "subtitle": "双 MMA 消费者沿 M 轴切开同时共享同一份 B tile，宏观分块扩至 512×256 后算术强度提升至 170.7 FLOP/B",
+  "source": "来源：本文第 2 章 Step 7–9 持久化流水线架构整理",
+  "stages": [
+    {
+      "name": "生产者角色",
+      "nodes": [
+        {
+          "id": "tma",
+          "title": "TMA Producer Warp",
+          "sub": "tid=0 异步拉取 A0/A1 与共享 B",
+          "tone": "main",
+          "emph": true
+        }
+      ]
+    },
+    {
+      "name": "片上多级缓冲",
+      "nodes": [
+        {
+          "id": "smem",
+          "title": "4-Stage SMEM 环形池",
+          "sub": "tma2mma / mma2tma 相位翻转",
+          "tone": "contrast"
+        }
+      ]
+    },
+    {
+      "name": "双消费者计算",
+      "nodes": [
+        {
+          "id": "c0",
+          "title": "MMA Consumer 0",
+          "sub": "Cluster 协同算上 256×256",
+          "tone": "good"
+        },
+        {
+          "id": "c1",
+          "title": "MMA Consumer 1",
+          "sub": "共享 B Tile 算下 256×256",
+          "tone": "good"
+        }
+      ]
+    },
+    {
+      "name": "异步写回",
+      "nodes": [
+        {
+          "id": "epi",
+          "title": "写回 Warpgroup",
+          "sub": "mma2ld / ld2mma 接力回写 GMEM",
+          "tone": "extra"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "tma",
+      "to": "smem",
+      "weight": "heavy",
+      "tone": "main"
+    },
+    {
+      "from": "smem",
+      "to": "c0",
+      "weight": "heavy",
+      "tone": "good"
+    },
+    {
+      "from": "smem",
+      "to": "c1",
+      "weight": "heavy",
+      "tone": "good"
+    },
+    {
+      "from": "c0",
+      "to": "epi"
+    },
+    {
+      "from": "c1",
+      "to": "epi"
+    }
+  ]
+}
