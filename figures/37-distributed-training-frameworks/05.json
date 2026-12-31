@@ -1,0 +1,43 @@
+{
+  "type": "flow",
+  "title": "两阶段异步分布式 Checkpoint 将 GPU 阻塞停顿从 120 s 压到 1.8 s",
+  "subtitle": "PyTorch DCP async_save 与 Megatron Async 均将主机内存快照与后台远端刷盘彻底解耦",
+  "source": "来源：本文第 4 章两阶段异步持久化路径整理",
+  "numbered": true,
+  "steps": [
+    {
+      "title": "同步屏障定格",
+      "lines": [
+        "到达保存步号",
+        "暂停优化器并冻结分片"
+      ],
+      "tone": "base"
+    },
+    {
+      "title": "主机内存极速快照",
+      "lines": [
+        "HBM 拷入 Pinned RAM",
+        "GPU 仅阻塞 1.8 秒"
+      ],
+      "metric": "1.8 s",
+      "tone": "contrast",
+      "emph": true
+    },
+    {
+      "title": "计算流立即恢复",
+      "lines": [
+        "解锁 GPU 算力流",
+        "继续跑下一步前反向"
+      ],
+      "tone": "good"
+    },
+    {
+      "title": "后台并发落盘",
+      "lines": [
+        "独立进程刷对象存储",
+        "完毕后原子提交 Manifest"
+      ],
+      "tone": "main"
+    }
+  ]
+}

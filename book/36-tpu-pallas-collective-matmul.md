@@ -255,4 +255,4 @@ Bit-exact Collective Matmul (AG-Matmul + Matmul-RS) max abs err: 3.553e-15
 
 ---
 
-上一篇：[GPU-35｜硬件｜编译器 Layout 建模与九步高性能 GEMM：从 Swizzle、Persistent Kernel 到动态扫描](./35-compiler-layouts-persistent-gemm.md) · [目录](./README.md) · [在 Colab 中运行本章代码](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/36-tpu-pallas-collective-matmul.ipynb)
+上一篇：[GPU-35｜硬件｜编译器 Layout 建模与九步高性能 GEMM：从 Swizzle、Persistent Kernel 到动态扫描](./35-compiler-layouts-persistent-gemm.md) · [目录](./README.md) · [在 Colab 中运行本章代码](https://colab.research.google.com/github/zyaochen/zero-to-gpu/blob/main/colab/36-tpu-pallas-collective-matmul.ipynb) · 下一篇：[GPU-37｜集群｜分布式训练框架实战：FSDP2、Megatron-Core、TorchTitan 与千卡容错 MFU 账本](./37-distributed-training-frameworks.md)

@@ -1,14 +1,16 @@
 # GPU-00｜索引｜从 0 开始 GPU 优化：路线、章节与练习
 
-> 本目录是「从 0 开始 GPU 优化」系列的 Markdown 版，共 37 篇（本篇索引加 GPU-01 到 GPU-36），配图导出为 SVG 放在 `assets/`。全部 36 章（`01-arch/` 到 `36-tpu-pallas-collective-matmul/`）都配有纯 Python 标准库 CPU 模拟器与单元测试，并在 [`colab/`](../colab/) 下提供对应的一键可运行 Colab notebook。
+> 本目录是「从 0 开始 GPU 优化」系列的 Markdown 版，共 38 篇（本篇索引加 GPU-01 到 GPU-37），配图导出为 SVG 放在 `assets/`。全部 37 章（`01-arch/` 到 `37-distributed-training-frameworks/`）都配有纯 Python 标准库 CPU 模拟器与单元测试，并在 [`colab/`](../colab/) 下提供对应的一键可运行 Colab notebook。
 
-> 🎯 **这篇文档解决什么问题**：全系列只讲一件事，让昂贵的计算单元少等、多干活。GPU-01 到 GPU-36 共三十六篇，按等待发生的位置从芯片内一直排到集群，再推到新硬件和新负载。本页给出贯穿全系列的时间账与五步方法、六级路线、三十六篇清单、五条读法，以及起步准备、学习节奏和验收题。读完本页，你应该能说出自己手上的问题落在时间账的哪一项，以及先读哪一篇。
+> 🎯 **这篇文档解决什么问题**：全系列只讲一件事，让昂贵的计算单元少等、多干活。GPU-01 到 GPU-37 共三十七篇，按等待发生的位置从芯片内一直排到集群，再推到新硬件和新负载。本页给出贯穿全系列的时间账与五步方法、六级路线、三十七篇清单、五条读法，以及起步准备、学习节奏和验收题。读完本页，你应该能说出自己手上的问题落在时间账的哪一项，以及先读哪一篇。
 
 **使用方式**：先读第 1 章的时间账和五步方法，再看第 2 章的六级路线；第 3 章的六张表当目录查；第 4 章按手上的问题选一条读法；第 5 章讲为什么硬件每代都要重算；第 6、7 章是起步准备、学习节奏和验收。
 
-**代码**：配套仓库 [`zero-to-gpu`](../README.md) 按章节编号组织目录（`01-arch/` 到 `34-power-wall-ssd-kv/`），另有 [`common/`](../common/) 提供统一 GPU 规格表。`sim_` 开头的是纯 CPU 模拟器或计算器，`gpu_` 开头和 `.cu` 文件需要真实 GPU，`test_` 开头是单元测试，[`colab/`](../colab/) 下为全部 34 章提供浏览器直跑入口。
+**代码**：配套仓库 [`zero-to-gpu`](../README.md) 按章节编号组织目录（`01-arch/` 到 `37-distributed-training-frameworks/`），另有 [`common/`](../common/) 提供统一 GPU 规格表。`sim_` 开头的是纯 CPU 模拟器或计算器，`gpu_` 开头和 `.cu` 文件需要真实 GPU，`test_` 开头是单元测试，[`colab/`](../colab/) 下为全部 37 章提供浏览器直跑入口。
 
-**🧭 主线位置**：本页是系列入口。主线是一本时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$ 和一套五步方法（定天花板、测实际、定位等待、消除或隐藏、复测）。从 GPU-01（[GPU-01｜硬件｜GPU 架构：SM、存储层级与延迟隐藏](./01-arch.md)）开始下潜到单个 SM，由 GPU-24（[GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md)）把整张账算到上线，L6（GPU-25 到 GPU-34）再把同一本账推到 2026 年的新硬件、新推理架构和功耗墙前沿，最后回到本页第 7 章做验收。
+**🧭 主线位置**：本页是系列入口。主线是一本时间账 $`T = T_{\text{compute}} + W_{\text{mem}} + W_{\text{host}} + W_{\text{comm}} + W_{\text{idle}}`$ 和一套五步方法（定天花板、测实际、定位等待、消除或隐藏、复测）。从 GPU-01（[GPU-01｜硬件｜GPU 架构：SM、存储层级与延迟隐藏](./01-arch.md)）开始下潜到单个 SM，由 GPU-24（[GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md)）把整张账算到上线，L6（GPU-25 到 GPU-37）再把同一本账推到 2026 年的新硬件、编译器布局、TPU 互连、分布式训练框架与功耗墙前沿，最后回到本页第 7 章做验收。
+
+**🧭 与 LLM 丛书其他七仓的单一权威源分工**：本仓是八仓 LLM 丛书的**硬件、内核、网络、训练并行框架与能耗时间账权威源**；大模型算法与全栈方法论总纲归属 `llm-atlas`；推理引擎工程纵深归属 `zero-to-vllm` 与 `zero-to-sglang`；后训练强化学习算法与框架归属 `zero-to-rl`；Agent 运行时与评测链路归属 `zero-to-agent`；硬件加速与推理框架通用底层速查归属 `zero-to-llm-infra` 与 `zero-to-llm`。
 
 ## 导读：先给结论
 
@@ -16,7 +18,7 @@
 - **一套方法**。每篇都围绕定天花板、测实际、定位等待、消除或隐藏、复测这五步展开实战核算，前后数字来自配套模拟器或带引用的公开数据（第 1 章）。
 - **带宽阶梯**。以 H100 SXM 为例，HBM 3.35 TB/s，NVLink 单向 450 GB/s，PCIe Gen5 x16 每方向约 63 GB/s，400 Gb/s 网卡 50 GB/s；离计算单元越远，带宽越低（第 1 章）。[[1]](https://www.nvidia.com/en-us/data-center/h100/)[[2]](https://en.wikipedia.org/wiki/PCI_Express)[[3]](https://arxiv.org/pdf/2407.21783)
 - **六级路线**。L1 到 L5 按等待从芯片内到集群排开，L6 把同一本账推到 2026 年的新硬件、新负载与功耗墙（第 2 章）。
-- **三十四篇清单**。每篇只深挖自己负责的那一项等待，并配有可复现的 CPU 模拟器与 Colab notebook，别的等待一句话指向负责的篇（第 3 章）。
+- **三十七篇清单**。每篇只深挖自己负责的那一项等待，并配有可复现的 CPU 模拟器与 Colab notebook，别的等待一句话指向负责的篇（第 3 章）。
 - **脊点按数据类型看**。同为 BF16 稠密，H100 约 295、GB300 约 312、Rubin 约 208 FLOP/B，脊点并不总是逐代上升（第 5 章）。[[1]](https://www.nvidia.com/en-us/data-center/h100/)[[4]](https://www.nvidia.com/en-us/data-center/gb300-nvl72/)[[5]](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/)
 - **先确认落在哪一项**。拿到问题先查第 3 章的表，再按第 4 章的读法下潜；第 7 章的验收题答不上来的，对应的篇就是起点。
 
@@ -98,13 +100,13 @@ $$
 | L3 单机 | GPU-13 到 GPU-16 | 卡等卡、GPU 等 CPU 发射 | 能验收一台 8 卡机并给出单机等待基线 |
 | L4 集群 | GPU-17 到 GPU-20 | 卡等网络、计算等通信、任务等调度、作业等故障恢复 | 能定位千卡作业的通信变慢、挂死和有效训练时间损失 |
 | L5 LLM infra | GPU-21 到 GPU-24 | 并行的通信与气泡、等最慢的专家、decode 等权重与 KV | 能写出带时间账的训推方案，并用实测校准 |
-| L6 进阶专题 | GPU-25 到 GPU-34 | 投机解码、CXL、NVL72、成本、推理引擎、线性注意力、Agent serving、Rubin 与 Dynamo、Tensor Core 代际、功耗墙与 SSD 直连 KV | 能判断一项新硬件或新系统消掉了时间账的哪一项、代价是什么 |
+| L6 进阶专题 | GPU-25 到 GPU-37 | 投机解码、CXL、NVL72、成本、推理引擎、线性注意力、Agent serving、Rubin 与 Dynamo、Tensor Core 代际、功耗墙、编译器布局、TPU 互连与分布式训练框架 | 能判断一项新硬件或新系统消掉了时间账的哪一项、代价是什么 |
 
 ![六级路线：L1 到 L5 由内向外，L6 把同一本账推到新硬件](assets/00-index/fig-04.svg)
 
 L1 到 L5 是一条由内向外的主线：L1 消 $`W_{\text{mem}}`$、把 $`T_{\text{compute}}`$ 推近峰值，L2 消 $`W_{\text{host}}`$，L3 消机内的 $`W_{\text{comm}}`$ 和发射空隙，L4 消跨机的 $`W_{\text{comm}}`$ 和停机，L5 把这些合到模型级的训推方案里，由 GPU-24（[GPU-24｜LLM｜综合：从选卡到上线](./24-capstone.md)）收口。L6 不再往外走一级，它把同一本账推到 2026 年的新硬件、新架构和功耗墙上：账的形式不变，变的是哪一项最大、由谁来消。
 
-L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读：
+L6 十三篇各自延伸前面对应的基础篇，建议先掌握前置篇再读：
 
 - GPU-25（[投机解码](./25-speculative.md)）延伸 GPU-23（[推理系统](./23-inference.md)）；
 - GPU-26（[CXL 与 KV offload](./26-cxl.md)）延伸 GPU-11（[PCIe/NUMA](./11-pcie-gdr.md)）与 GPU-23（[推理系统](./23-inference.md)）；
@@ -117,7 +119,8 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 - GPU-33（[Tensor Core 三代跃迁](./33-tensor-core-generations.md)）延伸 GPU-06（[Tensor Core 与低精度](./06-tensor-core.md)）；
 - GPU-34（[功耗墙、AFD 与 SSD 直连 KV](./34-power-wall-ssd-kv.md)）延伸 GPU-02（[性能账本](./02-ledger.md)）、GPU-22（[MoE 与专家并行](./22-moe-ep.md)）与 GPU-23（[推理系统](./23-inference.md)）；
 - GPU-35（[编译器 Layout 建模与九步高性能 GEMM](./35-compiler-layouts-persistent-gemm.md)）延伸 GPU-05（[GEMM 逐步优化](./05-gemm.md)）、GPU-07（[Triton、CUTLASS 与 CuTe DSL](./07-dsl.md)）与 GPU-33（[Tensor Core 三代跃迁](./33-tensor-core-generations.md)）；
-- GPU-36（[TPU 底层编程与 Collective Matmul](./36-tpu-pallas-collective-matmul.md)）延伸 GPU-13（[NVLink 与 NVSwitch](./13-nvlink.md)）、GPU-18（[NCCL](./18-nccl.md)）与 GPU-21（[训练并行](./21-train-parallel.md)）。
+- GPU-36（[TPU 底层编程与 Collective Matmul](./36-tpu-pallas-collective-matmul.md)）延伸 GPU-13（[NVLink 与 NVSwitch](./13-nvlink.md)）、GPU-18（[NCCL](./18-nccl.md)）与 GPU-21（[训练并行](./21-train-parallel.md)）；
+- GPU-37（[分布式训练框架实战](./37-distributed-training-frameworks.md)）延伸 GPU-20（[可靠性与可观测](./20-reliability.md)）、GPU-21（[训练并行](./21-train-parallel.md)）与 GPU-22（[MoE 与专家并行](./22-moe-ep.md)）。
 
 ### 每篇共用的结构
 
@@ -125,9 +128,9 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 
 实战中切忌盲目从 L1 逐级往下调：如果一个 kernel 在整步时间线里占比不到 5%，把它调到极限也不会抬高端到端吞吐；同理，算术强度远低于脊点的访存受限 kernel，瓶颈本来就在带宽一侧，利用率不到算力峰值并不意味着 kernel 写差了。先用 GPU-14（[GPU-14｜单机｜性能分析与 Profiling](./14-profiling.md)）看整步时间线、用 GPU-02（[GPU-02｜硬件｜性能账本：Roofline、算术强度与三类瓶颈](./02-ledger.md)）算清天花板，再决定去哪一级动手。
 
-## 第 3 章 三十四篇清单：每篇消掉哪一项等待
+## 第 3 章 三十七篇清单：每篇消掉哪一项等待
 
-下面六张表是全系列的目录。「处理的等待」一列对应第 1 章时间账里的一项，「范围」一列写这一篇深挖什么、哪些内容交给别的篇；GPU-01 到 GPU-34 全部 34 篇在配套仓库 `zero-to-gpu` 里各有一个同编号目录，提供 CPU 模拟器、单元测试以及 `colab/` 下的在线 notebook。查表的用法只有一个：先确认手上的问题落在时间账的哪一项，再去读负责那一项的那一篇。
+下面六张表是全系列的目录。「处理的等待」一列对应第 1 章时间账里的一项，「范围」一列写这一篇深挖什么、哪些内容交给别的篇；GPU-01 到 GPU-37 全部 37 篇在配套仓库 `zero-to-gpu` 里各有一个同编号目录，提供 CPU 模拟器、单元测试以及 `colab/` 下的在线 notebook。查表的用法只有一个：先确认手上的问题落在时间账的哪一项，再去读负责那一项的那一篇。
 
 ### L1 硬件与内核：计算单元等数据
 
@@ -190,7 +193,7 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 
 ### L6 进阶专题：把同一本账推到新硬件和新负载
 
-十二篇各自延伸前面对应的基础篇，全部配备独立 CPU 模拟器、单元测试与 Colab notebook，用来判断一项新硬件或新系统消掉了时间账的哪一项、代价是什么。
+十三篇各自延伸前面对应的基础篇，全部配备独立 CPU 模拟器、单元测试与 Colab notebook，用来判断一项新硬件或新系统消掉了时间账的哪一项、代价是什么。
 
 | 篇 | 处理的等待 | 范围与配套目录 |
 |---|---|---|
@@ -206,12 +209,13 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 | GPU-34（[GPU-34｜LLM｜功耗墙、AFD 与 SSD 直连 KV：MiniMax-M4 时代的硬件协同账本](./34-power-wall-ssd-kv.md)） | TDP 功耗降频、1M KV 超出 HBM 容量与 AFD 通信拐点 | MSA2 4 KiB NVMe 页对齐与双层前瞻、AFD FP4 SwiGLU 屋顶线与 EP16 拐点、TDP 跨算子频率溢出与 ABBA 纪律、Fast MegaEngine 136 常驻核；配套 [`34-power-wall-ssd-kv/`](../34-power-wall-ssd-kv/) |
 | GPU-35（[GPU-35｜硬件｜编译器 Layout 建模与九步高性能 GEMM：从 Swizzle、Persistent Kernel 到动态扫描](./35-compiler-layouts-persistent-gemm.md)） | 异步搬运、片上布局冲突、小矩阵发射与变长负载倾斜 | 编译器作用域、布局与派发建模、Blackwell 九步 744 倍 GEMM、Gluon 显式布局、Grouped、Persistent 与 `dot_scaled`、三级并行前缀扫描；配套 [`35-compiler-layouts-persistent-gemm/`](../35-compiler-layouts-persistent-gemm/) |
 | GPU-36（[GPU-36｜集群｜TPU 底层编程与 Collective Matmul：Pallas、RDMA 与计算通信流水线重叠](./36-tpu-pallas-collective-matmul.md)） | 跨芯片 TP 集合通信暴露与 3D Torus 多跳争用 | TPU v5p ICI 与 NVLink 统一口径、Pallas 双 Semaphore RDMA、Ring Reduce-Scatter、Chunk-Major 与多层级联 Collective Matmul；配套 [`36-tpu-pallas-collective-matmul/`](../36-tpu-pallas-collective-matmul/) |
+| GPU-37（[GPU-37｜集群｜分布式训练框架实战：FSDP2、Megatron-Core、TorchTitan 与千卡容错 MFU 账本](./37-distributed-training-frameworks.md)） | 跨机训练框架通信暴露、流水气泡、重算税与同步落盘停机 | FSDP2、TorchTitan 与 Megatron-Core 抽象分层、单卡显存四笔账、Interleaved 1F1B 虚拟流水气泡、千卡 MFU 拆解与 Young-Daly 异步 DCP ETTR；配套 [`37-distributed-training-frameworks/`](../37-distributed-training-frameworks/) |
 
 汇总到时间账：L1 主要消 $`W_{\text{mem}}`$ 并把 $`T_{\text{compute}}`$ 推近峰值，L2 消 $`W_{\text{host}}`$ 和一部分 $`W_{\text{idle}}`$，L3 消机内的 $`W_{\text{comm}}`$ 和发射空隙，L4 消跨机的 $`W_{\text{comm}}`$ 和停机造成的 $`W_{\text{idle}}`$，L5 把这些合到模型级方案里，L6 判断新硬件、新引擎与功耗墙改变了哪一项。
 
 ## 第 4 章 五条读法：按手上的问题挑一条线
 
-三十六篇不必从头读到尾。按手上的问题挑一条线读下去：每条线对应时间账里的一两项等待，顺序是先定天花板、再沿着等待由近及远。不确定的，先从 GPU-02（[性能账本](./02-ledger.md)）和 GPU-14（[Profiling](./14-profiling.md)）开始，算清天花板并拿到时间线后再挑路线。
+三十七篇不必从头读到尾。按手上的问题挑一条线读下去：每条线对应时间账里的一两项等待，顺序是先定天花板、再沿着等待由近及远。不确定的，先从 GPU-02（[性能账本](./02-ledger.md)）和 GPU-14（[Profiling](./14-profiling.md)）开始，算清天花板并拿到时间线后再挑路线。
 
 ### 第一条：写算子和 kernel，消 $`W_{\text{mem}}`$
 
@@ -254,7 +258,8 @@ L6 十篇各自延伸前面对应的基础篇，建议先掌握前置篇再读�
 4. GPU-21（[GPU-21｜LLM｜训练并行：TP、PP、DP、ZeRO 与 FP8](./21-train-parallel.md)）：TP、PP、DP、ZeRO 的组合。
 5. GPU-22（[GPU-22｜LLM｜MoE 与专家并行：all-to-all 与负载均衡](./22-moe-ep.md)）：MoE 的 all-to-all 和负载不均。
 6. GPU-20（[GPU-20｜集群｜可靠性与可观测：故障、静默错误与 checkpoint](./20-reliability.md)）：有效训练时间。
-7. GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)）：NVLink 域扩到整柜以后。
+7. GPU-37（[GPU-37｜集群｜分布式训练框架实战：FSDP2、Megatron-Core、TorchTitan 与千卡容错 MFU 账本](./37-distributed-training-frameworks.md)）：三大工业级分布式训练框架选型、虚拟流水气泡与异步 DCP 容错。
+8. GPU-27（[GPU-27｜硬件｜NVL72 与 Grace-Blackwell Superchip：打穿 TP=8](./27-nvl72.md)）：NVLink 域扩到整柜以后。
 
 ### 第四条：LLM 推理，消解码等待和请求互等
 
@@ -319,7 +324,7 @@ $$
 
 ## 第 6 章 起步前的准备：没有整机也能先把账算起来
 
-全系列的练习从一张卡上的微基准一直到多机集群。即便手边没有齐全硬件，读者也能靠全部 34 个章节目录配备的纯 Python 标准库 CPU 模拟器与 Colab notebook，先把每本账算清、把拐点跑透。
+全系列的练习从一张卡上的微基准一直到多机集群。即便手边没有齐全硬件，读者也能靠全部 37 个章节目录配备的纯 Python 标准库 CPU 模拟器与 Colab notebook，先把每本账算清、把拐点跑透。
 
 ### 前置知识
 
@@ -336,7 +341,7 @@ $$
 | L2 | 一台有 root 权限的 GPU 机器 | 装驱动、改 IOMMU、开 MIG 都要 root；MIG 只在部分数据中心卡上有，见 GPU-12；规则校验与显存分配模拟器可在 CPU 运行 |
 | L3 | 一台带 NVSwitch 的 8 卡机 | 单机验收和 `nccl-tests` 全拓扑只能在这类机器上完整复现，见 GPU-16；日志解析与启动开销模拟器可在 CPU 运行 |
 | L4、L5 | 两台以上带 RDMA 网卡的机器 | 更大规模的实验用公开数据与 `17-rdma/` 到 `24-capstone/` 的 CPU 模拟器核算，上机后再用实测校准 |
-| L6 | 仅需 CPU（Python 3.10+） | `25-speculative/` 到 `34-power-wall-ssd-kv/` 全部配备纯标准库 CPU 模拟器、单元测试与 Colab notebook，零依赖即可复现正文所有核心算例与拐点 |
+| L6 | 仅需 CPU（Python 3.10+） | `25-speculative/` 到 `37-distributed-training-frameworks/` 全部配备纯标准库 CPU 模拟器、单元测试与 Colab notebook，零依赖即可复现正文所有核心算例与拐点 |
 
 ### 环境检查
 
@@ -353,7 +358,7 @@ nvcc -O3 -arch=native -o vec_add vec_add.cu && ./vec_add   # 按本机的卡生�
 
 ### 配套仓库的结构
 
-配套仓库 [`zero-to-gpu`](../README.md) 按章节编号组织为 34 个目录（`01-arch/` 到 `34-power-wall-ssd-kv/`），另有 [`common/`](../common/) 放统一的 GPU 规格表，[`colab/`](../colab/) 放全部 34 章的一键运行 notebook。每个目录自带 `README.md`，写明运行方式、参数和期望输出。脚本按前缀分类：`sim_` 是 CPU 上可跑的模拟器或计算器，`gpu_` 和 `.cu` 需要真实 GPU，`.sh` 是启动或压测脚本，`test_` 是单元测试。没有整机时不要直接跳过 L3 到 L6——先用 `sim_` 脚本建立量级感，有机会上机时再用实测把估算校准成真值。
+配套仓库 [`zero-to-gpu`](../README.md) 按章节编号组织为 37 个目录（`01-arch/` 到 `37-distributed-training-frameworks/`），另有 [`common/`](../common/) 放统一的 GPU 规格表，[`colab/`](../colab/) 放全部 37 章的一键运行 notebook。每个目录自带 `README.md`，写明运行方式、参数和期望输出。脚本按前缀分类：`sim_` 是 CPU 上可跑的模拟器或计算器，`gpu_` 和 `.cu` 需要真实 GPU，`.sh` 是启动或压测脚本，`test_` 是单元测试。没有整机时不要直接跳过 L3 到 L6——先用 `sim_` 脚本建立量级感，有机会上机时再用实测把估算校准成真值。
 
 ## 第 7 章：学习节奏、验收与核对清单
 
@@ -370,7 +375,7 @@ nvcc -O3 -arch=native -o vec_add vec_add.cu && ./vec_add   # 按本机的卡生�
 | 三 | L3：GPU-13 到 GPU-16 | 一份 `nccl-tests` 结果、一份 `nsys` 加 `ncu` 的瓶颈分析、一份单机验收报告 |
 | 四 | L4：GPU-17 到 GPU-20 | 一份网络带宽账、一份 NCCL 调参记录、一份 checkpoint 间隔计算 |
 | 五 | L5：GPU-21 到 GPU-24 | 一份并行方案、一份 EP 通信账、一份 KV 账本、一份综合方案 |
-| 六 | L6：GPU-25 到 GPU-34 | 按第 4 章挑一条线读，运行对应 `sim_*.py` 模拟器并交一份新硬件或新系统消掉哪一项等待的评估 |
+| 六 | L6：GPU-25 到 GPU-37 | 按第 4 章挑一条线读，运行对应 `sim_*.py` 模拟器并交一份新硬件或新系统消掉哪一项等待的评估 |
 
 ### 每级验收题
 

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">千卡集群（MTBF = 4 h）三种 Checkpoint 策略的有效训练率 ETTR</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">单位 %；改用 1.8 s 异步快照并按 Young-Daly 缩短至 3.8 分钟一存，ETTR 跃升至 97.17%</text>
+<text x="314.7" y="182.1" font-size="14" fill="#1F2329" text-anchor="end">同步落盘 120 s（固定 30 min）</text>
+<rect x="328.7" y="163.2" width="831.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="328.7" y="163.2" width="513.4" height="28" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="850.1" y="181.7" font-size="13" fill="#D83931" font-weight="bold">85</text>
+<text x="875.9" y="181.7" font-size="13" fill="#646A73">· 停顿 6.67% + 回滚 6.25%</text>
+<text x="314.7" y="224.1" font-size="14" fill="#1F2329" text-anchor="end">同步落盘 120 s（Young-Daly 31 min）</text>
+<rect x="328.7" y="205.2" width="831.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="328.7" y="205.2" width="513.4" height="28" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="850.2" y="223.7" font-size="13" fill="#D46B08" font-weight="bold">85.01</text>
+<text x="901.1" y="223.7" font-size="13" fill="#646A73">· 停顿 6.45% + 回滚 6.45%</text>
+<text x="314.7" y="266.1" font-size="14" fill="#1F2329" text-anchor="end">异步 DCP 1.8 s（Young-Daly 3.8 min）</text>
+<rect x="328.7" y="247.2" width="831.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="328.7" y="247.2" width="586.9" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="923.6" y="265.7" font-size="13" fill="#2EA121" font-weight="bold">97.17</text>
+<text x="974.5" y="265.7" font-size="13" fill="#646A73">· 停顿 0.79% + 回滚 0.79%</text>
+<line x1="902.5" y1="157.2" x2="902.5" y2="161.2" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<line x1="902.5" y1="193.2" x2="902.5" y2="203.2" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<line x1="902.5" y1="235.2" x2="902.5" y2="281.2" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="902.5" y="299.2" font-size="12" fill="#646A73" text-anchor="middle">千卡高效线 95%</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：sim_train_frameworks.py（Young-Daly 公式 T* = sqrt(2·MTBF·C_stall)）</text>
+</svg>

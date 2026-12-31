@@ -1,0 +1,15 @@
+{
+  "type": "bars",
+  "title": "千卡集群（MTBF = 4 h）三种 Checkpoint 策略的有效训练率 ETTR",
+  "subtitle": "单位 %；改用 1.8 s 异步快照并按 Young-Daly 缩短至 3.8 分钟一存，ETTR 跃升至 97.17%",
+  "source": "来源：sim_train_frameworks.py（Young-Daly 公式 T* = sqrt(2·MTBF·C_stall)）",
+  "ref": {
+    "value": 95,
+    "label": "千卡高效线 95%"
+  },
+  "rows": [
+    { "label": "同步落盘 120 s（固定 30 min）", "value": 85.00, "tone": "risk", "note": "停顿 6.67% + 回滚 6.25%" },
+    { "label": "同步落盘 120 s（Young-Daly 31 min）", "value": 85.01, "tone": "contrast", "note": "停顿 6.45% + 回滚 6.45%" },
+    { "label": "异步 DCP 1.8 s（Young-Daly 3.8 min）", "value": 97.17, "tone": "good", "note": "停顿 0.79% + 回滚 0.79%" }
+  ]
+}

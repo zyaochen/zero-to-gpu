@@ -1,0 +1,11 @@
+{
+  "type": "bars",
+  "title": "PP=8、32 微批下三种流水线调度的气泡率对比",
+  "subtitle": "单位 %（越低越好）；Interleaved 1F1B（v=4）把标准 1F1B 气泡从 17.95% 砍掉 71%",
+  "source": "来源：sim_train_frameworks.py（(p-1)/(v·m+p-1) 与 ZeroBubble B/W 拆分）",
+  "rows": [
+    { "label": "标准 1F1B（v=1）", "value": 17.95, "tone": "risk", "note": "7/39，近两成算力空转" },
+    { "label": "ZeroBubble（B/W 拆分）", "value": 6.28, "tone": "main", "note": "将权重梯度 W 塞入气泡槽" },
+    { "label": "Interleaved 1F1B（v=4）", "value": 5.19, "tone": "good", "note": "7/135，砍去七成以上气泡" }
+  ]
+}
