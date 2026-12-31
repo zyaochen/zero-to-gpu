@@ -1,0 +1,11 @@
+{
+  "type": "bars",
+  "title": "1,024×H100 训练 Llama-70B 的端到端 MFU 对比",
+  "subtitle": "单位 %（GBS=4M tokens，稠密 989 TFLOPS 口径）；3D 并行领先裸 FSDP2 16.7 个百分点",
+  "source": "来源：sim_train_frameworks.py（核效率 78% + 重算税 + 暴露通信 + 气泡 + 慢卡尾延迟）",
+  "rows": [
+    { "label": "裸 FSDP2（1024 DP，全重算）", "value": 44.9, "tone": "risk", "note": "3,877.6 ms / 1,056 tok/s/GPU" },
+    { "label": "TorchTitan 2D（TP8×FSDP128）", "value": 59.9, "tone": "main", "note": "2,903.6 ms / 1,411 tok/s/GPU" },
+    { "label": "Megatron 3D（TP8×PP4 v4×DP32）", "value": 61.6, "tone": "good", "note": "2,824.6 ms / 1,450 tok/s/GPU" }
+  ]
+}

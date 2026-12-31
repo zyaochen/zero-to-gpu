@@ -1,0 +1,45 @@
+{
+  "type": "compare",
+  "title": "FSDP2、TorchTitan 与 Megatron-Core 按并行维数与编译侵入性划界",
+  "subtitle": "选型不是按名气站队，而是按集群规模、模型架构变化频率与通信重叠深度做取舍",
+  "source": "来源：本文第 1 章三大分布式训练框架抽象边界整理",
+  "cards": [
+    {
+      "title": "FSDP2（原生 PyTorch）",
+      "subtitle": "DTensor 逐参数分片",
+      "tone": "main",
+      "verdict": "8–128 卡首选",
+      "rows": [
+        { "k": "核心抽象", "v": "逐参数 DTensor" },
+        { "k": "代码侵入", "v": "极低（原生模块）", "tone": "good" },
+        { "k": "编译兼容", "v": "原生零图断裂", "tone": "good" },
+        { "k": "千卡瓶颈", "v": "跨机全收集暴露", "tone": "risk" }
+      ]
+    },
+    {
+      "title": "TorchTitan（组合栈）",
+      "subtitle": "DeviceMesh 组合 3D/4D",
+      "tone": "good",
+      "primary": true,
+      "verdict": "64–2K 卡均衡",
+      "rows": [
+        { "k": "核心抽象", "v": "N 维 DeviceMesh" },
+        { "k": "代码侵入", "v": "低（声明式映射）", "tone": "good" },
+        { "k": "异步容错", "v": "PyTorch DCP 重载", "tone": "good" },
+        { "k": "适用场景", "v": "架构迭代中大预训练" }
+      ]
+    },
+    {
+      "title": "Megatron-Core（5D 栈）",
+      "subtitle": "TP×PP×CP×EP×DP",
+      "tone": "contrast",
+      "verdict": "千卡万卡压榨",
+      "rows": [
+        { "k": "核心抽象", "v": "5D + 虚拟流水" },
+        { "k": "代码侵入", "v": "高（私有层布局）", "tone": "risk" },
+        { "k": "极限压榨", "v": "TE FP8 + MoE 重叠", "tone": "good" },
+        { "k": "适用场景", "v": "千卡万卡稠密与 MoE" }
+      ]
+    }
+  ]
+}

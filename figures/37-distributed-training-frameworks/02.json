@@ -1,0 +1,16 @@
+{
+  "type": "bars",
+  "title": "Llama-70B（64×H100）四种并行策略的单卡显存峰值对比",
+  "subtitle": "单位 GiB（80 GiB HBM 红线）；TP8 叠加 SP 将激活从 25.0 压到 3.1 GiB，全重算进一步压到 0.6 GiB",
+  "source": "来源：sim_train_frameworks.py（Llama-70B, S=4096, B=1, BF16+FP32 AdamW）",
+  "ref": {
+    "value": 80,
+    "label": "80 GiB HBM"
+  },
+  "rows": [
+    { "label": "FSDP2（DP=64，选择性重算）", "value": 41.3, "tone": "risk", "note": "激活占 25.0 GiB" },
+    { "label": "Megatron 3D（TP8×PP4×DP2，选重算）", "value": 23.5, "tone": "main", "note": "静态 20.4 + 激活 3.1" },
+    { "label": "Megatron 3D（TP8×PP4×DP2，全重算）", "value": 21.0, "tone": "base", "note": "激活仅 0.6 GiB" },
+    { "label": "TorchTitan 2D（TP8×DP8，选重算）", "value": 19.4, "tone": "good", "note": "最低峰值，留 60+ GiB 余量" }
+  ]
+}
